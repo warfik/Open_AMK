@@ -26,7 +26,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Install Linux dependencies
@@ -58,7 +58,8 @@ jobs:
       - name: Linux build, tests and packaging
         if: runner.os == 'Linux'
         run: |
-          bash scripts/build_linux.sh --package
+          set -o pipefail
+          bash scripts/build_linux.sh --package 2>&1 | tee "$RUNNER_TEMP/build.log"
           mkdir release
           cp dist/*.deb release/OpenAMK-Linux-x86_64.deb
           cp dist/*.tar.gz release/OpenAMK-Linux-x86_64.tar.gz
@@ -66,10 +67,20 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           export CMAKE_PREFIX_PATH="$QT_ROOT_DIR"
-          bash scripts/build_macos.sh --package
+          set -o pipefail
+          bash scripts/build_macos.sh --package 2>&1 | tee "$RUNNER_TEMP/build.log"
           mkdir release
           cp dist/*.dmg release/OpenAMK-macOS-arm64.dmg
-      - uses: actions/upload-artifact@v4
+      - name: Summarize compiler and test failures
+        if: failure() && runner.os != 'Windows'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          if [[ -f "$log" ]]; then
+            grep -Ei 'error:|CMake Error|failed|undefined reference|not found|assertion' "$log" | head -n 10 |
+              while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+          fi
+      - uses: actions/upload-artifact@v6
         with:
           name: OpenAMK-${{ matrix.target }}
           path: release/*
@@ -82,7 +93,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: OpenAMK-*
           merge-multiple: true
