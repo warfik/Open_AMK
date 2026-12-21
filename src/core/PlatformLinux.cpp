@@ -8,6 +8,7 @@
 #include <QKeySequence>
 #include <QProcessEnvironment>
 #include <QScreen>
+#include <QPixmap>
 #include <QStringList>
 #include <QThread>
 #include <algorithm>

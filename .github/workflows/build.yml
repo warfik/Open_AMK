@@ -8,6 +8,9 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: packages-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 permissions:
   contents: read
 
@@ -21,7 +24,7 @@ jobs:
             target: Windows-x64
           - os: ubuntu-24.04
             target: Linux-x86_64
-          - os: macos-15
+          - os: macos-latest
             target: macOS-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -50,7 +53,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          ./scripts/build_windows.ps1 -QtPrefix $env:QT_ROOT_DIR -Package
+          ./scripts/build_windows.ps1 -QtPrefix $env:QT_ROOT_DIR -Package 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/build.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory release
           Copy-Item dist/*.zip release/OpenAMK-Windows-x64.zip
@@ -72,12 +75,12 @@ jobs:
           mkdir release
           cp dist/*.dmg release/OpenAMK-macOS-arm64.dmg
       - name: Summarize compiler and test failures
-        if: failure() && runner.os != 'Windows'
+        if: failure()
         shell: bash
         run: |
           log="$RUNNER_TEMP/build.log"
           if [[ -f "$log" ]]; then
-            grep -Ei 'error:|CMake Error|failed|undefined reference|not found|assertion' "$log" | head -n 10 |
+            grep -Ei 'error:|error C[0-9]+|error LNK|CMake Error|failed|undefined reference|not found|assertion|fatal error|cannot find' "$log" | head -n 10 |
               while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
           fi
       - uses: actions/upload-artifact@v6
