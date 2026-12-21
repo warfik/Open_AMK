@@ -899,42 +899,58 @@ bool ScriptEngine::executeSearchPicture(const Action& act, bool clickIfFound, bo
         return true;
     };
     // Only the acquisition stage may temporarily move a cursor out of the way.
-    // Once tracking starts we must not return to (0,0) between frames.
+    // Park once for the entire retry loop instead of bouncing back and forth on every frame.
     const bool park = !m_options.backgroundMode && (!condition || allowClick) && m_platform.input && !m_platform.isDryRun &&
         p.value("moveCursorTopLeft",m_options.moveCursorTopLeftOnSearch).toBool();
-    TargetResult result;
-    do {
-        if (!serviceEvents()) return false;
-        sampleEpoch = owner->m_pauseEpoch;
-        const auto original = park ? m_platform.input->cursorPos() : QPoint();
-        if (park) {
-            m_platform.input->moveMouse(0,0);
+    const auto original = park ? m_platform.input->cursorPos() : QPoint();
+    bool parked = false;
+    auto restoreCursor = [&]() {
+        if (parked && !original.isNull() && m_platform.input->cursorPos().isNull()) {
+            m_platform.input->moveMouse(original.x(), original.y());
+        }
+        parked = false;
+    };
+    if (park) {
+        if (!original.isNull()) {
+            m_platform.input->moveMouse(0, 0);
             QThread::msleep(25);
         }
+        parked = true;
+    }
+    TargetResult result;
+    do {
+        if (!serviceEvents()) { restoreCursor(); return false; }
+        if (sampleEpoch != owner->m_pauseEpoch && park && !m_platform.input->cursorPos().isNull()) {
+            m_platform.input->moveMouse(0, 0);
+            QThread::msleep(25);
+        }
+        sampleEpoch = owner->m_pauseEpoch;
         QImage previous;
         if (query.onlyMoving) {
             previous = m_platform.screen->capture(bounds);
             if (!waitInterval(interval)) {
-                if (park && m_platform.input->cursorPos().isNull()) m_platform.input->moveMouse(original.x(),original.y());
+                restoreCursor();
                 return false;
             }
         }
         const auto frame = m_platform.screen->capture(bounds);
-        if (park && m_platform.input->cursorPos().isNull()) m_platform.input->moveMouse(original.x(),original.y());
         if (frame.isNull()) {
+            restoreCursor();
             outDetail = QStringLiteral("Screen capture failed");
             return false;
         }
         result = locateTarget(frame,bounds,image,marker,query,{},previous,keep);
-        if (m_state == EngineState::Completed || m_stopRequested.load()) return false;
+        if (m_state == EngineState::Completed || m_stopRequested.load()) { restoreCursor(); return false; }
         if (!freshSample()) result = {};
         if (result.match.found || (!timeout && !waitForever) || expired() || m_platform.isDryRun) break;
-        if (!waitInterval(80)) return false;
+        if (!waitInterval(80)) { restoreCursor(); return false; }
     } while (!expired());
 
     if (!result.match.found) {
+        restoreCursor();
         return miss(QStringLiteral("Template '%1' not found").arg(imageId),result.count);
     }
+    if (!point) restoreCursor();
     auto match = result.match;
     if (trackMs > 0) {
         // Reconfirm in a small area before moving or clicking. The acquisition
