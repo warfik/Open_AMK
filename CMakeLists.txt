@@ -39,6 +39,19 @@ option(OPENAMK_DEPLOY_QT "Run windeployqt automatically after Windows build" ON)
 # --- Qt 6 Discovery ---
 find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets Sql Xml)
 
+# Qt 6.8.3's FindWrapOpenGL.cmake adds -framework AGL on macOS, which fails to
+# link with Xcode 26 / macOS 26 SDK where AGL.framework was removed (QTBUG-137687).
+if(APPLE AND TARGET WrapOpenGL::WrapOpenGL)
+    get_target_property(_openamk_wrap_gl_libs WrapOpenGL::WrapOpenGL INTERFACE_LINK_LIBRARIES)
+    if(_openamk_wrap_gl_libs)
+        string(REGEX REPLACE "(^|;)-framework;AGL(;|$)" "\\1" _openamk_wrap_gl_libs "${_openamk_wrap_gl_libs}")
+        list(FILTER _openamk_wrap_gl_libs EXCLUDE REGEX "^$|(^|/)AGL(\\.framework)?$|-framework[ \t]+AGL")
+        set_target_properties(WrapOpenGL::WrapOpenGL PROPERTIES
+            INTERFACE_LINK_LIBRARIES "${_openamk_wrap_gl_libs}"
+        )
+    endif()
+endif()
+
 # ============================================================================
 # Core Library (shared between GUI app, Headless Runner, and Unit Tests)
 # ============================================================================
