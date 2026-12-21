@@ -429,8 +429,8 @@ public:
         return apply(handle, [rect](AXUIElementRef, AXUIElementRef window) {
             const CGPoint pos = CGPointMake(rect.x(), rect.y());
             const CGSize size = CGSizeMake(rect.width(), rect.height());
-            const OwnedCF origin(AXValueCreate(kAXValueCGPointType, &pos), &CFRelease);
-            const OwnedCF extent(AXValueCreate(kAXValueCGSizeType, &size), &CFRelease);
+            const OwnedCF origin(AXValueCreate(static_cast<AXValueType>(kAXValueCGPointType), &pos), &CFRelease);
+            const OwnedCF extent(AXValueCreate(static_cast<AXValueType>(kAXValueCGSizeType), &size), &CFRelease);
             return origin && extent &&
                 AXUIElementSetAttributeValue(window, kAXPositionAttribute, origin.get()) == kAXErrorSuccess &&
                 AXUIElementSetAttributeValue(window, kAXSizeAttribute, extent.get()) == kAXErrorSuccess;
