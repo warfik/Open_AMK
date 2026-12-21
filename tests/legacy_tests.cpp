@@ -30,6 +30,25 @@ int main(int argc,char** argv){
     }
     auto query=TargetQuery::fromParams(copy.actions[0].params);
     if(!locateTarget(blue,blue.rect(),red,{},query).match.found)return 2;
+    // AMK pixel-match similarity must reject unrelated gray noise at 60% and prefer the best match over a weaker top-left match.
+    {
+        QImage magenta(10,10,QImage::Format_ARGB32);
+        magenta.fill(QColor(180,60,180));
+        QImage noise(40,40,QImage::Format_ARGB32);
+        noise.fill(QColor(150,120,150)); // RMSE sim > 80%, but every pixel differs by > 16 on G/R/B
+        TargetQuery lq;
+        lq.primary.minSimilarity=0.60;
+        lq.primary.legacyPixelMatch=true;
+        if(locateTarget(noise,noise.rect(),magenta,{},lq).match.found)return 21;
+        // Place a 70% match near top-left and a 100% match lower-right: legacyPixelMatch must pick the 100% match.
+        for(int y=0;y<10;++y)
+            for(int x=0;x<10;++x) {
+                if(y<7) noise.setPixelColor(2+x,2+y,QColor(180,60,180));
+                noise.setPixelColor(25+x,25+y,QColor(180,60,180));
+            }
+        auto best=locateTarget(noise,noise.rect(),magenta,{},lq);
+        if(!best.match.found || best.match.topLeft!=QPoint(25,25) || best.match.similarity<0.99)return 22;
+    }
     QFile file(path);
     if(!file.open(QIODevice::ReadOnly))return 3;
     auto bytes=file.readAll();

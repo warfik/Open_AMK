@@ -401,6 +401,8 @@ struct TemplateSearchParams {
     QVector<double> scaleFactors = {1.0};
     bool rotation360 = false;
     bool circularMask = false;
+    bool legacyPixelMatch = false;    // AMK-compatible per-pixel color-tolerance match fraction
+    int legacyPixelTolerance = 16;    // Per-channel RGB tolerance when legacyPixelMatch is true (0 at 100%)
 };
 
 struct TemplateMatch {

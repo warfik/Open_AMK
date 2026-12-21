@@ -161,6 +161,7 @@ private:
     QVector<int> m_parentLoop;
     int m_breakpointPc = -1;
     bool m_busy = false;
+    bool m_skipStepDelay = false;
     QSet<QString> m_heldKeys,m_scanKeys;
     QSet<MouseButton> m_heldButtons;
     QMap<QString, QString> m_mockFiles;

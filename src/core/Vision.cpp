@@ -129,6 +129,27 @@ double scoreAt(const QImage& hayArgb, int ox, int oy, const std::vector<PixelPoi
     return std::max(0.0, 1.0 - std::sqrt(static_cast<double>(sqSum) / denom));
 }
 
+double pixelMatchScoreAt(const QImage& hayArgb, int ox, int oy, const std::vector<PixelPoint>& pts,
+                         int tol, int maxMismatches) {
+    int mismatches = 0;
+    const int count = static_cast<int>(pts.size());
+    if (count <= 0) return -1.0;
+    const auto* base = reinterpret_cast<const QRgb*>(hayArgb.constScanLine(oy)) + ox;
+    const auto stride = hayArgb.bytesPerLine() / qsizetype(sizeof(QRgb));
+    for (int i = 0; i < count; ++i) {
+        const auto& pt = pts[static_cast<size_t>(i)];
+        const QRgb hp = base[pt.dy * stride + pt.dx];
+        if (std::abs(qRed(hp) - pt.r) > tol ||
+            std::abs(qGreen(hp) - pt.g) > tol ||
+            std::abs(qBlue(hp) - pt.b) > tol) {
+            if (++mismatches > maxMismatches) {
+                return -1.0; // Early reject
+            }
+        }
+    }
+    return static_cast<double>(count - mismatches) / static_cast<double>(count);
+}
+
 // A rectangular patch can be split into a constant RGB component and a
 // zero-mean component. These are orthogonal. By the reverse triangle
 // inequality, the distance between the norms of the zero-mean components
@@ -270,6 +291,26 @@ TemplateMatch matchSingleScale(const QImage& hayArgb,
     const double denom = static_cast<double>(pts.size()) * 3.0 * 255.0 * 255.0;
     const double minSim = std::clamp(params.minSimilarity, 0.0, 1.0);
     double currentBestSim = minSim - 1e-9;
+
+    if (params.legacyPixelMatch) {
+        const int count = static_cast<int>(pts.size());
+        const int tol = minSim >= 0.9999 ? 0 : std::clamp(params.legacyPixelTolerance, 0, 255);
+        int maxMismatches = static_cast<int>(std::floor((1.0 - minSim) * count + 1e-9));
+        for (int oy = 0; oy <= maxOy; ++oy) {
+            for (int ox = 0; ox <= maxOx; ++ox) {
+                if (!(ox % 64) && !control.poll()) return {};
+                const double s = pixelMatchScoreAt(hayArgb, ox, oy, pts, tol, maxMismatches);
+                if (s >= minSim && s > currentBestSim) {
+                    currentBestSim = s;
+                    best = {true, QPoint(ox, oy), QPoint(ox + nw / 2, oy + nh / 2), QSize(nw, nh), s, scale, 0};
+                    if (s >= 1.0) return best;
+                    maxMismatches = static_cast<int>(std::lround((1.0 - s) * count)) - 1;
+                    if (maxMismatches < 0) return best;
+                }
+            }
+        }
+        return best;
+    }
 
     auto maxSqForSim = [denom](double sim) {
         const double err = std::max(0.0, 1.0 - sim);
@@ -858,11 +899,25 @@ QVector<TemplateMatch> VisionEngine::findAllTemplates(const QImage& haystack,
             auto pts=buildMaskPoints(scaled,params,sc==1.0 ? 128 : 250);
             if (pts.empty() && sc!=1.0) pts=buildMaskPoints(scaled,params);
             if (pts.empty()) continue;
-            const double maxSq=std::pow((1-minSim)*255,2)*3*pts.size()+1e-6;
-            scanExact(hayArgb,scaled,pts,maxSq,control,[&](int x,int y,double score) {
-                if (score>=minSim) matches.add(x,y,scaled.size(),score,sc,0);
-                return true;
-            });
+            if (params.legacyPixelMatch) {
+                const int count = static_cast<int>(pts.size());
+                const int tol = minSim >= 0.9999 ? 0 : std::clamp(params.legacyPixelTolerance, 0, 255);
+                const int maxMismatches = static_cast<int>(std::floor((1.0 - minSim) * count + 1e-9));
+                const int maxOy = hh - nh, maxOx = hw - nw;
+                for (int oy = 0; oy <= maxOy; ++oy) {
+                    for (int ox = 0; ox <= maxOx; ++ox) {
+                        if (!(ox % 64) && !control.poll()) return {};
+                        const double score = pixelMatchScoreAt(hayArgb, ox, oy, pts, tol, maxMismatches);
+                        if (score >= minSim) matches.add(ox, oy, scaled.size(), score, sc, 0);
+                    }
+                }
+            } else {
+                const double maxSq=std::pow((1-minSim)*255,2)*3*pts.size()+1e-6;
+                scanExact(hayArgb,scaled,pts,maxSq,control,[&](int x,int y,double score) {
+                    if (score>=minSim) matches.add(x,y,scaled.size(),score,sc,0);
+                    return true;
+                });
+            }
             if (control.cancelled) return {};
         }
         if (matches.done()) break;

@@ -439,7 +439,8 @@ void parse(Reader& reader, Script& script,int depth) {
             require(score>0 && score<=100);
             a.params={{"imageId",id},{"similarity",score},{"timeoutMs",int(timeout)},
                       {"onNotFound",onMiss=="continue"?"continue":"stop"},{"clickOnFound",!condition},
-                      {"conditionClick",condition},{"moveCursorTopLeft",true},{"legacyUnit",unit}};
+                      {"conditionClick",condition},{"moveCursorTopLeft",true},{"legacyUnit",unit},
+                      {"legacyPixelMatch",true}};
             QVariantList variants;
             for(int i=1;i<=9;++i) {
                 auto suffix=QByteArray::number(i);

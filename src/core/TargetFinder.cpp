@@ -22,6 +22,9 @@ TargetQuery TargetQuery::fromParams(const QVariantMap& p) {
     t.multiScaleHiDpi = p.value("multiScaleHiDpi").toBool();
     t.rotation360 = p.value("rotation360").toBool();
     t.circularMask = p.value("circularMask").toBool();
+    t.legacyPixelMatch = p.value("legacyPixelMatch", false).toBool();
+    if (p.contains("legacyPixelTolerance"))
+        t.legacyPixelTolerance = std::clamp(p.value("legacyPixelTolerance", 16).toInt(), 0, 255);
     if (p.value("roiW").toInt() > 0 && p.value("roiH").toInt() > 0)
         t.roi = QRect(p.value("roiX").toInt(),p.value("roiY").toInt(),
                       p.value("roiW").toInt(),p.value("roiH").toInt());
@@ -96,6 +99,17 @@ TargetResult locateTarget(const QImage& frame, const QRect& capture,
     auto p = query.primary;
     p.roi = {}; // capture is already intersected with the user-defined ROI
     const bool requireMotion = !last && query.onlyMoving;
+    if (p.legacyPixelMatch && !last && query.index == 1 && !query.countAll &&
+        query.neighbor == N::None && !requireMotion) {
+        const auto best = VisionEngine::findTemplate(frame, image, p, keepGoing);
+        if (cancelled()) return {};
+        if (best.found) {
+            result.primaryCount = 1;
+            result.count = 1;
+            result.match = normalized(best);
+        }
+        return result;
+    }
     // Keep the same spatial ordering for every index, even when the caller
     // does not request the total count.
     QVector<TemplateMatch> before;

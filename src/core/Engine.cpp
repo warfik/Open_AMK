@@ -789,6 +789,7 @@ bool ScriptEngine::evaluateCondition(const Action& act, bool& outResult, QString
                 if (errorDetail) *errorDetail = detail;
                 return false;
             }
+            if (found && errorDetail && !detail.isEmpty()) *errorDetail = detail;
             outResult = found;
             return true;
         }
@@ -1287,7 +1288,9 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
         case ActionType::SearchPicture: {
             bool found = false;
             const bool click = act.params.value(QStringLiteral("clickOnFound"), true).toBool();
-            return executeSearchPicture(act, click, found, outDetail);
+            const bool ok = executeSearchPicture(act, click, found, outDetail);
+            if (!found) m_skipStepDelay = true;
+            return ok;
         }
 
         // String / Text functions
@@ -1375,6 +1378,9 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                 return false;
             }
             outDetail = cond ? QStringLiteral("true") : QStringLiteral("false");
+            if (cond && !condErr.isEmpty()) {
+                outDetail += QStringLiteral(" (") + condErr + QStringLiteral(")");
+            }
             if (!cond) {
                 if (m_ifToElse.contains(m_pc)) {
                     nextPcOverride = m_ifToElse.value(m_pc) + 1;
@@ -2292,6 +2298,7 @@ bool ScriptEngine::stepOnce(bool manual) {
     if (!serviceEvents()) return false;
     QString detail;
     int nextPcOverride = -1;
+    m_skipStepDelay = false;
     const bool ok = executeAction(act, detail, nextPcOverride);
     ++m_stepsExecuted;
     emit stepFinished(curIdx, ok, detail);
@@ -2316,7 +2323,7 @@ bool ScriptEngine::stepOnce(bool manual) {
         }
     }
 
-    if (act.delayMs > 0 && act.type != ActionType::Delay && !waitScaled(act.delayMs)) return false;
+    if (!m_skipStepDelay && act.delayMs > 0 && act.type != ActionType::Delay && !waitScaled(act.delayMs)) return false;
     // Start measuring the body only after the header's one-off post-step delay.
     if (act.type == ActionType::ForLoop && !m_loopStack.isEmpty() &&
         m_loopStack.last().startIndex == curIdx && m_loopStack.last().durationMs)
