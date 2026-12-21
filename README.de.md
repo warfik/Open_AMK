@@ -6,9 +6,9 @@ OpenAMK ist ein unabhängig entwickelter Editor für Maus- und Tastaturautomatis
 
 ## Downloads
 
-Der [Release-Workflow](.github/workflows/build.yml) veröffentlicht die Pakete nach erfolgreichen Tests auf allen drei Plattformen. Die Direktlinks funktionieren ab der ersten stabilen Veröffentlichung mit diesen Dateien.
+Der [Release-Workflow](.github/workflows/build.yml) veröffentlicht die Pakete für Plattformen mit erfolgreichem Build und bestandenen Tests. Die Direktlinks funktionieren ab der ersten stabilen Veröffentlichung mit diesen Dateien.
 
-[Windows x64 ZIP](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.zip) · [Windows x64 EXE](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.exe) · [Linux x86_64 DEB](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.deb) · [Linux x86_64 TAR.GZ](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.tar.gz) · [macOS arm64 DMG](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-arm64.dmg) · [SHA-256](https://github.com/warfik/Open_AMK/releases/latest/download/SHA256SUMS.txt)
+[Windows x64 ZIP](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.zip) · [Windows x64 EXE](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.exe) · [Linux x86_64 DEB](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.deb) · [Linux x86_64 TAR.GZ](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.tar.gz) · [macOS arm64 DMG](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-arm64.dmg) · [macOS Intel DMG](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-x86_64.dmg) · [SHA-256](https://github.com/warfik/Open_AMK/releases/latest/download/SHA256SUMS.txt)
 
 [GitHub Releases](https://github.com/warfik/Open_AMK/releases) · [GitHub Actions](https://github.com/warfik/Open_AMK/actions) · [MIT](LICENSE)
 

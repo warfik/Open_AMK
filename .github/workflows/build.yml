@@ -26,6 +26,8 @@ jobs:
             target: Linux-x86_64
           - os: macos-latest
             target: macOS-arm64
+          - os: macos-15-intel
+            target: macOS-x86_64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -73,7 +75,7 @@ jobs:
           set -o pipefail
           bash scripts/build_macos.sh --package 2>&1 | tee "$RUNNER_TEMP/build.log"
           mkdir release
-          cp dist/*.dmg release/OpenAMK-macOS-arm64.dmg
+          cp dist/*.dmg release/OpenAMK-${{ matrix.target }}.dmg
       - name: Summarize compiler and test failures
         if: failure()
         shell: bash
@@ -91,7 +93,7 @@ jobs:
 
   publish:
     needs: package
-    if: github.event_name == 'release' && github.event.action == 'published'
+    if: always() && github.event_name == 'release' && github.event.action == 'published'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
