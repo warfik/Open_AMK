@@ -1,0 +1,73 @@
+{
+  "actions": [
+    {
+      "type": "CreateObject",
+      "params": {
+        "object": "dict",
+        "progId": "Scripting.Dictionary"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_com-0"
+    },
+    {
+      "type": "OleSetProperty",
+      "params": {
+        "object": "dict",
+        "member": "CompareMode",
+        "params": "[1]"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_com-1"
+    },
+    {
+      "type": "OleInvoke",
+      "params": {
+        "object": "dict",
+        "member": "Add",
+        "flag": "method",
+        "params": "[\"city\",\"Казань\"]",
+        "var": "unused"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_com-2"
+    },
+    {
+      "type": "OleGetProperty",
+      "params": {
+        "object": "dict",
+        "member": "Item",
+        "params": "[\"CITY\"]",
+        "var": "city"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_com-3"
+    },
+    {
+      "type": "OleRelease",
+      "params": {
+        "object": "dict"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_com-4"
+    },
+    {
+      "type": "MessageBox",
+      "params": {
+        "text": "Значение из словаря — %city%",
+        "timeoutMs": 4500
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_com-5"
+    }
+  ],
+  "format": "openamk",
+  "version": 1,
+  "name": "Словарь COM",
+  "images": {}
+}

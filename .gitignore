@@ -66,3 +66,29 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# Qt build and local reference material
+build/
+build-*/
+dist/
+.deps/
+.buildenv/
+*.user
+*.suo
+*.sdf
+*.opensdf
+.vs/
+CMakeUserPresets.json
+/AMaK/
+/video/
+/aqtinstall.log
+/dist/
+
+/Git/
+__pycache__/
+*.pyc
+*.amk
+*.mp4
+.env
+*.pfx
+*.pem

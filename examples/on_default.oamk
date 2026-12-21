@@ -1,0 +1,21 @@
+{
+  "format": "openamk",
+  "version": 1,
+  "name": "on_default",
+  "images": {},
+  "actions": [
+    {
+      "id": "on_default-1",
+      "type": "InvokeDefaultHandler",
+      "params": {
+        "form": "%Window%",
+        "message": "%WindowMessage%",
+        "wParam": "%WParam%",
+        "lParam": "%LParam%",
+        "var": "defaultResult"
+      },
+      "delayMs": 0,
+      "enabled": true
+    }
+  ]
+}

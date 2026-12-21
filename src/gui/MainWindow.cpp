@@ -1,0 +1,784 @@
+#include "gui/MainWindow.hpp"
+#include "gui/Dialogs.hpp"
+#include "gui/Icons.hpp"
+#include "gui/Picture.hpp"
+#include "gui/ToolsDialogs.hpp"
+#include "gui/Transfer.hpp"
+#include "core/Localization.hpp"
+#include "core/Packager.hpp"
+#include "core/PlatformDryRun.hpp"
+#include "core/RecordText.hpp"
+#include <QtWidgets>
+#include "gui/StepOutline.hpp"
+
+namespace openamk {
+using A = ActionType;
+namespace {
+struct Group { QString title; Icon icon; QVector<A> types; };
+
+QVector<Group> categories() {
+    return {
+        {L("cat.mouse"), Icon::Mouse, {A::MouseClick, A::MouseDoubleClick, A::MouseMove, A::MouseScroll, A::MouseDown, A::MouseUp,
+            A::MouseMoveRelative, A::MouseDrag, A::MouseMoveRandom, A::MouseMoveSmooth, A::GetCursorPos}},
+        {L("cat.keyboard"), Icon::Keys, {A::KeyPress, A::TypeText, A::KeyDown, A::KeyUp, A::PasteText}},
+        {T("Image / Smart Click", "Картинка / Умный клик", "Bild / Smart-Klick"), Icon::Eye,
+            {A::SearchPicture, A::IfPictureExists, A::SearchPixelColor, A::GetPixelColor, A::IfPixelColor,
+             A::SaveScreenshot}},
+        {T("Windows", "Окна", "Fenster"), Icon::Window, {A::SwitchToWindow, A::WaitForWindow, A::CloseWindow,
+            A::MinimizeWindow, A::MaximizeWindow, A::MoveResizeWindow, A::IfWindowExists}},
+        {T("Files & CSV", "Файлы и CSV", "Dateien & CSV"), Icon::Folder, {A::OpenFileOrProgram, A::OpenWebsite,
+            A::CopyFile, A::DeleteFile, A::WriteFile, A::ReadFileToVar, A::FindFiles,
+            A::CsvReadCell, A::CsvWriteCell, A::IfFileExists}},
+        {T("Conditions (If / Else)", "Условия (If / Else)", "Bedingungen (If / Else)"), Icon::Condition,
+            {A::IfVariableEquals, A::IfVariableNotEquals, A::IfVariableGreater, A::IfVariableLess,
+             A::IfStringContains, A::IfFileExists, A::IfWindowExists, A::IfPictureExists, A::IfPixelColor, A::Else, A::EndIf,
+             A::Switch, A::Case, A::Default, A::EndSwitch}},
+        {T("Variables & Math (XY)", "Переменные и формулы (XY)", "Variablen & Formeln (XY)"), Icon::Variable,
+            {A::SetVariable, A::EvalExpression, A::AddVariable, A::SubVariable, A::MulVariable, A::DivVariable,
+             A::RandomNumber, A::RemoveVariable, A::ArrayGet, A::ArraySet}},
+        {T("Loops (For / While)", "Циклы (For / While)", "Schleifen (For / While)"), Icon::Loop,
+            {A::ForLoop, A::EndFor, A::WhileLoop, A::EndWhile, A::ExitLoop, A::ContinueLoop, A::Label, A::Goto}},
+        {T("Functions (Text / Array / JSON)", "Функции (Строки / Массивы / JSON)", "Funktionen (Text / Array / JSON)"), Icon::Function,
+            {A::StringUppercase, A::StringLowercase, A::StringRandom, A::StringReplace, A::StringSubstring,
+             A::StringLength, A::StringRegexMatch, A::ArraySplit, A::ArrayJoin, A::JsonGet, A::JsonSet}},
+        {T("Script", "Сценарий", "Skript"), Icon::Script,
+            {A::Delay, A::Comment, A::MessageBox, A::Beep, A::SetClipboard, A::GetClipboard,
+             A::RunCommand, A::CallScript, A::GetScriptArgument, A::ExitScript, A::StopScript, A::PlayRecord}}
+    };
+}
+
+const QString fileFilter = QStringLiteral("OpenAMK / AMaK (*.oamk *.amk)");
+} // namespace
+
+MainWindow::MainWindow(const QString& path, bool renderOnly)
+    : native(renderOnly ? createDryRunPlatform() : createNativePlatform()), engine(createDryRunPlatform()) {
+    options.language = Localization::instance().currentLanguage();
+    setMinimumSize(640, 370);
+    resize(QSize(options.language==Language::De?800:708,396).boundedTo(screen()->availableGeometry().size()-QSize(40,76)));
+    history.clear(script);
+    saved = ScriptIO::serializeToJson(script);
+    buildUi();
+    if (renderOnly) {
+        setAttribute(Qt::WA_DontShowOnScreen);
+        dry->setChecked(true);
+        if (!path.isEmpty()) {
+            Script doc;
+            if (ScriptIO::loadFromFile(path,doc)) resetDocument(std::move(doc),path);
+            else setProperty("renderError",true);
+        }
+        return;
+    }
+    setupPlayback();
+    if (!path.isEmpty()) load(path);
+    else if (options.autoLoadLastFile && QFileInfo::exists(options.lastFilePath)) load(options.lastFilePath);
+    if (native.isWayland) status->setText(L("msg.wayland_warn"));
+}
+
+MainWindow::~MainWindow() {
+    recordCountdownTimer.stop();
+    scheduler.stop();
+    native.hotkeys->unregisterAll();
+    native.hotkeys->setCallback({});
+    recording = false;
+    if (native.recorder->isRecording()) native.recorder->stop();
+    delete panel.data();
+}
+
+void MainWindow::buildUi() {
+    const bool rebuilding = bar != nullptr;
+    bool test = false, useCount = false, useTime = false, errors = true, bg = false, focus = true, poweroff = false;
+    int times = 10, mins = 1, unitIdx = 1, rate = 100, row = -1;
+    QString logs, vars;
+    if (rebuilding) {
+        test = dry->isChecked(); useCount = countMode->isChecked(); useTime = timeMode->isChecked();
+        times = count->value(); mins = minutes->value(); unitIdx = timeUnit ? timeUnit->currentIndex() : 1;
+        rate = speed->value(); row = table->currentRow();
+        errors = stopOnError->isChecked(); bg = background->isChecked(); focus = returnFocus->isChecked();
+        poweroff = shutdownAfter && shutdownAfter->isChecked();
+        logs = log->toPlainText(); vars = variables->toPlainText();
+        delete takeCentralWidget();
+        removeToolBar(bar); delete bar;
+        recBtn = nullptr; smartBtn = nullptr;
+        auto menus = menuBar()->findChildren<QMenu*>(QString(), Qt::FindDirectChildrenOnly);
+        menuBar()->clear();
+        for (auto* m : menus) m->deleteLater();
+        mutating.clear(); selectionOnly.clear(); context.clear();
+    }
+
+    auto menu = [this](const char* name) { return menuBar()->addMenu(L(name)); };
+    auto* file = menu("menu.file");
+    auto* change = menu("menu.edit");
+    auto* insertMenu = menu("menu.insert");
+    auto* tools = menu("menu.tools");
+    auto* lang = menu("menu.language");
+    auto* help = menu("menu.help");
+
+    bar = addToolBar("OpenAMK");
+    bar->setMovable(false);
+    bar->setIconSize(QSize(32, 32));
+
+    auto add = [this](QMenu* m, const QString& text, auto fn, const QKeySequence& key = QKeySequence(), bool lock = true) {
+        auto* a = m->addAction(text);
+        if (!key.isEmpty()) a->setShortcut(key);
+        if (lock) mutating << a;
+        connect(a, &QAction::triggered, this, [this, fn, lock] { if (!lock || !busy()) fn(); });
+        return a;
+    };
+    auto button = [this](QAction* a, Icon icon, const QString& label = {}) {
+        a->setIcon(iconFor(icon));
+        bar->addAction(a);
+        auto* b = qobject_cast<QToolButton*>(bar->widgetForAction(a));
+        if (!label.isEmpty() && b) {
+            a->setIconText(label);
+            b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        }
+        return b;
+    };
+
+    add(file, L("file.new"), [this] { if (canReplace()) resetDocument({}, {}); }, QKeySequence::New);
+    button(add(file, L("file.open"), [this] {
+        const auto path = QFileDialog::getOpenFileName(this, L("file.open"), {}, fileFilter);
+        if (!path.isEmpty()) load(path);
+    }, QKeySequence::Open), Icon::Folder);
+    auto* recent = file->addMenu(L("file.recent"));
+    connect(recent, &QMenu::aboutToShow, this, [this, recent] {
+        recent->clear();
+        if (options.recentFiles.empty()) recent->addAction(L("file.recent_empty"))->setEnabled(false);
+        for (const auto& path : options.recentFiles) {
+            recent->addAction(QDir::toNativeSeparators(path), this, [this, path] { load(path); });
+        }
+    });
+    button(add(file, L("file.save"), [this] { save(false); }, QKeySequence::Save), Icon::Save);
+    add(file, L("file.save_as"), [this] { save(true); }, QKeySequence::SaveAs);
+    file->addSeparator();
+    add(file,T("Export AMK 109…","Экспорт AMK 109…","AMK 109 exportieren…"),[this] {
+        auto path=QFileDialog::getSaveFileName(this,"AMK 109","Export.amk","AMaK (*.amk)");
+        if (path.isEmpty()) return;
+        if(!path.endsWith(".amk",Qt::CaseInsensitive)) path+=".amk";
+        QString err;
+        if (!ScriptIO::writeLegacy(path,script,&err)) showError(err);
+    });
+    file->addSeparator();
+    add(file, T("Import steps…", "Импорт шагов…", "Schritte importieren…"), [this] {
+        const auto rows = selected();
+        const int pos = rows.isEmpty() ? int(script.actions.size()) : rows.last()+1;
+        auto draft = script;
+        if (importSteps(this, draft, pos)) commit(std::move(draft), pos);
+    });
+    selectionOnly << add(file, T("Export selected steps…", "Экспорт выделенных шагов…",
+                                "Ausgewählte Schritte exportieren…"), [this] {
+        exportSteps(this, script, selected());
+    });
+    add(file, T("Import recording (.txt)…", "Импорт записи (.txt)…", "Aufnahme importieren (.txt)…"), [this] { importText(); });
+    exportRecord = add(file, T("Export recording (.txt)…", "Экспорт записи (.txt)…", "Aufnahme exportieren (.txt)…"), [this] { exportText(); });
+#if defined(Q_OS_WIN)
+    const QString compileLabel = L("file.compile_exe");
+#elif defined(Q_OS_MACOS)
+    const QString compileLabel = T("Compile to App…", "Скомпилировать в App…", "Als App kompilieren…");
+#else
+    const QString compileLabel = T("Compile to Executable…", "Скомпилировать в бинарник…", "Als ausführbare Datei kompilieren…");
+#endif
+    add(file, compileLabel, [this] { compile(); });
+    file->addSeparator();
+    add(file, L("file.exit"), [this] { close(); }, QKeySequence::Quit);
+
+    auto restore = [this](Script snapshot) {
+        // A Save As can change the name without adding an editing operation.
+        snapshot.name = script.name;
+        script = std::move(snapshot);
+        dirty = ScriptIO::serializeToJson(script) != saved;
+        refresh(qMin(table->currentRow(), int(script.actions.size()) - 1));
+    };
+    undo = add(change, L("edit.undo"), [this, restore] { restore(history.undo()); }, QKeySequence::Undo);
+    redo = add(change, L("edit.redo"), [this, restore] { restore(history.redo()); }, QKeySequence::Redo);
+    change->addSeparator();
+    auto only = [this, change, &add](const QString& name, auto fn, const QKeySequence& key) {
+        auto* a = add(change, name, fn, key); selectionOnly << a; return a;
+    };
+    auto* cut = only(L("edit.cut"), [this] { copy(true); }, QKeySequence::Cut);
+    auto* cp = only(L("edit.copy"), [this] { copy(false); }, QKeySequence::Copy);
+    pasteAction = add(change, L("edit.paste"), [this] { paste(); }, QKeySequence::Paste);
+    change->addSeparator();
+    auto* addActionMenu = change->addMenu(T("Add Action", "Добавить действие", "Aktion hinzufügen"));
+    auto* update = only(L("dlg.action.title"), [this] { edit(); }, QKeySequence(Qt::Key_Return));
+    auto* del = only(L("edit.delete"), [this] { erase(); }, QKeySequence::Delete);
+    auto* up = only(L("edit.move_up"), [this] { move(-1); }, QKeySequence("Ctrl+Up"));
+    auto* down = only(L("edit.move_down"), [this] { move(1); }, QKeySequence("Ctrl+Down"));
+    auto flip = [this](bool bp) {
+        auto draft = script;
+        for (int i : selected()) {
+            auto& a = draft.actions[i];
+            if (bp) a.breakpoint = !a.breakpoint; else a.enabled = !a.enabled;
+        }
+        commit(draft, table->currentRow());
+    };
+    auto* enable = only(L("edit.toggle_enable"), [flip] { flip(false); }, QKeySequence("Ctrl+E"));
+    auto* bp = only(L("edit.toggle_breakpoint"), [flip] { flip(true); }, QKeySequence("F9"));
+    context = {update, cut, cp, pasteAction, up, down, enable, bp, del};
+    change->addSeparator();
+    add(change, L("edit.select_all"), [this] { table->selectAll(); }, QKeySequence::SelectAll);
+    add(change, L("edit.find"), [this] { find(false); }, QKeySequence::Find);
+    add(change, T("Find next", "Найти далее", "Weitersuchen"), [this] { find(true); }, QKeySequence("F3"));
+    add(change, L("edit.batch_delays"), [this] { batchDelay(); });
+
+    // --- Hero Toolbar Buttons: RECORD, SMART CLICK, PLAY ---
+    bar->addSeparator();
+
+    recAction = add(insertMenu, L("tools.record"), [this] { record(); },
+                    QKeySequence::fromString(options.hotkeys.recordToggle, QKeySequence::PortableText), false);
+    recBtn = button(recAction, Icon::Record, L("tb.record"));
+    recBtn->setObjectName("recordBtn");
+    recBtn->setPopupMode(QToolButton::MenuButtonPopup);
+    auto* recMenu = new QMenu(recBtn);
+    connect(recMenu, &QMenu::aboutToShow, this, [this, recMenu] {
+        recMenu->clear();
+        auto* startAct = recMenu->addAction(iconFor(Icon::Record),
+            capturing()
+                ? T("Stop Recording (%1)", "Остановить запись (%1)", "Aufnahme stoppen (%1)").arg(options.hotkeys.stopPlay)
+                : T("Start Recording (%1)", "Начать запись (%1)", "Aufnahme starten (%1)").arg(options.hotkeys.recordToggle));
+        connect(startAct, &QAction::triggered, this, [this] { record(); });
+        recMenu->addSeparator();
+        auto makeOpt = [&](const QString& label, bool current, auto setter) {
+            auto* a = recMenu->addAction(label);
+            a->setCheckable(true);
+            a->setChecked(current);
+            a->setEnabled(!busy());
+            connect(a, &QAction::toggled, this, [this, setter](bool on) {
+                setter(on);
+                AppSettingsStore::save(options);
+            });
+        };
+        makeOpt(L("dlg.options.rec_move"), options.record.recordMouseMove,
+                [this](bool on) { options.record.recordMouseMove = on; });
+        makeOpt(L("dlg.options.rec_click"), options.record.recordMouseClick,
+                [this](bool on) { options.record.recordMouseClick = on; });
+        makeOpt(L("dlg.options.rec_key"), options.record.recordKeyboard,
+                [this](bool on) { options.record.recordKeyboard = on; });
+        makeOpt(L("dlg.options.spy_mode"), options.record.spyMode,
+                [this](bool on) { options.record.spyMode = on; });
+        recMenu->addSeparator();
+        auto* openDlg = recMenu->addAction(L("dlg.record.title") + QStringLiteral("…"));
+        openDlg->setEnabled(!busy());
+        connect(openDlg, &QAction::triggered, this, [this] { insert(A::PlayRecord, false); });
+        auto* impAct = recMenu->addAction(T("Import recording (.txt)…", "Импорт записи (.txt)…", "Aufnahme importieren (.txt)…"));
+        impAct->setEnabled(!busy());
+        connect(impAct, &QAction::triggered, this, [this] { importText(); });
+    });
+    recBtn->setMenu(recMenu);
+
+    auto* smart = add(insertMenu, L("tb.smart_click"), [this] { quickSmartClick(A::SearchPicture, true); }, QKeySequence("Shift+F11"));
+    smartBtn = button(smart, Icon::Eye, L("tb.smart_click"));
+    smartBtn->setObjectName("smartBtn");
+    smartBtn->setPopupMode(QToolButton::MenuButtonPopup);
+    auto* smartMenu = new QMenu(smartBtn);
+    connect(smartMenu, &QMenu::aboutToShow, this, [this, smartMenu] {
+        smartMenu->clear();
+        auto* setup = smartMenu->addAction(iconFor(Icon::Edit),
+            T("Configure Smart Click…", "Настроить умный клик…", "Smart-Klick einstellen…"));
+        setup->setEnabled(!busy());
+        connect(setup, &QAction::triggered, this, [this] { insert(A::SearchPicture); });
+        smartMenu->addSeparator();
+        auto* cutClick = smartMenu->addAction(iconFor(Icon::Eye),
+            T("Smart Click — Cut from Screen (%1)", "Умный клик — вырезать с экрана (%1)",
+              "Smart-Klick — vom Bildschirm (%1)").arg(options.hotkeys.cutPicture));
+        cutClick->setEnabled(!busy());
+        connect(cutClick, &QAction::triggered, this, [this] { quickSmartClick(A::SearchPicture, true); });
+
+        auto* cutCond = smartMenu->addAction(iconFor(Icon::Condition),
+            T("If Image Found — Cut from Screen", "Если картинка найдена — вырезать с экрана",
+              "Wenn Bild gefunden — vom Bildschirm"));
+        cutCond->setEnabled(!busy());
+        connect(cutCond, &QAction::triggered, this, [this] { quickSmartClick(A::IfPictureExists, true); });
+
+        smartMenu->addSeparator();
+        auto* fromFile = smartMenu->addAction(iconFor(Icon::Folder),
+            T("Search Picture — Load from File…", "Поиск картинки — загрузить из файла…",
+              "Bild suchen — aus Datei laden…"));
+        fromFile->setEnabled(!busy());
+        connect(fromFile, &QAction::triggered, this, [this] { quickSmartClick(A::SearchPicture, false); });
+    });
+    smartBtn->setMenu(smartMenu);
+
+    insertMenu->addSeparator();
+    playAction = add(tools, L("tools.run"), [this] { start(); }, QKeySequence("F5"));
+    button(playAction, Icon::Play, L("tb.play"))->setObjectName("play");
+    pauseAction = add(tools, L("tools.pause"), [this] { pause(); }, QKeySequence("F6"), false);
+    pauseAction->setIcon(iconFor(Icon::Pause));
+    stopAction = add(tools, L("tools.stop"), [this] { stop(); }, QKeySequence("Esc"), false);
+    stopAction->setIcon(iconFor(Icon::Stop));
+    stepAction = add(tools, L("tools.step"), [this] { runStep(true); }, QKeySequence("F10"), false);
+    stepAction->setIcon(iconFor(Icon::Step));
+
+    bar->addSeparator();
+    button(update, Icon::Edit);
+    button(down, Icon::Down);
+    button(up, Icon::Up);
+    button(del, Icon::Remove);
+    bar->addSeparator();
+
+    auto* aboutAct = add(help, L("help.about"), [this] { QMessageBox::about(this, "OpenAMK", L("help.about_body")); });
+    add(help, T("Example script", "Пример сценария", "Beispielskript"), [this] { example(); });
+    add(help, T("Smart Click help","Как настроить умный клик","Hilfe zu Smart-Klick"),
+        [this]{ showSmartClickHelp(this); },QKeySequence::HelpContents);
+    button(aboutAct, Icon::Help);
+
+    auto* spacer = new QWidget;
+    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    bar->addWidget(spacer);
+    dry = new QCheckBox(T("Simulate", "Симуляция", "Simulation"));
+    dry->setObjectName("simulate");
+    dry->setChecked(test);
+    dry->setToolTip(L("playopt.dry_run"));
+
+    connect(dry, &QCheckBox::toggled, this, [this](bool safe) {
+        if (!safe && native.ensurePermissions) {
+            QString diag;
+            if (!native.ensurePermissions(true, &diag) && !diag.isEmpty()) {
+                QMessageBox::information(this, "OpenAMK", diag);
+            }
+        }
+        syncState();
+    });
+
+    tools->addSeparator();
+    add(tools, L("tools.auto_hotkey"), [this] {
+        native.hotkeys->unregisterAll();
+        if (editBindings(this, bindings)) AppSettingsStore::saveHotkeyBindings(bindings);
+        bindShortcuts();
+    });
+    add(tools, L("tools.scheduler"), [this] {
+        auto tasks = scheduler.tasks();
+        if (editTasks(this, tasks)) { scheduler.setTasks(tasks); AppSettingsStore::saveScheduledTasks(scheduler.tasks()); }
+    });
+    add(tools, L("tools.mouse_clicker"), [this] { tool(true); });
+    add(tools, L("tools.key_presser"), [this] { tool(false); });
+    add(tools, L("tools.rename_var"), [this] { rename(); });
+    add(tools, L("tools.debug_run"), [this] { start(true); }, QKeySequence("Ctrl+F5"));
+    tools->addSeparator();
+    add(tools, L("tools.options"), [this] {
+        native.hotkeys->unregisterAll();
+        if (editOptions(this, options)) { AppSettingsStore::save(options); refresh(table->currentRow()); }
+        bindShortcuts();
+        syncState();
+    }, QKeySequence("Ctrl+,"));
+
+    auto* languageGroup = new QActionGroup(lang);
+    for (auto language : {Language::En, Language::Ru, Language::De}) {
+        auto* a = add(lang, QStringList{"English", "Русский", "Deutsch"}.at(int(language)), [this, language] {
+            if (language == options.language) return;
+            options.language = language;
+            Localization::instance().setLanguage(language);
+            QTimer::singleShot(0, this, [this] { buildUi(); });
+        });
+        a->setCheckable(true);
+        languageGroup->addAction(a);
+        a->setChecked(language == options.language);
+    }
+
+    // --- Central Compact Layout: Narrow Left Icon Rail + Steps Table + Slim Play Options ---
+    auto* center = new QWidget;
+    setCentralWidget(center);
+    auto* body = new QHBoxLayout(center);
+    body->setContentsMargins(0, 0, 0, 0);
+    body->setSpacing(0);
+
+    rail = new QFrame;
+    rail->setObjectName("railPanel");
+    rail->setFixedWidth(46);
+    auto* stack = new QVBoxLayout(rail);
+    stack->setContentsMargins(3, 4, 3, 4);
+    stack->setSpacing(0);
+    body->addWidget(rail);
+
+    for (const auto& group : categories()) {
+        auto* m = insertMenu->addMenu(iconFor(group.icon), group.title);
+        auto* b = new RailButton(m);
+        auto* editSub = addActionMenu->addMenu(iconFor(group.icon), group.title);
+        b->setObjectName("rail");
+        b->setToolTip(group.title);
+        b->setAccessibleName(group.title);
+        b->setIcon(iconFor(group.icon));
+        b->setIconSize(QSize(24, 24));
+        b->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        b->setFixedSize(40, 28);
+        stack->addWidget(b);
+        if (group.icon==Icon::Function) {
+            auto* call=add(m,T("Functions…","Вызвать функцию…","Funktionen…"),[this]{
+                QDialog box(this);
+                box.setWindowTitle(T("Call Function","Вызов функции","Funktionsaufruf"));
+                auto* layout=new QVBoxLayout(&box);
+                layout->addWidget(new QLabel(T("Select a built-in function. Type part of its name to filter the list.",
+                    "Введите часть имени для поиска. После выбора откроются параметры.",
+                    "Zum Filtern einen Teil des Funktionsnamens eingeben.")));
+                auto* choice=new QComboBox;
+                choice->setEditable(true);
+                choice->setInsertPolicy(QComboBox::NoInsert);
+                choice->setMaxVisibleItems(24);
+                QMap<QString,QPair<A,QString>> functions;
+#define AMK_ACTION(id,schema) functions.insert(QStringLiteral(#id),qMakePair(A::id,QStringLiteral(schema)));
+#include "core/DataActions.inc"
+#undef AMK_ACTION
+                choice->addItems(functions.keys());
+                choice->completer()->setFilterMode(Qt::MatchContains);
+                choice->completer()->setCaseSensitivity(Qt::CaseInsensitive);
+                auto* select=new QFormLayout;
+                select->setRowWrapPolicy(QFormLayout::DontWrapRows);
+                select->addRow(T("Select Function","Выберите функцию","Funktion auswählen"),choice);
+                layout->addLayout(select);
+                auto* groupBox=new QGroupBox(box.windowTitle());
+                auto* args=new QVBoxLayout(groupBox);
+                auto* signature=new QLabel;
+                signature->setMinimumWidth(420);
+                signature->setWordWrap(true);
+                args->addWidget(signature);
+                layout->addWidget(groupBox,1);
+                auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
+                buttons->setCenterButtons(true);
+                buttons->button(QDialogButtonBox::Ok)->setText(L("dlg.common.ok"));
+                buttons->button(QDialogButtonBox::Cancel)->setText(L("dlg.common.cancel"));
+                buttons->button(QDialogButtonBox::Cancel)->setMinimumWidth(86);
+                buttons->button(QDialogButtonBox::Ok)->setMinimumWidth(86);
+                layout->addWidget(buttons);
+                auto updateSignature=[&]{
+                    auto it=functions.constFind(choice->currentText());
+                    buttons->button(QDialogButtonBox::Ok)->setEnabled(it!=functions.cend());
+                    if(it==functions.cend()){signature->clear();return;}
+                    auto argsList=it.value().second.split(' ');
+                    const bool out=argsList.removeAll("var")>0;
+                    signature->setText((out?QString("Set <u>ReturnValue</u> = "):QString("Call "))+it.key()+
+                        "(<span style='color:#b62626'><u>"+argsList.join("</u>, <u>")+"</u></span>)");
+                };
+                connect(choice,&QComboBox::currentTextChanged,&box,updateSignature);
+                connect(buttons,&QDialogButtonBox::accepted,&box,&QDialog::accept);
+                connect(buttons,&QDialogButtonBox::rejected,&box,&QDialog::reject);
+                updateSignature();
+                box.setMinimumSize(515,210);
+                choice->lineEdit()->selectAll();
+                if(box.exec()==QDialog::Accepted && functions.contains(choice->currentText()))
+                    insert(functions.value(choice->currentText()).first);
+            });
+            call->setObjectName("functionPicker");
+            editSub->addAction(call);
+            m->addSeparator();
+            QMap<QString,QMenu*> sets;
+            for(int i=int(A::Array_Create);i<int(A::PlayRecord);++i) {
+                if(i>=int(A::CreateWindow) && i<=int(A::EndWindow))continue;
+                auto type=A(i);
+                const auto cmd=actionTypeToString(type);
+                const auto category=type>=A::CreateObject && type<=A::OleRelease?QString("COM / OLE"):
+                    (type>=A::SetWindowCommandHandler && type<=A::GetDlgCtrlID) || type==A::EnableControl || type==A::InvokeDefaultHandler?T("Controls","Элементы окна","Steuerelemente"):
+                    type>=A::DateTime && type<=A::DayOfWeek?QString("DateTime"):
+                    type==A::CreateRect?QString("Rect"):cmd.contains('_')?cmd.section('_',0,0):QString("System");
+                if(!sets.contains(category)) {
+                    const QString label=category=="XLS"?T("Excel Functions","Функции Excel","Excel-Funktionen"):
+                        category=="Array"?T("Array Functions","Массивы","Array-Funktionen"):
+                        category=="Database"?T("Database Functions","Базы данных","Datenbanken"):
+                        category=="String"?T("String Functions","Строки","Textfunktionen"):
+                        category=="System"?T("System Functions","Системные функции","Systemfunktionen"):
+                        category=="Rect"?T("Rectangles","Прямоугольники","Rechtecke"):
+                        category=="DateTime"?T("Date and time","Дата и время","Datum und Uhrzeit"):category;
+                    sets[category]=m->addMenu(label);
+                    editSub->addMenu(sets[category]);
+                }
+                add(sets[category],cmd,[this,type]{insert(type);});
+            }
+            m->addSeparator();
+        }
+        for (A t : group.types) {
+            if(t==A::MouseMove || t==A::MouseMoveRelative || t==A::MouseMoveRandom || t==A::KeyDown)m->addSeparator();
+            const auto title=t==A::MouseClick?T("Left Click","Левый щелчок","Linksklick"):actionLabel(t);
+            auto* a = add(m, title, [this, t] {
+                if(t==A::MouseClick || t==A::MouseDoubleClick){insertWithParams(t,{{"button","left"}});return;}
+                if (t == A::SearchPicture || t == A::IfPictureExists) quickSmartClick(t, true);
+                else insert(t, false);
+            });
+            a->setObjectName("insert_" + actionTypeToString(t));
+            editSub->addAction(a);
+            if (t == A::MouseClick) {
+                auto* rClick = add(m, T("Right click", "Правый щелчок", "Rechtsklick"), [this] {
+                    insertWithParams(A::MouseClick, {{"button", "right"}});
+                });
+                editSub->addAction(rClick);
+            } else if(t==A::MouseDoubleClick){
+                auto* custom=add(m,T("Click at position…","Щелчок по координатам…","Klick an Position…"),[this]{insert(A::MouseClick);});
+                editSub->addAction(custom);
+            } else if (t == A::MouseDrag) {
+                auto* relDrag = add(m, T("Relative drag", "Относительное перетаскивание", "Relatives Ziehen"), [this] {
+                    insertWithParams(A::MouseDrag, {{"relative", true}});
+                });
+                editSub->addAction(relDrag);
+            }
+        }
+        if(group.icon==Icon::Window){
+            m->addSeparator();
+            QMenu* controls=nullptr;
+            for(int i=int(A::CreateWindow);i<=int(A::EndWindow);++i){
+                auto t=A(i);
+                if(t==A::CreateEdit){
+                    controls=m->addMenu(T("Create Control","Создать элемент","Steuerelement erstellen"));
+                    editSub->addMenu(controls);
+                }
+                if(t==A::RunModalWindow){
+                    for(auto handler:{A::SetWindowCommandHandler,A::SetWindowMessageHandler}){
+                        auto* h=add(m,handler==A::SetWindowCommandHandler?T("Command Handler","Обработчик команды","Befehlsbehandlung"):
+                            T("Message Handler","Обработчик сообщения","Nachrichtenbehandlung"),[this,handler]{insert(handler);});
+                        editSub->addAction(h);
+                    }
+                }
+                bool child=t>=A::CreateEdit && t<=A::CreatePictureBox;
+                auto* a=add(child?controls:m,actionTypeToString(t),[this,t]{insert(t);});
+                if(!child)editSub->addAction(a);
+            }
+        }
+    }
+    insertMenu->addSeparator();
+    add(insertMenu,actionLabel(A::Comment),[this]{insert(A::Comment);});
+    stack->addStretch();
+
+    auto* right = new QVBoxLayout;
+    right->setContentsMargins(0, 0, 0, 0);
+    right->setSpacing(0);
+    body->addLayout(right, 1);
+
+    table = new QTableWidget(0, 3);
+    table->setObjectName("steps");
+    auto* outlineDelegate=new StepDelegate(table);
+    table->setItemDelegateForColumn(0,outlineDelegate);
+    outlineDelegate->toggle=[this](int row){
+        auto id=script.actions.at(row).id;
+        if(!collapsed.remove(id))collapsed.insert(id);
+        table->selectRow(row);
+        updateFolds();
+    };
+    for(auto key:{Qt::Key_Left,Qt::Key_Right}){
+        auto* shortcut=new QShortcut(QKeySequence(key),table);
+        shortcut->setContext(Qt::WidgetShortcut);
+        connect(shortcut,&QShortcut::activated,table,[this,key,outlineDelegate]{
+            int row=table->currentRow();
+            auto* item=table->item(row,0);
+            if(!item)return;
+            auto state=item->data(Qt::UserRole);
+            if(state.isValid() && state.toBool()==(key==Qt::Key_Right))outlineDelegate->toggle(row);
+            else if(key==Qt::Key_Left && item->data(Qt::UserRole+1).toInt()>=0)
+                table->selectRow(item->data(Qt::UserRole+1).toInt());
+        });
+    }
+    table->setHorizontalHeaderLabels({L("tbl.step"), L("tbl.description"), L("tbl.delay")});
+    auto* header = table->horizontalHeader();
+    header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    header->setSectionResizeMode(1, QHeaderView::Stretch);
+    header->resizeSection(0, 125);
+    header->resizeSection(2, qMax(90, header->fontMetrics().horizontalAdvance(L("tbl.delay")) + 20));
+    table->verticalHeader()->hide();
+    table->verticalHeader()->setMinimumSectionSize(16);
+    table->verticalHeader()->setDefaultSectionSize(17);
+    table->setShowGrid(false);
+    table->setAlternatingRowColors(false);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setContextMenuPolicy(Qt::CustomContextMenu);
+    right->addWidget(table, 1);
+
+    auto* blankLayout = new QVBoxLayout(table->viewport());
+    empty = new QWidget;
+    auto* welcome = new QVBoxLayout(empty);
+    welcome->setSpacing(4);
+    auto* title = new QLabel(T("New script", "Новый сценарий", "Neues Skript"));
+    title->setObjectName("heading");
+    auto* subtitle = new QLabel(T("Choose an action on the left, click SMART CLICK, or start RECORD.",
+        "Выберите действие слева, нажмите УМНЫЙ КЛИК или ЗАПИСЬ.",
+        "Aktion links wählen, SMART-KLICK oder AUFNAHME starten."));
+    subtitle->setObjectName("caption");
+    auto* demo = new QPushButton(T("Open example", "Открыть пример", "Beispiel öffnen"));
+    welcome->addWidget(title, 0, Qt::AlignCenter);
+    welcome->addWidget(subtitle, 0, Qt::AlignCenter);
+    welcome->addSpacing(4);
+    welcome->addWidget(demo, 0, Qt::AlignCenter);
+    blankLayout->addWidget(empty, 0, Qt::AlignCenter);
+
+    connect(demo, &QPushButton::clicked, this, [this] { if (!busy()) example(); });
+    connect(table, &QTableWidget::cellDoubleClicked, this, [this](int, int) { edit(); });
+    connect(table, &QTableWidget::itemSelectionChanged, this, [this] { syncState(); });
+    connect(table, &QTableWidget::customContextMenuRequested, this, [this, insertMenu](QPoint p) {
+        if (busy()) return;
+        QMenu pop;
+        pop.addMenu(insertMenu);
+        pop.addAction(T("Expand all","Развернуть всё","Alle ausklappen"),this,[this]{collapsed.clear();updateFolds();});
+        pop.addAction(T("Collapse all","Свернуть всё","Alle einklappen"),this,[this]{
+            for(int i=0;i<table->rowCount();++i)
+                if(table->item(i,0)->data(Qt::UserRole).isValid())collapsed.insert(script.actions[i].id);
+            updateFolds();
+        });
+        pop.addSeparator();
+        pop.addActions(context);
+        pop.exec(table->viewport()->mapToGlobal(p));
+    });
+
+    details = new QTabWidget;
+    details->setMaximumHeight(125);
+    log = new QPlainTextEdit;
+    variables = new QPlainTextEdit;
+    for (auto* p : {log, variables}) { p->setReadOnly(true); p->setMaximumBlockCount(3000); }
+    log->setPlainText(logs);
+    variables->setPlainText(vars);
+    details->addTab(log, L("tbl.log"));
+    details->addTab(variables, L("tbl.vars"));
+    details->hide();
+    right->addWidget(details);
+
+    // Slim original-style Play Options header bar + compact body
+    auto* optHeader = new QFrame;
+    optHeader->setObjectName("optionsHeader");
+    auto* head = new QHBoxLayout(optHeader);
+    head->setContentsMargins(6, 1, 8, 1);
+    auto* fold = new QToolButton;
+    fold->setObjectName("foldBtn");
+    fold->setText(L("playopt.title"));
+    fold->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    fold->setCheckable(true);
+    fold->setChecked(true);
+    fold->setArrowType(Qt::DownArrow);
+    head->addWidget(fold);
+    head->addStretch();
+    head->addWidget(dry);
+    auto* viewLog = new QToolButton;
+    viewLog->setObjectName("foldBtn");
+    viewLog->setText(T("View Execution Log", "Журнал выполнения", "Ausführungsprotokoll"));
+    viewLog->setStyleSheet("font-weight:normal;text-decoration:underline;color:#475c77;");
+    connect(viewLog, &QToolButton::clicked, this, [this] { details->setVisible(details->isHidden()); });
+    right->addWidget(optHeader);
+
+    auto* footer = new QFrame;
+    footer->setObjectName("options");
+    right->addWidget(footer);
+    auto* lower = new QVBoxLayout(footer);
+    lower->setContentsMargins(8, 4, 10, 5);
+    lower->setSpacing(0);
+
+    playPanel = new QWidget;
+    connect(fold, &QToolButton::toggled, this, [this, fold, footer](bool show) {
+        footer->setVisible(show);
+        fold->setArrowType(show ? Qt::DownArrow : Qt::RightArrow);
+    });
+    auto* grid = new QGridLayout(playPanel);
+    grid->setContentsMargins(2, 1, 2, 1);
+    grid->setHorizontalSpacing(10);
+    grid->setVerticalSpacing(3);
+    lower->addWidget(playPanel);
+
+    once = new QRadioButton(T("Repeat once", "Один раз", "Einmal"));
+    countMode = new QRadioButton(T("Repeat", "Повторить", "Wiederholen"));
+    timeMode = new QRadioButton(T("Repeat for", "В течение", "Dauer"));
+    (useTime ? timeMode : useCount ? countMode : once)->setChecked(true);
+    auto spin = [](int min, int max, int value, const QString& unit) {
+        auto* s = new QSpinBox;
+        s->setRange(min, max);
+        s->setValue(value);
+        s->setSuffix(" " + unit);
+        s->setMaximumWidth(105);
+        return s;
+    };
+    count = spin(0, 999999, times, T("times", "раз", "Mal"));
+    count->setSpecialValueText("∞");
+    minutes = new QSpinBox;
+    minutes->setRange(1, 99999);
+    minutes->setValue(mins);
+    minutes->setMaximumWidth(66);
+    timeUnit = new QComboBox;
+    timeUnit->addItem(T("sec", "сек", "Sek."), 1);
+    timeUnit->addItem(T("min", "мин", "Min."), 60);
+    timeUnit->addItem(T("hr", "ч", "Std."), 3600);
+    timeUnit->setCurrentIndex(qBound(0, unitIdx, 2));
+    timeUnit->setMaximumWidth(64);
+    auto* durRow = new QHBoxLayout;
+    durRow->setContentsMargins(0, 0, 0, 0);
+    durRow->setSpacing(4);
+    durRow->addWidget(minutes);
+    durRow->addWidget(timeUnit);
+    speed = spin(10, 1000, rate, "%");
+    speed->setSingleStep(10);
+    speed->setMaximumWidth(82);
+    count->setEnabled(useCount);
+    minutes->setEnabled(useTime);
+    timeUnit->setEnabled(useTime);
+    connect(countMode, &QRadioButton::toggled, count, &QSpinBox::setEnabled);
+    connect(timeMode, &QRadioButton::toggled, minutes, &QSpinBox::setEnabled);
+    connect(timeMode, &QRadioButton::toggled, timeUnit, &QComboBox::setEnabled);
+
+    grid->addWidget(once, 0, 0, 1, 2);
+    grid->addWidget(countMode, 1, 0);
+    grid->addWidget(count, 1, 1);
+    grid->addWidget(timeMode, 2, 0);
+    grid->addLayout(durRow, 2, 1);
+
+    auto* vSep = new QFrame;
+    vSep->setFrameShape(QFrame::VLine);
+    vSep->setStyleSheet("color:#c2d0e2;");
+    grid->addWidget(vSep, 0, 2, 3, 1);
+
+    auto* speedRow = new QHBoxLayout;
+    speedRow->setContentsMargins(0, 0, 0, 0);
+    speedRow->setSpacing(6);
+    speedRow->addWidget(new QLabel(T("Speed:", "Скорость:", "Tempo:")));
+    speedRow->addWidget(speed);
+    background = new QCheckBox(L("playopt.background"));
+    background->setChecked(bg);
+    speedRow->addSpacing(6);
+    speedRow->addWidget(background);
+    speedRow->addStretch();
+#ifndef Q_OS_WIN
+    background->hide();
+#endif
+    auto* extra = new QWidget(footer);
+    auto* moreLayout=new QVBoxLayout(extra);
+    moreLayout->setContentsMargins(2,2,2,2);
+    moreLayout->addLayout(speedRow);
+
+    stopOnError = new QCheckBox(L("playopt.stop_error"));
+    stopOnError->setChecked(errors);
+    shutdownAfter = new QCheckBox(T("Shutdown computer when finished",
+                                    "Выключить ПК после завершения",
+                                    "PC nach Abschluss herunterfahren"));
+    shutdownAfter->setChecked(poweroff);
+    auto* optsRow = new QHBoxLayout;
+    optsRow->setContentsMargins(0, 0, 0, 0);
+    optsRow->setSpacing(10);
+    speedRow->insertWidget(3,stopOnError);
+    optsRow->addWidget(shutdownAfter);
+    optsRow->addStretch();
+    returnFocus = new QCheckBox(T("Restore editor when playback stops", "Возвращать окно редактора после стопа",
+                                  "Editor nach Wiedergabe anzeigen"));
+    returnFocus->setChecked(focus);
+    grid->addLayout(optsRow, 0, 3);
+    grid->addWidget(returnFocus, 1, 3);
+    auto* links=new QHBoxLayout;
+    links->addWidget(viewLog);
+    links->addStretch();
+    auto* expand=new QToolButton;
+    expand->setObjectName("foldBtn");
+    expand->setText(T("More…","Ещё…","Mehr…"));
+    expand->setCheckable(true);
+    links->addWidget(expand);
+    grid->addLayout(links,2,3);
+    lower->addWidget(extra);
+    extra->hide();
+    connect(expand,&QToolButton::toggled,extra,&QWidget::setVisible);
+    connect(fold,&QToolButton::toggled,viewLog,[viewLog,links,head](bool on){
+        if(on) links->insertWidget(0,viewLog); else head->insertWidget(2,viewLog);
+        viewLog->show();
+    });
+    grid->setColumnStretch(3, 1);
+
+    if (!rebuilding) {
+        stats = new QLabel;
+        status = new QLabel;
+        statusBar()->setSizeGripEnabled(true);
+        statusBar()->addWidget(status, 1);
+        statusBar()->addPermanentWidget(stats);
+    }
+    statusBar()->hide();
+    status->setText(L("app.ready"));
+    refresh(row);
+}
+
+} // namespace openamk

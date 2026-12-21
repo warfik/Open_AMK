@@ -1,0 +1,158 @@
+{
+  "actions": [
+    {
+      "type": "CreateDialog",
+      "params": {
+        "form": "demo",
+        "title": "Параметры отчёта",
+        "width": 390,
+        "height": 153
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-00"
+    },
+    {
+      "type": "CreateStatic",
+      "params": {
+        "form": "demo",
+        "id": "label0",
+        "value": "Проект",
+        "x": 12,
+        "y": 10,
+        "width": 95,
+        "height": 28
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-01"
+    },
+    {
+      "type": "CreateEdit",
+      "params": {
+        "form": "demo",
+        "id": "project",
+        "value": "OpenAMK",
+        "x": 110,
+        "y": 10,
+        "width": 260,
+        "height": 28,
+        "var": "project"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-02"
+    },
+    {
+      "type": "CreateStatic",
+      "params": {
+        "form": "demo",
+        "id": "label1",
+        "value": "Автор",
+        "x": 12,
+        "y": 50,
+        "width": 95,
+        "height": 28
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-03"
+    },
+    {
+      "type": "CreateEdit",
+      "params": {
+        "form": "demo",
+        "id": "author",
+        "value": "Гость",
+        "x": 110,
+        "y": 50,
+        "width": 260,
+        "height": 28,
+        "var": "author"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-04"
+    },
+    {
+      "type": "CreateButton",
+      "params": {
+        "form": "demo",
+        "id": "ok",
+        "value": "Показать",
+        "x": 145,
+        "y": 105,
+        "width": 105,
+        "height": 30
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-05"
+    },
+    {
+      "type": "CreateButton",
+      "params": {
+        "form": "demo",
+        "id": "cancel",
+        "value": "Отмена",
+        "x": 265,
+        "y": 105,
+        "width": 105,
+        "height": 30
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-06"
+    },
+    {
+      "type": "RunModalWindow",
+      "params": {
+        "form": "demo",
+        "var": "choice"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-07"
+    },
+    {
+      "type": "EndWindow",
+      "params": {
+        "form": "demo"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-08"
+    },
+    {
+      "type": "IfVariableEquals",
+      "params": {
+        "var": "choice",
+        "value": "ok"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-09"
+    },
+    {
+      "type": "MessageBox",
+      "params": {
+        "text": "Проект %project% — %author%",
+        "timeoutMs": 5000
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-10"
+    },
+    {
+      "type": "EndIf",
+      "params": {},
+      "delayMs": 0,
+      "enabled": true,
+      "id": "form-11"
+    }
+  ],
+  "format": "openamk",
+  "version": 1,
+  "name": "Диалог с двумя полями",
+  "images": {}
+}

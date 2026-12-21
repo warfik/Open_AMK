@@ -1,0 +1,46 @@
+{
+  "format": "openamk",
+  "version": 1,
+  "name": "Дата и сообщение",
+  "images": {},
+  "actions": [
+    {
+      "type": "DateTime",
+      "params": {
+        "year": "2024",
+        "month": "2",
+        "day": "29",
+        "hour": "15",
+        "minute": "30",
+        "second": "0",
+        "var": "stamp"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo-date-0"
+    },
+    {
+      "type": "DateTimeGetYear",
+      "params": {
+        "value": "%stamp%",
+        "var": "year"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo-date-1"
+    },
+    {
+      "type": "MessageBoxEx",
+      "params": {
+        "value": "%year%",
+        "title": "OpenAMK",
+        "timeoutMs": "4000",
+        "style": "0x40040",
+        "var": "answer"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo-date-2"
+    }
+  ]
+}

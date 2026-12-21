@@ -1,0 +1,56 @@
+#include "gui/MainWindow.hpp"
+#include "gui/Icons.hpp"
+#include "core/Localization.hpp"
+#include <QApplication>
+#include <QCommandLineParser>
+#include <QInputDialog>
+#include <QTranslator>
+#include <QLibraryInfo>
+#include <QDir>
+#include <QTimer>
+
+int main(int argc, char** argv) {
+    QApplication app(argc, argv);
+    app.setApplicationName("OpenAMK");
+    app.setOrganizationName("OpenAMK");
+    app.setApplicationVersion("1.0.0");
+    QCommandLineParser args;
+    args.addHelpOption();
+    args.addVersionOption();
+    args.addOption({"lang", "Interface language (en, ru, de)", "language"});
+    args.addOption({"screenshot", "Render main window to PNG and exit", "png"});
+    args.addPositionalArgument("file", "Open a script without executing it", "[file.oamk]");
+    args.process(app);
+    using namespace openamk;
+    applyTheme();
+    auto& local = Localization::instance();
+    if (args.isSet("lang")) local.applyCliOverride(args.value("lang"));
+    if (!local.hasPersistedLanguage() && !args.isSet("screenshot")) {
+        QStringList languages{"English", "Русский", "Deutsch"};
+        bool ok = false;
+        QString name = QInputDialog::getItem(nullptr,L("app.lang_prompt_title"),L("app.lang_prompt_text"),
+                                               languages,int(local.currentLanguage()),false,&ok);
+        if (!ok) return 0;
+        local.setLanguage(Language(languages.indexOf(name)));
+    }
+    QTranslator ui;
+    auto translate = [&]{
+        app.removeTranslator(&ui);
+        const auto code = languageCode(local.currentLanguage());
+        const auto base = "qtbase_" + code;
+        const auto path = QLibraryInfo::path(QLibraryInfo::TranslationsPath);
+        if (ui.load(base, app.applicationDirPath()+"/translations") ||
+            ui.load(base, path) || ui.load("qt_" + code, path)) app.installTranslator(&ui);
+    };
+    QObject::connect(&local,&Localization::languageChanged,&app,translate);
+    translate();
+    MainWindow editor(args.positionalArguments().value(0),args.isSet("screenshot"));
+    if (editor.property("renderError").toBool()) return 2;
+    editor.show();
+    if (args.isSet("screenshot")) {
+        QTimer::singleShot(120, &editor, [&] {
+            app.exit(editor.grab().save(args.value("screenshot"), "PNG") ? 0 : 3);
+        });
+    }
+    return app.exec();
+}

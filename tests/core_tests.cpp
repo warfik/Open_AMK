@@ -1,0 +1,876 @@
+#include "core/Engine.hpp"
+#include "core/Tools.hpp"
+#include "core/Expression.hpp"
+#include "core/PlatformDryRun.hpp"
+#include "core/ScriptIO.hpp"
+#include "core/Vision.hpp"
+#include "core/Packager.hpp"
+#include <QCoreApplication>
+#include <iostream>
+
+#include "core/RecordText.hpp"
+#include <QFile>
+#include <QTemporaryDir>
+#include <QTimer>
+#include <QThread>
+#include <QProcess>
+
+using namespace openamk;
+using A = ActionType;
+using E = RecordedEventType;
+
+namespace {
+int checks = 0;
+int failed = 0;
+#define CHECK(test) do { ++checks; if (!(test)) { ++failed; \
+    std::cerr << __FILE__ << ":" << __LINE__ << " failed: " #test << '\n'; \
+} } while (false)
+
+Action act(ActionType type, QVariantMap params = {}, int delay = 0) {
+    Action a;
+    a.type = type;
+    a.params = std::move(params);
+    a.delayMs = delay;
+    return a;
+}
+Script script(QVector<Action> actions) {
+    Script s;
+    s.actions = std::move(actions);
+    return s;
+}
+
+RecordedEvent event(E type, int x, int y, int delay, const QString& name = {}) {
+    RecordedEvent e;
+    e.type = type;
+    e.x = x;
+    e.y = y;
+    e.delayMs = delay;
+    e.keyName = name;
+    return e;
+}
+
+void serialization(const QString& dir) {
+    for (int i = 0; i <= int(A::PlayRecord); ++i) {
+        const auto type = A(i);
+        CHECK(actionTypeFromString(actionTypeToString(type)) == type);
+    }
+    const auto path = dir + "/сценарий.oamk";
+    Script s = script({act(A::SetVariable, {{"var", "город"}, {"value", "Köln"}}),
+                       act(A::PlayRecord), act(A::SearchPicture, {{"imageId", "image"}})});
+    s.name = "Демонстрация";
+    s.actions[0].comment = "Проверка";
+    s.actions[0].enabled = false;
+    s.actions[0].breakpoint = true;
+    s.actions[1].recordedEvents = {event(E::MouseMove, -40, 260, 55),
+                                   event(E::KeyDown, 0, 0, 100, "Space")};
+    QImage icon(3, 5, QImage::Format_ARGB32);
+    icon.fill(Qt::yellow);
+    s.embeddedImages["image"] = VisionEngine::encodePng(icon);
+    QString err;
+    CHECK(ScriptIO::saveToFile(path, s, &err));
+    Script loaded;
+    CHECK(ScriptIO::loadFromFile(path, loaded, &err));
+    CHECK(ScriptIO::serializeToJson(s) == ScriptIO::serializeToJson(loaded));
+    CHECK(!ScriptIO::saveToFile(dir, s, &err));
+    CHECK(!ScriptIO::loadFromFile(path + ".missing", loaded, &err));
+    const QList<QByteArray> malformed = {
+        "", "{}", "[]", R"({"format":"other","version":1,"actions":[]})",
+        R"({"format":"openamk","version":2,"actions":[]})",
+        R"({"format":"openamk","version":1,"actions":[123]})",
+        R"({"format":"openamk","version":1,"actions":[{"type":"Unknown"}]})",
+        R"({"format":"openamk","version":1,"actions":[{"type":"Delay","delayMs":-2}]})",
+        R"({"format":"openamk","version":1,"actions":[{"type":"Delay","params":[]}]})",
+        R"({"format":"openamk","version":1,"actions":[{"type":"KeyDown","enabled":"false"}]})",
+        R"({"format":"openamk","version":1,"actions":[{"type":"PlayRecord","events":[{"t":"oops"}]}]})",
+        R"({"format":"openamk","version":1,"actions":[{"type":"PlayRecord","events":[{"t":"kdown"}]}]})",
+        R"({"format":"openamk","version":1,"actions":[],"images":{"broken":"123?"}})"
+    };
+    for (const auto& data : malformed) {
+        err.clear();
+        CHECK(!ScriptIO::deserializeFromJson(data, loaded, &err));
+        CHECK(!err.isEmpty());
+        CHECK(loaded.name == s.name);
+    }
+    CHECK(ScriptIO::deserializeFromJson(R"({"format":"openamk","version":1,"actions":[{"type":"Delay"}]})", loaded));
+}
+
+void editing() {
+    Script s = script({act(A::SetVariable, {{"var", "name"}, {"value", 12}}),
+                       act(A::StringUppercase, {{"var", "x"}, {"value", "${name} %name% ${name2}"}}),
+                       act(A::SearchPicture, {{"varX", "name"}, {"varY", "y"}})});
+    CommandStack history(3);
+    history.clear(s);
+    CHECK(!history.canUndo());
+    CHECK(ScriptIO::renameVariable(s, "name", "city") == 4);
+    CHECK(s.actions[1].params.value("value") == "${city} %city% ${name2}");
+    CHECK(s.actions[0].params.value("value").typeId() == QMetaType::Int);
+    history.push(s);
+    CHECK(history.undo().actions[0].params.value("var") == "name");
+    CHECK(history.canRedo());
+    CHECK(history.redo().actions[0].params.value("var") == "city");
+    history.undo();
+    history.push({});
+    CHECK(!history.canRedo());
+    history.push(s);
+    history.push({});
+    history.undo();
+    CHECK(history.undo().actions.isEmpty());
+    CHECK(!history.canUndo());
+}
+
+void recording(const QString& dir) {
+    QVector<RecordedEvent> events = {
+        event(E::MouseMove, -2, 10, 1),
+        event(E::MouseMove, -1, 10, 4),
+        event(E::MouseMove, 25, 30, 20),
+        event(E::MouseDown, 25, 30, 30),
+        event(E::MouseUp, 25, 30, 40),
+        event(E::MouseWheel, 25, 30, 12),
+        event(E::KeyDown, 0, 0, 66, "Space"),
+        event(E::KeyUp, 0, 0, 11, "Space")};
+    events[5].wheelDelta = -120;
+    const auto compressed = TrajectoryOptimizer::optimize(events);
+    CHECK(compressed.size() == events.size() - 1);
+    CHECK(compressed.value(1).delayMs == 24);
+    CHECK(compressed.value(2).type == E::MouseDown);
+    const auto rows = record::lines(events);
+    QVector<RecordedEvent> parsed;
+    int badLine = 0;
+    CHECK(record::parse(rows, parsed, badLine));
+    CHECK(record::lines(parsed) == rows);
+    const auto path = dir + "/record.txt";
+    QString err;
+    CHECK(record::write(path, events, err));
+    CHECK(record::read(path, parsed, err));
+    CHECK(record::lines(parsed) == rows);
+    CHECK(!record::parse({"Delay : 7 ms", "Mouse Event : Right Down"}, parsed, badLine));
+    CHECK(badLine == 2);
+    CHECK(!record::parse({"Mouse Position : X:34 Y:0", "Delay : 4 ms"}, parsed, badLine));
+    CHECK(!record::parse({"Invalid row"}, parsed, badLine));
+    CHECK(record::lines(parsed) == rows);
+    const auto platform = createDryRunPlatform();
+    ScriptEngine engine(platform);
+    Action playback = act(A::PlayRecord, {{"mode", "relative"}, {"speedPercent", 300}});
+    playback.recordedEvents = compressed;
+    CHECK(engine.executeSync(script({playback})).success);
+    CHECK(platform.input->cursorPos() == QPoint(27, 20));
+    const auto log = std::static_pointer_cast<DryRunInputInjector>(platform.input)->takeLog();
+    CHECK(log.contains("mouseScroll(-120)"));
+    CHECK(log.contains("keyUp(Space)"));
+}
+
+
+void controlFlow() {
+    ScriptEngine engine(createDryRunPlatform());
+    const auto test = script({
+        act(A::SetVariable, {{"var", "сумма"}, {"value", 0}}),
+        act(A::ForLoop, {{"var", "i"}, {"start", 5}, {"end", 1}, {"step", -1}}),
+        act(A::IfVariableEquals, {{"var", "i"}, {"value", "3"}}),
+        act(A::ContinueLoop), act(A::EndIf),
+        act(A::IfVariableLess, {{"var", "i"}, {"value", 2}}),
+        act(A::ExitLoop),
+        act(A::Else),
+        act(A::AddVariable, {{"var", "сумма"}, {"value", "%i%"}}),
+        act(A::EndIf),
+        act(A::EndFor),
+        act(A::SetVariable, {{"var", "answer"}, {"value", "${сумма} %сумма%"}}),
+        act(A::Goto, {{"name", "done"}}),
+        act(A::RemoveVariable, {{"var", "answer"}}),
+        act(A::Label, {{"name", "done"}}),
+        act(A::StringUppercase, {{"value", "Привет"}, {"var", "upper"}}),
+        act(A::StringReplace, {{"var", "word"}, {"value", "${upper}"}, {"search", "ПРИ"}, {"replace", "С"}}),
+        act(A::StringLength, {{"var", "length"}, {"value", "${word}"}}),
+        act(A::RandomNumber, {{"var", "large"}, {"min", INT_MAX}, {"max", INT_MAX}})});
+    const auto result = engine.executeSync(test);
+    CHECK(result.success);
+    CHECK(result.finalVariables.value("answer") == "11 11");
+    CHECK(result.finalVariables.value("word") == "СВЕТ");
+    CHECK(result.finalVariables.value("length") == "4");
+    CHECK(result.finalVariables.value("large") == QString::number(INT_MAX));
+    auto inactive = act(A::AddVariable, {{"var", "x"}});
+    inactive.enabled = false;
+    PlayOptions opts;
+    opts.repeatCount = 3;
+    CHECK(engine.executeSync(script({inactive, act(A::AddVariable, {{"var", "x"}})}), opts)
+          .finalVariables.value("x") == "3");
+    opts.repeatCount = 0;
+    engine.prepare(script({inactive}), opts);
+    CHECK(engine.state() == EngineState::Completed);
+    const auto branch = act(A::IfFileExists, {{"path", "fictional"}});
+    const auto loop = act(A::ForLoop);
+    const auto duplicate = act(A::Label, {{"name", "x"}});
+    const QList<Script> invalid {
+        script({branch}),
+        script({branch, act(A::Else), act(A::Else), act(A::EndIf)}),
+        script({loop, branch, act(A::EndFor), act(A::EndIf)}),
+        script({branch, loop, act(A::EndIf), act(A::EndFor)}),
+        script({act(A::ExitLoop)}),
+        script({act(A::ForLoop, {{"step", 0}}), act(A::EndFor)}),
+        script({act(A::EndFor)}),
+        script({act(A::EndIf)}),
+        script({act(A::Else)}),
+        script({duplicate, duplicate}),
+        script({act(A::Goto, {{"name", "x"}}), loop, duplicate, act(A::EndFor)}),
+        script({act(A::DivVariable, {{"var", "x"}, {"value", 0}})}),
+        script({act(A::StringRandom, {{"var", "x"}, {"length", INT_MAX}})}),
+        script({act(A::MouseMove, {{"x", "${missing}"}, {"y", 3}})}),
+        script({act(A::CloseWindow)})};
+    for (const auto& entry : invalid) {
+        const auto error = engine.executeSync(entry);
+        CHECK(!error.success);
+        CHECK(!error.errorMessage.isEmpty());
+    }
+}
+
+void timedFor() {
+    ScriptEngine engine(createDryRunPlatform());
+    const auto timed = act(A::ForLoop, {{"loopMode", "time"}, {"durationMs", "%limit%"},
+                                      {"var", "round"}, {"start", 7}, {"step", -2}, {"end", 100}});
+    const auto end = act(A::EndFor);
+    const auto wrong = act(A::SetVariable, {{"var", "wrong"}, {"value", "yes"}});
+    Script loaded;
+    const auto source = script({
+        act(A::SetVariable, {{"var", "limit"}, {"value", 5000}}),
+        act(A::ForLoop, {{"var", "outer"}, {"end", 2}}), timed,
+        act(A::AddVariable, {{"var", "visits"}}),
+        act(A::IfVariableEquals, {{"var", "round"}, {"value", "7"}}),
+        act(A::ContinueLoop), act(A::EndIf), act(A::ExitLoop), wrong, end, end
+    });
+    CHECK(ScriptIO::deserializeFromJson(ScriptIO::serializeToJson(source), loaded));
+    const auto result = engine.executeSync(loaded);
+    CHECK(result.success && !result.finalVariables.contains("wrong"));
+    CHECK(result.finalVariables.value("visits") == "4");
+    CHECK(result.finalVariables.value("round") == "5");
+
+    // Pausing longer than the entire budget must leave the next pass available.
+    // Waiting while running completes the current pass before leaving the loop.
+    const auto shortLoop = act(A::ForLoop, {{"loopMode", "time"}, {"durationMs", 80}});
+    engine.prepare(script({shortLoop, act(A::ContinueLoop), wrong, end}));
+    CHECK(engine.stepOnce());
+    engine.setPaused(true);
+    QThread::msleep(100);
+    engine.setPaused(false);
+    CHECK(engine.stepOnce() && engine.currentStepIndex() == 3);
+    CHECK(engine.stepOnce() && engine.currentStepIndex() == 1);
+    CHECK(engine.variables().value("i") == "2");
+    QThread::msleep(100);
+    CHECK(engine.stepOnce() && !engine.stepOnce());
+    CHECK(engine.state() == EngineState::Completed && !engine.variables().contains("wrong"));
+
+    for (const auto& invalid : QStringList{"0", "-1", "3.5", "%missing%"}) {
+        const auto bad = act(A::ForLoop, {{"loopMode", "time"}, {"durationMs", invalid}});
+        const auto res = engine.executeSync(script({bad, wrong, end}));
+        CHECK(!res.success && !res.finalVariables.contains("wrong"));
+    }
+    PlayOptions options;
+    options.stopOnError = false;
+    const auto ignored = engine.executeSync(script({timed, wrong, end}), options);
+    CHECK(ignored.success && !ignored.finalVariables.contains("wrong") && !ignored.errorMessage.isEmpty());
+
+    QTimer::singleShot(10, &engine, &ScriptEngine::stop);
+    engine.executeSync(script({act(A::ForLoop, {{"loopMode", "time"}, {"durationMs", 4000}}),
+                               act(A::Delay, {{"ms", 5}}), end, wrong}));
+    CHECK(engine.state() == EngineState::Stopped && !engine.variables().contains("wrong"));
+}
+
+void switchBranches() {
+    ScriptEngine engine(createDryRunPlatform());
+    const auto pick = act(A::Switch, {{"value", "x"}});
+    const auto match = act(A::Case, {{"value", "x"}});
+    const auto fallback = act(A::Default);
+    const auto end = act(A::EndSwitch);
+    const auto wrong = act(A::SetVariable, {{"var", "wrong"}, {"value", "yes"}});
+    const auto nested = script({
+        act(A::SetVariable, {{"var", "two"}, {"value", 2}}),
+        act(A::SetVariable, {{"var", "word"}, {"value", "Начало"}}),
+        act(A::ForLoop, {{"var", "i"}, {"start", 1}, {"end", 3}}),
+          act(A::Switch, {{"value", "${i}"}, {"comparison", "integer"}}),
+            act(A::Case, {{"value", "01"}}),
+              act(A::Switch, {{"value", "${word}"}, {"comparison", "folded"}}),
+                act(A::Case, {{"value", "НАЧАЛО"}}),
+                  act(A::AddVariable, {{"var", "sum"}, {"value", 1}}),
+                  act(A::IfVariableEquals, {{"var", "i"}, {"value", 9}}), wrong, act(A::EndIf),
+                fallback, wrong,
+              end,
+            act(A::Case, {{"value", "%two%"}}), act(A::ContinueLoop),
+            fallback, act(A::AddVariable, {{"var", "sum"}, {"value", 100}}),
+          end,
+          act(A::AddVariable, {{"var", "count"}, {"value", 1}}),
+        act(A::EndFor)
+    });
+    Script saved;
+    CHECK(ScriptIO::deserializeFromJson(ScriptIO::serializeToJson(nested), saved));
+    auto result = engine.executeSync(saved);
+    CHECK(result.success);
+    CHECK(result.finalVariables.value("sum") == "101");
+    CHECK(result.finalVariables.value("count") == "2");
+    CHECK(!result.finalVariables.contains("wrong"));
+
+    auto disabled = act(A::Case, {{"value", "z"}});
+    disabled.enabled = false;
+    result = engine.executeSync(script({
+        pick, match, disabled, wrong, fallback, wrong, end,
+        pick, act(A::Case, {{"value", "X"}}), wrong, end,
+        act(A::Switch, {{"value", "z"}}), disabled, wrong, fallback,
+        act(A::SetVariable, {{"var", "ok"}, {"value", "yes"}}), end
+    }));
+    CHECK(result.success && !result.finalVariables.contains("wrong"));
+    CHECK(result.finalVariables.value("ok") == "yes");
+
+    const auto loop = act(A::ForLoop);
+    const auto cond = act(A::IfVariableEquals, {{"var", "x"}, {"value", "x"}});
+    const QList<Script> invalid {
+        script({match}), script({fallback}), script({end}), script({pick, match}),
+        script({pick, end}), script({pick, wrong, match, end}),
+        script({pick, match, match, end}), script({pick, fallback, match, end}),
+        script({pick, fallback, fallback, end}), script({pick, act(A::Case), end}),
+        script({pick, match, cond, fallback, act(A::EndIf), end}),
+        script({pick, match, loop, end, act(A::EndFor)}),
+        script({loop, pick, match, act(A::EndFor), end}),
+        script({cond, pick, match, act(A::EndIf), end}),
+        script({act(A::Switch, {{"value", "1"}, {"comparison", "integer"}}), match, end})
+    };
+    for (const auto& test : invalid) {
+        const auto error = engine.executeSync(test);
+        CHECK(!error.success && !error.errorMessage.isEmpty() && error.stepsExecuted == 0);
+    }
+    PlayOptions options;
+    options.stopOnError = false;
+    result = engine.executeSync(script({
+        act(A::Switch, {{"value", "oops"}, {"comparison", "integer"}}), fallback, wrong, end,
+        act(A::SetVariable, {{"var", "after"}, {"value", 1}})
+    }), options);
+    CHECK(!result.errorMessage.isEmpty() && !result.finalVariables.contains("wrong"));
+    CHECK(result.finalVariables.value("after") == "1");
+}
+
+void simulatedIO(const QString& dir) {
+    // All operations below must run only on the mock filesystem and clipboard.
+    const QString path = dir + "/unwritten.txt";
+    const QString copy = path + ".copy";
+    const auto platform = createDryRunPlatform();
+    ScriptEngine engine(platform);
+    bool prompted = false;
+    engine.setMessageHandler([&](const QString&,int) { prompted = true; });
+    const auto result = engine.executeSync(script({
+        act(A::IfFileExists, {{"path", QCoreApplication::applicationFilePath()}}),
+        act(A::SetVariable, {{"var", "realFile"}, {"value", "found"}}), act(A::EndIf),
+        act(A::ReadFileToVar, {{"var", "missing"}, {"path", path}}),
+        act(A::WriteFile, {{"path", path}, {"text", "Hello"}}),
+        act(A::WriteFile, {{"path", path}, {"text", ", мир!"}, {"append", true}}),
+        act(A::CopyFile, {{"src", path}, {"dst", copy}}),
+        act(A::DeleteFile, {{"path", path}}),
+        act(A::IfFileExists, {{"path", copy}}),
+        act(A::ReadFileToVar, {{"var", "content"}, {"path", copy}}),
+        act(A::SetClipboard, {{"text", "${content}"}}),
+        act(A::GetClipboard, {{"var", "fromClipboard"}}),
+        act(A::EndIf),
+        act(A::MessageBox, {{"text", "${content}"}}),
+        act(A::RunCommand, {{"command", "nonexistent_simulated_only"}})}));
+    CHECK(result.success);
+    CHECK(!prompted && !QFile::exists(copy) && !QFile::exists(path));
+    CHECK(!result.finalVariables.contains("realFile"));
+    CHECK(result.finalVariables.value("missing").isEmpty());
+    CHECK(result.finalVariables.value("fromClipboard") == "Hello, мир!");
+    PlayOptions bg;
+    bg.backgroundMode = true;
+    CHECK(!engine.executeSync(script({act(A::KeyPress, {{"key", "A"}, {"windowTitle", "Absent"}})}), bg).success);
+    CHECK(engine.executeSync(script({act(A::MouseClick, {{"x", 10}, {"y", 5}, {"windowTitle", "Mock"}})}), bg).success);
+    const auto log = std::static_pointer_cast<DryRunInputInjector>(platform.input)->takeLog();
+    CHECK(log.size() == 1 && log.first().startsWith("bgClick"));
+    CHECK(engine.executeSync(script({act(A::TypeText,{{"text","Привет"},{"windowTitle","Mock"}})}),bg).success);
+    CHECK(std::static_pointer_cast<DryRunInputInjector>(platform.input)->takeLog().first().startsWith("bgText"));
+    CHECK(!engine.executeSync(script({act(A::PasteText,{{"text","test"},{"windowTitle","Absent"}})}),bg).success);
+    CHECK(engine.executeSync(script({act(A::KeyPress,{{"key","F1"},{"scanCode",true}})})).success);
+    auto sim=std::static_pointer_cast<DryRunInputInjector>(platform.input);
+    sim->takeLog();
+    CHECK(engine.executeSync(script({act(A::KeyDown,{{"key","A"},{"scanCode",true}})})).success);
+    CHECK(sim->takeLog().join(",")=="scanDown(A),scanUp(A)");
+    bg.stopOnError = false;
+    const auto badIf = engine.executeSync(script({
+        act(A::IfWindowExists),
+        act(A::SetVariable, {{"var", "body"}, {"value", "ran"}}),
+        act(A::EndIf)}), bg);
+    CHECK(badIf.success && !badIf.finalVariables.contains("body") && !badIf.errorMessage.isEmpty());
+}
+
+void debugger() {
+    auto platform = createDryRunPlatform();
+    ScriptEngine engine(platform);
+    auto counter = act(A::AddVariable, {{"var", "n"}});
+    counter.breakpoint = true;
+    const auto program = script({counter, counter});
+    engine.prepare(program, {}, true);
+    CHECK(engine.state() == EngineState::Stepping);
+    engine.setPaused(false);
+    CHECK(engine.stepOnce());
+    CHECK(engine.state() == EngineState::Paused);
+    CHECK(engine.currentStepIndex() == 0 && engine.stepsExecuted() == 0);
+    engine.setPaused(false);
+    CHECK(engine.stepOnce());
+    CHECK(engine.variables().value("n") == "1");
+    CHECK(engine.stepOnce());
+    CHECK(engine.state() == EngineState::Paused);
+    CHECK(!engine.stepOnce(true));
+    CHECK(engine.variables().value("n") == "2");
+    CHECK(engine.state() == EngineState::Completed);
+    engine.prepare(script({act(A::KeyDown, {{"key", "Ctrl"}}), act(A::MouseDown), counter}));
+    CHECK(engine.stepOnce());
+    CHECK(engine.stepOnce());
+    engine.stop();
+    CHECK(engine.state() == EngineState::Stopped);
+    CHECK(!engine.stepOnce());
+    auto log = std::static_pointer_cast<DryRunInputInjector>(platform.input)->takeLog();
+    CHECK(log.contains("keyUp(Ctrl)") && log.contains("mouseUp(left)"));
+
+    // Test a long wait using a mock input backend and real clock only.
+    platform.isDryRun = false;
+    engine.setPlatform(platform);
+    QElapsedTimer stopwatch;
+    stopwatch.start();
+    bool paused = false;
+    QTimer::singleShot(20, &engine, [&] {
+        paused = engine.isBusy();
+        engine.setPaused(true);
+        CHECK(!engine.stepOnce(true));
+        QTimer::singleShot(20, &engine, [&] {
+            CHECK(engine.state() == EngineState::Paused);
+            engine.setPaused(false);
+            QTimer::singleShot(20, &engine, &ScriptEngine::stop);
+        });
+    });
+    engine.executeSync(script({act(A::Delay, {{"ms", 4000}}), counter}));
+    CHECK(paused && engine.state() == EngineState::Stopped);
+    CHECK(stopwatch.elapsed() < 2000);
+    CHECK(!engine.variables().contains("n"));
+}
+
+void vision() {
+    QImage scene(100, 80, QImage::Format_ARGB32);
+    scene.fill(Qt::white);
+    for (int y = 30; y < 36; ++y)
+        for (int x = 70; x < 76; ++x)
+            scene.setPixelColor(x, y, Qt::red);
+    QImage needle = scene.copy(70, 30, 6, 6);
+    needle.setPixelColor(2, 2, Qt::transparent);
+    TemplateSearchParams params;
+    params.minSimilarity = 1.0;
+    auto match = VisionEngine::findTemplate(scene, needle, params);
+    CHECK(match.found && match.topLeft == QPoint(70, 30));
+    CHECK(match.center == QPoint(73, 33) && match.similarity == 1.0);
+    CHECK(!VisionEngine::findTemplate(scene, needle, params, []{ return false; }).found);
+    params.useAlphaMask = false;
+    CHECK(!VisionEngine::findTemplate(scene, needle, params).found);
+    needle.setPixelColor(2, 2, QColor("#ff00ff"));
+    params.useTransparentColor = true;
+    CHECK(VisionEngine::findTemplate(scene, needle, params).found);
+    params.roi = QRect(0, 0, 60, 60);
+    CHECK(!VisionEngine::findTemplate(scene, needle, params).found);
+    auto platform = createDryRunPlatform(scene);
+    params.roi = QRect(150, 70, 80, 80);
+    CHECK(!VisionEngine::findOnScreen(platform, needle, params, false, false).found);
+    params.roi = QRect(40, 20, 50, 50);
+    CHECK(VisionEngine::findOnScreen(platform, needle, params, false, false).center == QPoint(73, 33));
+    const auto png = VisionEngine::encodePng(needle);
+    CHECK(VisionEngine::decodePng(png) == needle);
+    ScriptEngine engine(platform);
+    auto s = script({act(A::SearchPicture, {{"imageId", "btn"}, {"similarity", 100},
+                                             {"useTransparentColor", true}, {"varX", "x"},
+                                             {"varY", "y"}, {"offsetX", -3}, {"offsetY", 1}})});
+    s.embeddedImages["btn"] = png;
+    CHECK(engine.executeSync(s).success);
+    CHECK(engine.variables().value("x") == "70" && engine.variables().value("y") == "34");
+    CHECK(platform.input->cursorPos() == QPoint(70, 34));
+    PlayOptions opts;
+    opts.stopOnError = false;
+    s.actions.first().params.insert("onNotFound", "stop");
+    s.actions.first().params.insert("roiW", 30);
+    s.actions.first().params.insert("roiH", 30);
+    CHECK(!engine.executeSync(s, opts).success);
+    needle.fill(Qt::transparent);
+    params.useAlphaMask = true;
+    CHECK(!VisionEngine::findTemplate(scene, needle, params).found);
+    params.roi = {};
+    auto large = scene.copy(60, 22, 24, 24);
+    CHECK(VisionEngine::findTemplate(scene, large, params).topLeft == QPoint(60, 22));
+    // Mostly white toolbar button on white background. Use an odd offset to
+    // ensure the fine scan finds the exact match, not only a coarse neighbor.
+    QImage toolbar(1280, 720, QImage::Format_ARGB32);
+    toolbar.fill(Qt::white);
+    for (int y = 620; y < 628; ++y)
+        for (int x = 1190; x < 1198; ++x)
+            toolbar.setPixelColor(x, y, Qt::black);
+    params.minSimilarity = 0.95;
+    const auto button = toolbar.copy(1151, 583, 80, 80);
+    CHECK(VisionEngine::findTemplate(toolbar, button, params).topLeft == QPoint(1151, 583));
+}
+
+void packaging(const QString& dir) {
+    const QString stub = dir + "/stub", out = dir + "/test1", out2 = dir + "/test2";
+    QFile base(stub);
+    CHECK(base.open(QIODevice::WriteOnly));
+    CHECK(base.write("OpenAMK test stub") == 17);
+    base.close();
+    const auto s = script({act(A::AddVariable, {{"var", "x"}})});
+    PlayOptions opts;
+    opts.repeatCount = 3;
+    opts.speedPercent = 250;
+    opts.defaultDelayMs = 80;
+    CHECK(!Packager::compileToExe(stub, {}, opts, out));
+    CHECK(!Packager::compileToExe(stub, s, opts, stub));
+    CHECK(!Packager::hasEmbeddedPayload(stub));
+    CHECK(Packager::compileToExe(stub, s, opts, out));
+    CHECK(Packager::hasEmbeddedPayload(out));
+    auto payload = Packager::extractFromFile(out);
+    CHECK(payload && payload->playOptions.repeatCount == 3 && payload->playOptions.speedPercent == 250);
+    CHECK(payload && payload->playOptions.defaultDelayMs == 80);
+    CHECK(payload && ScriptIO::serializeToJson(payload->script) == ScriptIO::serializeToJson(s));
+    CHECK(Packager::compileToExe(out, s, opts, out2));
+    CHECK(QFile(out).size() == QFile(out2).size());
+    QFile malformed(out2);
+    CHECK(malformed.open(QIODevice::ReadWrite));
+    CHECK(malformed.seek(malformed.size() - Packager::kTrailerSize));
+    CHECK(malformed.write(QByteArray(8, '\xff')) == 8);
+    malformed.close();
+    CHECK(!Packager::extractFromFile(out2));
+
+    // Verify macOS .app bundle packaging (sidecar resource keeping Mach-O stub untouched)
+    const QString macApp = dir + "/DemoBundle.app";
+    CHECK(Packager::compileToExe(stub, s, opts, macApp));
+    const QString macBin = macApp + "/Contents/MacOS/DemoBundle";
+    const QString macRes = macApp + "/Contents/Resources/embedded.oamkpkg";
+    const QString macPlist = macApp + "/Contents/Info.plist";
+    CHECK(QFile::exists(macBin) && QFile::exists(macRes) && QFile::exists(macPlist));
+    CHECK(QFile(macBin).size() == 17); // Binary remains unmodified for Apple Silicon code signing
+    const auto macPayload = Packager::extractForExecutable(macBin);
+    CHECK(macPayload && macPayload->playOptions.repeatCount == 3);
+    CHECK(macPayload && ScriptIO::serializeToJson(macPayload->script) == ScriptIO::serializeToJson(s));
+}
+
+void commandLine(const QString& dir, const QString& runner) {
+    auto run = [](const QString& exe, QStringList args, int expected, QByteArray message) {
+        QProcess child;
+        child.setProcessChannelMode(QProcess::MergedChannels);
+        child.start(exe, args);
+        const bool finished = child.waitForFinished(5000);
+        const QByteArray output = child.readAll();
+        if (!finished || child.exitCode() != expected || !output.contains(message))
+            std::cerr << "CLI output: " << output.toStdString() << std::endl;
+        CHECK(finished);
+        CHECK(child.exitStatus() == QProcess::NormalExit && child.exitCode() == expected);
+        CHECK(output.contains(message));
+    };
+    const auto test = script({act(A::SetVariable, {{"var", "test"}, {"value", "value"}})});
+    const auto path = dir + "/test.oamk";
+    CHECK(ScriptIO::saveToFile(path, test));
+    run(runner, {path}, 0, "Dry run");
+    run(runner, {"--dry-run", "--verbose", "--repeat", "3", path}, 0, "Steps executed: 3");
+    run(runner, {"--repeat", "abc", path}, 2, "Invalid --repeat");
+    run(runner, {"--speed", "0", path}, 2, "Invalid --speed");
+    run(runner, {path + ".missing"}, 2, "Failed to load script");
+    const auto motionPath = dir + "/motion.oamk";
+    auto motion = script({act(A::SearchPicture, {{"imageId","dot"},{"similarity",100},
+                        {"onlyMoving",true},{"trackMs",20},{"trackIntervalMs",20},
+                        {"clickOnFound",false},{"onNotFound","stop"}})});
+    QImage dot(5,5,QImage::Format_ARGB32);
+    dot.fill(Qt::red);
+    motion.embeddedImages["dot"] = VisionEngine::encodePng(dot);
+    CHECK(ScriptIO::saveToFile(motionPath,motion));
+    QStringList sequence = {"--verbose",motionPath};
+    for (int x : {10,14,18}) {
+        QImage canvas(80,40,QImage::Format_RGB32);
+        canvas.fill(Qt::black);
+        for (int j=0;j<5;++j) for (int i=0;i<5;++i) canvas.setPixelColor(x+i,10+j,Qt::red);
+        const auto frame = dir + "/" + QString::number(x) + ".png";
+        CHECK(canvas.save(frame));
+        sequence << "--frame" << frame;
+    }
+    run(runner,sequence,0,"Found 'dot' at (20,12)");
+    run(runner,sequence.mid(0,6),3,"Execution failed");
+    run(runner,{"--frame",path + ".missing",motionPath},2,"Invalid --frame");
+#ifndef Q_OS_MACOS
+    // Appending a payload invalidates a macOS code signature. Only run the
+    // packaged integration test where the loader permits appended payloads.
+    const auto package = dir + "/bundled.exe";
+    PlayOptions options;
+    options.repeatCount = 2;
+    CHECK(Packager::compileToExe(runner, test, options, package));
+    run(package, {"--verbose"}, 0, "Steps executed: 2");
+#endif
+}
+
+void expressionsAndWhile() {
+    QString err;
+    CHECK(ExpressionEvaluator::evaluate("clamp(sqrt(16) + pow(2, 3), 0, 10)", &err) == 10.0);
+    CHECK(ExpressionEvaluator::evaluate("-5 + 17 % 5 * 2", &err) == -1.0);
+    CHECK(!ExpressionEvaluator::evaluate("10 / (3 - 3)", &err) && !err.isEmpty());
+    CHECK(!ExpressionEvaluator::evaluate("2 + * 3", &err));
+
+    auto platform = createDryRunPlatform();
+    ScriptEngine engine(platform);
+    const auto s = script({
+        act(A::SetVariable, {{"var", "n"}, {"value", "1"}}),
+        act(A::SetVariable, {{"var", "acc"}, {"value", "0"}}),
+        act(A::WhileLoop, {{"var", "n"}, {"op", "<="}, {"value", "5"}}),
+        act(A::EvalExpression, {{"var", "n"}, {"expr", "${n} + 1"}}),
+        act(A::IfVariableEquals, {{"var", "n"}, {"value", "3"}}),
+        act(A::ContinueLoop),
+        act(A::EndIf),
+        act(A::IfVariableGreater, {{"var", "n"}, {"value", "5"}}),
+        act(A::ExitLoop),
+        act(A::EndIf),
+        act(A::SetVariable, {{"var", "acc"}, {"value", "${= ${acc} + ${n} * 10 }"}}),
+        act(A::EndWhile),
+        act(A::SetVariable, {{"var", "tag"}, {"value", "Order #4821 OK (${SCREEN_W})"}}),
+        act(A::IfStringContains, {{"value", "${tag}"}, {"search", R"(#\d{4}\s+OK)"}, {"useRegex", true}}),
+        act(A::SetVariable, {{"var", "matched"}, {"value", "yes"}}),
+        act(A::EndIf)
+    });
+    const auto res = engine.executeSync(s);
+    CHECK(res.success);
+    CHECK(res.finalVariables.value("acc") == "110"); // n=2 (+20), n=3 skipped, n=4 (+40), n=5 (+50), n=6 exits
+    CHECK(res.finalVariables.value("matched") == "yes");
+    CHECK(res.finalVariables.value("tag").contains("1280"));
+
+    // Runaway WHILE protection & mismatched block errors
+    const auto runaway = script({
+        act(A::SetVariable, {{"var", "k"}, {"value", "1"}}),
+        act(A::WhileLoop, {{"var", "k"}, {"op", "=="}, {"value", "1"}, {"maxIterations", 15}}),
+        act(A::EndWhile)
+    });
+    CHECK(!engine.executeSync(runaway).success);
+    CHECK(!engine.executeSync(script({act(A::WhileLoop), act(A::EndFor)})).success);
+    CHECK(!engine.executeSync(script({act(A::ForLoop), act(A::EndWhile)})).success);
+}
+
+void dataAndSubscripts(const QString& dir) {
+    const QString csvPath = dir + "/simulated_table.csv";
+    const QString subPath = dir + "/sub.oamk";
+    const QString loopPath = dir + "/self_loop.oamk";
+
+    const Script subScript = script({
+        act(A::GetScriptArgument,{{"var","received"}}),
+        act(A::EvalExpression, {{"var", "shared"}, {"expr", "${shared} * 3"}}),
+        act(A::ArraySet, {{"name", "items"}, {"index", "-1"}, {"value", "from_sub"}}),
+        act(A::ExitScript,{{"value","%shared%"}}),
+        act(A::SetVariable,{{"var","shared"},{"value","wrong"}})
+    });
+    CHECK(ScriptIO::saveToFile(subPath, subScript));
+
+    const Script selfRecurse = script({act(A::CallScript, {{"path", loopPath}})});
+    CHECK(ScriptIO::saveToFile(loopPath, selfRecurse));
+
+    auto platform = createDryRunPlatform();
+    ScriptEngine engine(platform);
+    const auto mainScript = script({
+        act(A::ArraySplit, {{"name", "items"}, {"value", "alpha,beta"}, {"delimiter", ","}}),
+        act(A::SetVariable, {{"var", "shared"}, {"value", "7"}}),
+        act(A::CallScript, {{"path", subPath},{"argument","№%shared%"},{"var","returned"}}),
+        act(A::GetScriptArgument,{{"var","parentArgument"}}),
+        act(A::ArrayGet, {{"name", "items"}, {"index", "2"}, {"var", "third"}}),
+        act(A::ArrayJoin, {{"name", "items"}, {"delimiter", "|"}, {"var", "joined"}}),
+        act(A::JsonSet, {{"var", "payload"}, {"path", "user.scores[1]"}, {"value", "42"}}),
+        act(A::JsonSet, {{"var", "payload"}, {"path", "user.name"}, {"value", "Ada"}}),
+        act(A::JsonGet, {{"var", "score"}, {"json", "${payload}"}, {"path", "user.scores[1]"}}),
+        act(A::JsonGet, {{"var", "who"}, {"json", "${payload}"}, {"path", "user.name"}}),
+        act(A::CsvWriteCell, {{"path", csvPath}, {"row", "1"}, {"col", "2"}, {"value", "Hello, \"CSV\""}}),
+        act(A::CsvReadCell, {{"path", csvPath}, {"row", "1"}, {"col", "2"}, {"var", "cell"}})
+    });
+    const auto res = engine.executeSync(mainScript);
+    CHECK(res.success);
+    CHECK(!QFile::exists(csvPath)); // Dry-run must keep CSV writes in memory
+    CHECK(res.finalVariables.value("returned")=="21");
+    CHECK(res.finalVariables.value("received")=="№7" && res.finalVariables.value("parentArgument").isEmpty());
+    CHECK(res.finalVariables.value("shared") == "21");
+    CHECK(res.finalVariables.value("third") == "from_sub");
+    CHECK(res.finalVariables.value("joined") == "alpha|beta|from_sub");
+    CHECK(res.finalVariables.value("score") == "42");
+    CHECK(res.finalVariables.value("who") == "Ada");
+    CHECK(res.finalVariables.value("cell") == "Hello, \"CSV\"");
+
+    // Recursion guard must stop circular CallScript cleanly
+    const auto recErr = engine.executeSync(selfRecurse);
+    CHECK(!recErr.success && recErr.errorMessage.contains("recursion"));
+}
+
+void regexAndFileSearch() {
+    ScriptEngine engine(createDryRunPlatform());
+    Script source = script({
+        act(A::SetVariable, {{"var","line"},{"value","Метка 42, МЕТКА 73"}}),
+        act(A::StringRegexMatch, {{"var","whole"},{"value","${line}"},{"pattern",R"(метка (\d+))"}}),
+        act(A::StringRegexMatch, {{"var","id"},{"value","${line}"},{"pattern",R"(МЕТКА (\d+))"},
+                                  {"group",1},{"caseSensitive",true}}),
+        act(A::SetVariable, {{"var","missing"},{"value","stale"}}),
+        act(A::StringRegexMatch, {{"var","missing"},{"value","abc"},{"pattern",R"(\d+)"}}),
+        act(A::WriteFile, {{"path","mock/z.TXT"},{"text","z"}}),
+        act(A::WriteFile, {{"path","mock/a.txt"},{"text","a"}}),
+        act(A::WriteFile, {{"path","mock/b.log"}}),
+        act(A::WriteFile, {{"path","mock/inner/no.txt"}}),
+        act(A::WriteFile, {{"path","mock2/no.txt"}}),
+        act(A::FindFiles, {{"path","mock/"},{"mask","*.txt"},{"name","files"}}),
+        act(A::ArrayJoin, {{"name","files"},{"delimiter",","},{"var","list"}}),
+        act(A::FindFiles, {{"path","mock"},{"mask","?.txt"},{"name","exact"},{"caseSensitive",true},{"varLen","total"}}),
+        act(A::ArrayGet, {{"name","exact"},{"index",0},{"var","first"}}),
+        act(A::ReadFileToVar, {{"path","${first}"},{"var","content"}}),
+        act(A::FindFiles, {{"path","mock"},{"mask","*.png"},{"name","files"}})
+    });
+    Script restored;
+    CHECK(ScriptIO::deserializeFromJson(ScriptIO::serializeToJson(source),restored));
+    const auto res = engine.executeSync(restored);
+    CHECK(res.success);
+    CHECK(res.finalVariables.value("whole")=="Метка 42");
+    CHECK(res.finalVariables.value("id")=="73");
+    CHECK(res.finalVariables.contains("missing") && res.finalVariables.value("missing").isEmpty());
+    CHECK(res.finalVariables.value("list")=="mock/a.txt,mock/z.TXT");
+    CHECK(res.finalVariables.value("total")=="1" && res.finalVariables.value("content")=="a");
+    CHECK(res.finalVariables.value("files_len")=="0" && engine.arrays().value("files").isEmpty());
+    CHECK(!engine.executeSync(script({act(A::StringRegexMatch,{{"var","x"},{"pattern","("}})})).success);
+    CHECK(!engine.executeSync(script({act(A::StringRegexMatch,{{"var","x"},{"pattern","a"},{"group",1}})})).success);
+    CHECK(!engine.executeSync(script({act(A::FindFiles,{{"path","mock"},{"mask","../*"},{"name","files"}})})).success);
+}
+
+void screenshotFiles(const QString& dir) {
+    class VirtualDesktop final : public IScreenCapturer {
+    public:
+        QImage image{64, 18, QImage::Format_ARGB32};
+        int requests = 0;
+        bool fail = false;
+        QRect virtualScreenGeometry() const override { return {-32, -4, 64, 18}; }
+        double devicePixelRatio() const override { return 1.; }
+        QImage capture(const QRect& region) override {
+            ++requests;
+            if (fail || !virtualScreenGeometry().contains(region)) return {};
+            return image.copy(region.translated(-virtualScreenGeometry().topLeft()));
+        }
+    };
+    auto platform = createDryRunPlatform();
+    auto desktop = std::make_shared<VirtualDesktop>();
+    desktop->image.fill(Qt::yellow);
+    desktop->image.setPixelColor(31, 4, Qt::blue);
+    platform.screen = desktop;
+    ScriptEngine engine(platform);
+    const auto path = dir + "/снимок.PNG";
+    const auto all = act(A::SaveScreenshot, {{"path", path}});
+    auto crop = act(A::SaveScreenshot, {{"path", path}, {"useRegion", true}, {"overwrite", true},
+                                       {"x", "${left}"}, {"y", 0}, {"w", 4}, {"h", 3}});
+    const auto flow = script({
+        all, act(A::ReadFileToVar, {{"path", path}, {"var", "full"}}),
+        act(A::SetVariable, {{"var", "left"}, {"value", -2}}), crop,
+        act(A::IfFileExists, {{"path", path}}),
+        act(A::ReadFileToVar, {{"path", path}, {"var", "crop"}}), act(A::EndIf)
+    });
+    Script restored;
+    CHECK(ScriptIO::deserializeFromJson(ScriptIO::serializeToJson(flow), restored));
+    const auto res = engine.executeSync(restored);
+    CHECK(res.success && desktop->requests == 2);
+    const auto full = VisionEngine::decodePng(res.finalVariables.value("full").toLatin1());
+    const auto area = VisionEngine::decodePng(res.finalVariables.value("crop").toLatin1());
+    CHECK(full.size() == desktop->image.size() && full.pixelColor(31, 4) == QColor(Qt::blue));
+    CHECK(area.size() == QSize(4, 3) && area.pixelColor(1, 0) == QColor(Qt::blue));
+    CHECK(!engine.executeSync(script({all, all})).success);
+    const int before = desktop->requests;
+    crop.params["x"] = 31;
+    CHECK(!engine.executeSync(script({crop})).success);
+    crop.params["x"] = 0;
+    crop.params["w"] = 0;
+    CHECK(!engine.executeSync(script({crop})).success);
+    CHECK(!engine.executeSync(script({act(A::SaveScreenshot, {{"path", "image.jpg"}})})).success);
+    CHECK(desktop->requests == before);
+    desktop->fail = true;
+    CHECK(!engine.executeSync(script({all})).success);
+    CHECK(!QFile::exists(path));
+}
+
+void pixelAndMultiVision() {
+    QImage scene(200, 120, QImage::Format_ARGB32);
+    scene.fill(Qt::white);
+    // Paint 3 identical 6x6 blue badges at (20,20), (80,20), (140,70) and one green pixel at (155, 95)
+    for (const QPoint pt : {QPoint(20, 20), QPoint(80, 20), QPoint(140, 70)}) {
+        for (int dy = 0; dy < 6; ++dy)
+            for (int dx = 0; dx < 6; ++dx)
+                scene.setPixelColor(pt.x() + dx, pt.y() + dy, QColor("#1d4ed8"));
+    }
+    scene.setPixelColor(155, 95, QColor("#10b981"));
+    const QImage badge = scene.copy(20, 20, 6, 6);
+
+    TemplateSearchParams tp;
+    tp.minSimilarity = 0.99;
+    const auto all = VisionEngine::findAllTemplates(scene, badge, tp);
+    CHECK(all.size() == 3);
+    CHECK(all.value(0).topLeft == QPoint(20, 20));
+    CHECK(all.value(1).topLeft == QPoint(80, 20));
+    CHECK(all.value(2).topLeft == QPoint(140, 70));
+
+    auto platform = createDryRunPlatform(scene);
+    ScriptEngine engine(platform);
+    Script s = script({
+        act(A::MouseMoveSmooth, {{"x", "45"}, {"y", "65"}, {"durationMs", "120"}}),
+        act(A::GetCursorPos, {{"varX", "cx"}, {"varY", "cy"}}),
+        act(A::GetPixelColor, {{"x", "155"}, {"y", "95"}, {"var", "hex"}}),
+        act(A::IfPixelColor, {{"x", "155"}, {"y", "95"}, {"color", "#10B981"}, {"colorTolerance", 4}}),
+        act(A::SearchPixelColor, {{"color", "#10B981"}, {"colorTolerance", 4}, {"varX", "px"}, {"varY", "py"}}),
+        act(A::EndIf),
+        act(A::SearchPicture, {{"imageId", "b"}, {"similarity", 99}, {"matchIndex", 2},
+                               {"varCount", "cnt"}, {"varX", "bx"}, {"varY", "by"}})
+    });
+    s.embeddedImages["b"] = VisionEngine::encodePng(badge);
+    const auto res = engine.executeSync(s);
+    CHECK(res.success);
+    CHECK(res.finalVariables.value("cx") == "45" && res.finalVariables.value("cy") == "65");
+    CHECK(res.finalVariables.value("hex") == "#10B981");
+    CHECK(res.finalVariables.value("px") == "155" && res.finalVariables.value("py") == "95");
+    CHECK(res.finalVariables.value("cnt") == "3");
+    CHECK(res.finalVariables.value("bx") == "83" && res.finalVariables.value("by") == "23");
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+    {
+        ScheduledTask task;
+        task.scriptPath="test";
+        task.startDate=QDate(2024,1,31);
+        task.recurrence="month";
+        const QDateTime now(QDate(2024,2,29),QTime(9,0));
+        CHECK(SchedulerService::isDue(task,now));
+        CHECK(!SchedulerService::isDue(task,now.addDays(-1)));
+        task.runLimit=task.runCount=1;
+        CHECK(!SchedulerService::isDue(task,now));
+        task.runCount=0;
+        task.recurrence="once";
+        CHECK(!SchedulerService::isDue(task,now));
+        task.startDate=now.date();
+        CHECK(SchedulerService::isDue(task,now));
+        task.recurrence="custom";
+        task.repeatMinutes=5;
+        CHECK(SchedulerService::isDue(task,now.addSecs(300)));
+        CHECK(!SchedulerService::isDue(task,now.addSecs(240)));
+        task.recurrence="idle";
+        CHECK(SchedulerService::isDue(task,now,300000));
+        task.lastRun=now.addSecs(-120);
+        CHECK(!SchedulerService::isDue(task,now,300000));
+        ScriptEngine e(createDryRunPlatform());
+        CHECK(e.executeSync(script({act(A::WaitForWindow,{{"title","Dry* Mock ?indow"},{"timeoutMs",0}})})).success);
+    }
+    QTemporaryDir tmp;
+    if (!tmp.isValid()) return 2;
+    if (argc > 1) commandLine(tmp.path(), app.arguments().at(1));
+    serialization(tmp.path());
+    editing();
+    recording(tmp.path());
+    controlFlow();
+    timedFor();
+    switchBranches();
+    simulatedIO(tmp.path());
+    debugger();
+    vision();
+    packaging(tmp.path());
+    expressionsAndWhile();
+    dataAndSubscripts(tmp.path());
+    regexAndFileSearch();
+    screenshotFiles(tmp.path());
+    pixelAndMultiVision();
+    std::cout << checks << " checks, " << failed << " failures." << std::endl;
+    if (failed) return 1;
+    return 0;
+}

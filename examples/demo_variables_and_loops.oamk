@@ -1,0 +1,100 @@
+{
+    "actions": [
+        {
+            "comment": "Safe demo workflow using variables, loop, condition, and string transform",
+            "delayMs": 0,
+            "enabled": true,
+            "breakpoint": false,
+            "id": "demo-01",
+            "params": {},
+            "type": "Comment"
+        },
+        {
+            "delayMs": 50,
+            "enabled": true,
+            "breakpoint": false,
+            "id": "demo-02",
+            "params": {
+                "value": "0",
+                "var": "total"
+            },
+            "type": "SetVariable"
+        },
+        {
+            "delayMs": 50,
+            "enabled": true,
+            "breakpoint": false,
+            "id": "demo-03",
+            "params": {
+                "end": "5",
+                "start": "1",
+                "step": "1",
+                "var": "i"
+            },
+            "type": "ForLoop"
+        },
+        {
+            "delayMs": 50,
+            "enabled": true,
+            "breakpoint": false,
+            "id": "demo-04",
+            "params": {
+                "value": "${i}",
+                "var": "total"
+            },
+            "type": "AddVariable"
+        },
+        {
+            "delayMs": 50,
+            "enabled": true,
+            "breakpoint": false,
+            "id": "demo-05",
+            "params": {},
+            "type": "EndFor"
+        },
+        {
+            "delayMs": 50,
+            "enabled": true,
+            "breakpoint": false,
+            "id": "demo-06",
+            "params": {
+                "value": "15",
+                "var": "total"
+            },
+            "type": "IfVariableEquals"
+        },
+        {
+            "delayMs": 50,
+            "enabled": true,
+            "breakpoint": false,
+            "id": "demo-07",
+            "params": {
+                "value": "sum ok (${total})",
+                "var": "result"
+            },
+            "type": "StringUppercase"
+        },
+        {
+            "delayMs": 100,
+            "enabled": true,
+            "breakpoint": false,
+            "id": "demo-08",
+            "params": {
+                "text": "${result}"
+            },
+            "type": "MessageBox"
+        },
+        {
+            "delayMs": 0,
+            "enabled": true,
+            "breakpoint": false,
+            "id": "demo-09",
+            "params": {},
+            "type": "EndIf"
+        }
+    ],
+    "format": "openamk",
+    "images": {},
+    "name": "Demo Variables and Loops",
+    "version": 1
+}

@@ -1,0 +1,51 @@
+{
+  "actions": [
+    {
+      "type": "GetDlgCtrlID",
+      "params": {
+        "var": "pressed"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "on_apply-0"
+    },
+    {
+      "type": "GetWindowText",
+      "params": {
+        "form": "main",
+        "id": "name",
+        "var": "who"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "on_apply-1"
+    },
+    {
+      "type": "SetWindowText",
+      "params": {
+        "form": "main",
+        "id": "status",
+        "value": "Здравствуйте, %who%!"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "on_apply-2"
+    },
+    {
+      "type": "SetWindowColors",
+      "params": {
+        "form": "main",
+        "id": "status",
+        "foreground": "#00583b",
+        "background": "#e3f7ea"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "on_apply-3"
+    }
+  ],
+  "format": "openamk",
+  "version": 1,
+  "name": "Обработчик кнопки",
+  "images": {}
+}

@@ -1,0 +1,122 @@
+{
+  "actions": [
+    {
+      "type": "CreateDialog",
+      "params": {
+        "form": "main",
+        "title": "Пример обработчиков",
+        "width": 380,
+        "height": 161
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_events-0"
+    },
+    {
+      "type": "CreateEdit",
+      "params": {
+        "form": "main",
+        "id": "name",
+        "value": "Анна",
+        "var": "person",
+        "x": 15,
+        "y": 15,
+        "width": 350,
+        "height": 28
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_events-1"
+    },
+    {
+      "type": "CreateStatic",
+      "params": {
+        "form": "main",
+        "id": "status",
+        "value": "Введите имя и нажмите «Применить»",
+        "x": 15,
+        "y": 52,
+        "width": 350,
+        "height": 30
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_events-2"
+    },
+    {
+      "type": "CreateButton",
+      "params": {
+        "form": "main",
+        "id": "apply",
+        "value": "Применить",
+        "x": 15,
+        "y": 100,
+        "width": 160,
+        "height": 32
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_events-3"
+    },
+    {
+      "type": "CreateButton",
+      "params": {
+        "form": "main",
+        "id": "close",
+        "value": "Закрыть",
+        "x": 204,
+        "y": 100,
+        "width": 160,
+        "height": 32
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_events-4"
+    },
+    {
+      "type": "SetWindowCommandHandler",
+      "params": {
+        "form": "main",
+        "id": "apply",
+        "path": "on_apply.oamk"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_events-5"
+    },
+    {
+      "type": "SetWindowMessageHandler",
+      "params": {
+        "form": "main",
+        "message": "WM_DESTROY",
+        "path": "on_destroy.oamk"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_events-6"
+    },
+    {
+      "type": "RunModalWindow",
+      "params": {
+        "form": "main",
+        "var": "choice"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_events-7"
+    },
+    {
+      "type": "EndWindow",
+      "params": {
+        "form": "main"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "demo_events-8"
+    }
+  ],
+  "format": "openamk",
+  "version": 1,
+  "name": "Окно с обработчиками",
+  "images": {}
+}

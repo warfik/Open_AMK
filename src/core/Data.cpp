@@ -1,0 +1,649 @@
+#include "core/Engine.hpp"
+#include "core/Automation.hpp"
+#include <QMimeData>
+#include <QDir>
+#include <QImageReader>
+#include <QJsonArray>
+#include "core/Workbook.hpp"
+#include <QClipboard>
+#include <QCoreApplication>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <QGuiApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QSqlDatabase>
+#include <QSqlQuery>
+#include <QSqlError>
+#include <QSqlRecord>
+#include <algorithm>
+#include <cmath>
+
+namespace openamk {
+using A=ActionType;
+struct Connection {
+    QString id=QUuid::createUuid().toString();
+    QSqlQuery query{QSqlDatabase{}};
+    bool row=false;
+    ~Connection() {
+        query=QSqlQuery(QSqlDatabase{});
+        if(QSqlDatabase::contains(id)) QSqlDatabase::removeDatabase(id);
+    }
+};
+struct DataContext {
+    std::unique_ptr<Automation> automation;
+    QSet<QString> simulatedObjects;
+    QString html;
+    QMap<QString,QVariantMap> forms;
+    QSet<QString> activeForms;
+    QString currentControl,currentForm,currentMessage;
+    bool useDefault=false;
+    QSet<QString> closing;
+    QMap<QString,QMap<QString,int>> rectangles;
+    QMap<QString,Workbook> books;
+    QMap<QString,QJsonObject> maps;
+    QMap<QString,std::shared_ptr<Connection>> connections;
+};
+bool ScriptEngine::executeData(const Action& a,QString& detail) {
+    if(!m_data)m_data=std::make_shared<DataContext>();
+    auto& context=*m_data;
+    const auto t=a.type;
+    const auto& p=a.params;
+    const auto dry=m_platform.isDryRun;
+    auto val=[&](const char* key,QString fallback={}) {return expandVariables(p.value(key,fallback).toString());};
+    auto fail=[&](QString why) {detail=why;return false;};
+    auto output=[&](const QString& value) {
+        const auto var=p.value("var").toString().trimmed();
+        if(var.isEmpty())return fail("Missing result variable");
+        setVariable(var,value);return true;
+    };
+    auto count=[&](qsizetype n){return output(QString::number(n));};
+    const auto value=val("value"),name=val("name","items"),path=val("path");
+    if(t==A::GetLastBmpRegionX)return count(m_lastBmpRegion.x());
+    if(t==A::GetLastBmpRegionY)return count(m_lastBmpRegion.y());
+    if(t==A::GetLastBmpRegionWidth)return count(m_lastBmpRegion.width());
+    if(t==A::GetLastBmpRegionHeight)return count(m_lastBmpRegion.height());
+    if(t==A::IsFileExist)return count(dry?m_mockFiles.contains(path):QFileInfo(path).isFile());
+    if(t==A::GetScriptArgCount || t==A::GetScriptArg){
+        QStringList args;
+        const auto doc=QJsonDocument::fromJson(m_scriptArgument.toUtf8());
+        if(doc.isArray()){
+            for(const auto item:doc.array()){
+                if(!item.isString())return fail("Expected an array of strings");
+                args.append(item.toString());
+            }
+        }else if(!m_scriptArgument.isEmpty())args.append(m_scriptArgument);
+        if(t==A::GetScriptArgCount)return count(args.size());
+        bool ok=false;
+        int i=val("index","0").toInt(&ok);
+        if(!ok || i<0 || i>=args.size())return fail("Script argument index out of range");
+        return output(args[i]);
+    }
+    if(t==A::MessageBoxEx){
+        bool ok=false;
+        int style=val("style","0x40040").toInt(&ok,0);
+        if(!ok || style<0 || (style&15)>6 || (style&240)>64 || (style&~0xC007F))return fail("Unsupported message style");
+        int timeout=val("timeoutMs","0").toInt(&ok);
+        if(!ok || timeout<0 || timeout>86400000)return fail("Invalid message timeout");
+        if(dry)return count(0);
+        if(!m_formHandler)return fail("MessageBoxEx requires the editor");
+        auto result=m_formHandler({{"messageBox",true},{"style",style},{"title",val("title")},{"text",value},{"timeoutMs",timeout}},{});
+        return result?output(result->value("button").toString()):fail("Message box unavailable");
+    }
+    if(t==A::InvokeDefaultHandler){
+        if(context.currentForm.isEmpty() || val("form")!=context.currentForm || val("message").toUpper()!=context.currentMessage)
+            return fail("Expected the current form and message");
+        context.useDefault=true;
+        return count(0);
+    }
+    if(t==A::ExitScript){
+        m_returnValue=p.value("literalText").toBool()?p.value("value").toString():value;
+        releaseInputs();
+        setState(EngineState::Completed);
+        return true;
+    }
+    if(t>=A::CreateObject && t<=A::OleRelease){
+        const auto obj=val("object","obj").trimmed();
+        if(obj.isEmpty())return fail("Missing COM object name");
+        if(!dry && !context.automation)context.automation=std::make_unique<Automation>();
+        if(t==A::CreateObject){
+            const auto cls=val("progId").trimmed();
+            if(cls.isEmpty())return fail("Missing ProgID");
+            if(dry){context.simulatedObjects.insert(obj);return true;}
+            return context.automation->create(obj,cls,detail);
+        }
+        if(t==A::OleRelease)
+            return (dry?context.simulatedObjects.remove(obj):context.automation->release(obj)) || fail("Unknown COM object");
+        QString flag=t==A::OleGetProperty?"get":t==A::OleSetProperty?"put":val("flag","method").toLower();
+        if(flag=="1")flag="method";
+        if(flag=="2")flag="get";
+        if(flag=="4")flag="put";
+        if(flag=="8")flag="putref";
+        if(flag=="3")flag="auto";
+        if(flag!="method" && flag!="get" && flag!="put" && flag!="putref" && flag!="auto")
+            return fail("Expected method, get, put, putref or auto");
+        auto doc=QJsonDocument::fromJson(p.value("params","[]").toString().toUtf8());
+        if(!doc.isArray() || doc.array().size()>64 || ((flag=="put" || flag=="putref") && doc.array().isEmpty()))
+            return fail("Expected a JSON array of up to 64 COM arguments");
+        QJsonArray args;
+        for(auto item:doc.array()){
+            if(item.isObject()){
+                auto tag=item.toObject();
+                if(tag.size()!=1)return fail("Invalid COM argument");
+                if(tag.value("object").isString()){
+                    auto ref=expandVariables(tag.value("object").toString());
+                    if(ref.isEmpty() || (dry && !context.simulatedObjects.contains(ref)))return fail("Unknown COM reference");
+                    tag["object"]=ref;
+                }else if(!tag.value("missing").toBool() && !tag.value("empty").toBool())return fail("Unknown COM argument tag");
+                args.append(tag);
+            }else if(item.isArray()){
+                auto array=item.toArray();
+                if(array.size()>65536)return fail("COM array too large");
+                QJsonArray expanded;
+                for(auto v:array){
+                    if(v.isObject() || v.isArray())return fail("Expected flat COM array");
+                    expanded.append(v.isString()?QJsonValue(expandVariables(v.toString())):v);
+                }
+                args.append(expanded);
+            }else if(item.isString())args.append(expandVariables(item.toString()));
+            else args.append(item);
+        }
+        auto member=val("member").trimmed();
+        auto dest=p.value("var").toString().trimmed();
+        if(member.isEmpty() || (flag=="get" && dest.isEmpty()))return fail("Missing COM member or result variable");
+        QString result;
+        if(dry){
+            if(!context.simulatedObjects.contains(obj))return fail("Unknown COM object");
+            detail="Simulated only. COM not invoked";
+        }else if(!context.automation->invoke(obj,member,flag,args,dest,result,detail))return false;
+        if(!dest.isEmpty())return output(result);
+        return true;
+    }
+    if(t==A::GetCurrentDirectory)return output(m_baseDir.isEmpty()?QDir::currentPath():m_baseDir);
+    if(t==A::GetCurrentDateTime || t==A::Tomorrow)return output(QDateTime::currentDateTime().addDays(t==A::Tomorrow?1:0).toString(Qt::ISODate));
+    if(t==A::GetCurrentRepeat)return count(m_iteration);
+    if(t==A::GetCurrentLoopIndex){
+        if(m_loopStack.isEmpty())return count(0);
+        const auto& loop=m_loopStack.last();
+        return loop.isWhile?count(loop.iterationsDone+1):output(QString::number(loop.current,'g',15));
+    }
+    if(t==A::GetTickCount){QElapsedTimer clock;clock.start();return output(QString::number(clock.msecsSinceReference()));}
+    if(t==A::GetMousePositionX || t==A::GetMousePositionY){
+        if(!m_platform.input)return fail("Input unavailable");
+        auto pos=m_platform.input->cursorPos();
+        return count(t==A::GetMousePositionX?pos.x():pos.y());
+    }
+    if(t==A::ListWindows){
+        if(!m_platform.windows)return fail("Windows unavailable");
+        QStringList titles;
+        for(const auto& w:m_platform.windows->listWindows())if(w.visible)titles.append(w.title);
+        return output(titles.join("\n"));
+    }
+    if(t==A::GetFileCreationTime || t==A::GetFileLastModifyTime){
+        if(dry)return output({});
+        QFileInfo file(path);
+        auto date=t==A::GetFileCreationTime?file.birthTime():file.lastModified();
+        return date.isValid()?output(date.toString(Qt::ISODate)):fail("File timestamp unavailable");
+    }
+    if(t==A::GetImageWidth || t==A::GetImageHeight){
+        if(dry)return count(0);
+        auto size=QImageReader(path).size();
+        if(!size.isValid())return fail("Invalid or missing image");
+        return count(t==A::GetImageWidth?size.width():size.height());
+    }
+    if(t==A::GetClipboardHtml || t==A::SetClipboardHtml){
+        if(dry){
+            if(t==A::GetClipboardHtml)return output(context.html);
+            context.html=value;return true;
+        }
+        auto* clipboard=QGuiApplication::clipboard();
+        if(!clipboard)return fail("Clipboard unavailable");
+        if(t==A::GetClipboardHtml)return output(clipboard->mimeData()?clipboard->mimeData()->html():QString());
+        auto* mime=new QMimeData;mime->setHtml(value);clipboard->setMimeData(mime);return true;
+    }
+    if(t>=A::TimeSpanDays && t<=A::TimeSpanSeconds){
+        bool ok=false;auto ms=value.toLongLong(&ok);
+        if(!ok)return fail("Expected milliseconds");
+        auto unit=t==A::TimeSpanDays?86400000:t==A::TimeSpanHours?3600000:t==A::TimeSpanMinutes?60000:1000;
+        return output(QString::number(ms/unit));
+    }
+    if(t==A::EndWindow && !context.forms.contains(val("form","dialog")))return true;
+    if(t==A::GetDlgCtrlID)return output(context.currentControl);
+    if((t>=A::SetWindowCommandHandler && t<=A::SetWindowColors) || t==A::EnableControl){
+        const auto form=val("form","dialog"),id=val("id");
+        if(!context.forms.contains(form))return fail("Unknown form");
+        auto& root=context.forms[form];
+        if(t==A::SetWindowCommandHandler || t==A::SetWindowMessageHandler){
+            const auto key=t==A::SetWindowCommandHandler?"command:"+id:val("message").toUpper();
+            if(path.isEmpty() || key.isEmpty() || key=="command:")return fail("Handler and event required");
+            auto handlers=root.value("handlers").toMap();
+            handlers[key]=path;
+            root["handlers"]=handlers;
+            return true;
+        }
+        auto list=root.value("controls").toList();
+        for(int i=0;i<list.size();++i){
+            auto c=list[i].toMap();
+            if(c["id"]!=id)continue;
+            if(t==A::GetWindowText)return output(c["value"].toString());
+            if(t==A::SetWindowText)c["value"]=value;
+            if(t==A::EnableControl)c["enabled"]=val("visible","1").toInt()!=0;
+            if(t==A::ShowControl)c["visible"]=val("visible","1").toInt()!=0;
+            if(t==A::SetFocusControl)root["focus"]=id;
+            if(t==A::SetWindowColors){
+                for(auto key:{"foreground","background"}){
+                    QColor color(val(key));
+                    if(!color.isValid())return fail("Invalid control color");
+                    c[key]=color.name();
+                }
+            }
+            if(t==A::SetWindowPos || t==A::SetWindowSize){
+                bool pos=t==A::SetWindowPos;
+                for(auto key:{pos?"x":"width",pos?"y":"height"}){
+                    bool ok=false;int v=val(key).toInt(&ok);
+                    if(!ok || v<(pos?0:1) || v>8192)return fail("Invalid control geometry");
+                    c[key]=v;
+                }
+            }
+            list[i]=c;root["controls"]=list;
+            return true;
+        }
+        return fail("Unknown control ID: "+id);
+    }
+    if(t>=A::CreateWindow && t<=A::EndWindow){
+        const auto form=val("form","dialog");
+        if(form.isEmpty())return fail("Missing form name");
+        const bool parent=t==A::CreateWindow || t==A::CreateDialog;
+        if(!parent && !context.forms.contains(form))return fail("Unknown form");
+        if(t==A::EndWindow){
+            if(context.activeForms.contains(form))context.closing.insert(form);
+            else context.forms.remove(form);
+            return true;
+        }
+        if(context.activeForms.contains(form))return fail("Form already active");
+        if(t==A::RunModalWindow){
+            auto spec=context.forms.value(form);
+            QVariantMap values;
+            QString selected;
+            for(const auto& item:spec.value("controls").toList()){
+                auto c=item.toMap();
+                if(c["type"]=="CreateEdit")values[c["var"].toString()]=c["value"];
+                if(c["type"]=="CreateButton" && selected.isEmpty())selected=c["id"].toString();
+            }
+            if(!dry){
+                if(!m_formHandler)return fail("RunModalWindow needs the editor");
+                bool handlerError=false;
+                FormDispatch dispatch=[&](const QString& event,const QString& id,const QVariantMap& fields,const QString& data)->QVariantMap{
+                    if(handlerError || m_stopRequested.load())return {{"abort",true}};
+                    if(!context.forms.contains(form))return {{"close",true}};
+                    auto current=context.forms.value(form);
+                    const auto handlers=current.value("handlers").toMap();
+                    auto file=handlers.value(event).toString();
+                    if(event=="WM_COMMAND" && handlers.contains("command:"+id))
+                        file=handlers.value("command:"+id).toString();
+                    if(file.isEmpty())return {};
+                    auto controls=current.value("controls").toList();
+                    for(auto& item:controls){
+                        auto control=item.toMap();
+                        const auto var=control.value("var").toString();
+                        if(!var.isEmpty() && fields.contains(var)){
+                            control["value"]=fields.value(var);
+                            item=control;
+                            setVariable(var,fields.value(var).toString());
+                        }
+                    }
+                    current["controls"]=controls;
+                    current.remove("focus");
+                    context.forms[form]=current;
+                    const auto oldForm=context.currentForm,oldMessage=context.currentMessage;
+                    const bool oldDefault=context.useDefault;
+                    context.currentForm=form;
+                    context.currentMessage=event;
+                    context.useDefault=false;
+                    auto old=context.currentControl;
+                    context.currentControl=id;
+                    setVariable("Window",form);
+                    setVariable("WParam",id);
+                    setVariable("LParam",data);
+                    setVariable("WindowMessage",event);
+                    setVariable("ControlID",id);
+                    setVariable("MessageValue",data);
+                    Action handler;
+                    handler.type=A::CallScript;
+                    handler.params={{"path",file},{"argument",id}};
+                    int next=-1;
+                    bool ok=executeAction(handler,detail,next);
+                    const bool useDefault=context.useDefault;
+                    context.useDefault=oldDefault;
+                    context.currentForm=oldForm;
+                    context.currentMessage=oldMessage;
+                    context.currentControl=old;
+                    if(!ok){handlerError=true;return {{"abort",true}};}
+                    if(!context.forms.contains(form))return {{"close",true}};
+                    if(context.closing.contains(form))return {{"close",true}};
+                    auto refreshed=context.forms.value(form);
+                    refreshed["useDefault"]=useDefault;
+                    return refreshed;
+                };
+                context.activeForms.insert(form);
+                auto result=m_formHandler(spec,dispatch);
+                context.activeForms.remove(form);
+                if(context.closing.remove(form))context.forms.remove(form);
+                if(handlerError)return false;
+                if(!result)return fail("Dialog cancelled");
+                selected=result->value("button").toString();
+                values=result->value("fields").toMap();
+            }
+            if(context.forms.contains(form)){
+                auto list=context.forms.value(form).value("controls").toList();
+                for(auto& item:list){
+                    auto c=item.toMap();auto k=c.value("var").toString();
+                    if(!k.isEmpty() && values.contains(k)){c["value"]=values[k];item=c;}
+                }
+                context.forms[form]["controls"]=list;
+            }
+            for(auto it=values.cbegin();it!=values.cend();++it)setVariable(it.key(),it.value().toString());
+            return output(selected.isEmpty()?"OK":selected);
+        }
+        QVariantMap spec;
+        for(auto key:{"x","y","width","height"}){
+            bool ok=false;
+            const auto v=val(key,key[0]=='w'?(parent?"400":"140"):key[0]=='h'?(parent?"240":"28"):"12").toInt(&ok);
+            if(!ok || v<0 || v>8192 || ((key[0]=='w'||key[0]=='h') && v<1))return fail("Invalid control geometry");
+            spec[key]=v;
+        }
+        spec["type"]=actionTypeToString(t);
+        if(parent){
+            spec["title"]=val("title",form);
+            context.forms[form]=spec;return true;
+        }
+        auto& root=context.forms[form];
+        auto list=root.value("controls").toList();
+        if(list.size()>=256)return fail("Too many controls");
+        auto id=val("id");
+        if(id.isEmpty())return fail("Missing control ID");
+        for(const auto& it:list)if(it.toMap().value("id")==id)return fail("Duplicate control ID");
+        spec["id"]=id;spec["value"]=value;spec["path"]=path;
+        if(t==A::CreateEdit){
+            auto var=p.value("var").toString();
+            if(!QRegularExpression("^[A-Za-z0-9_]+$").match(var).hasMatch())return fail("Invalid field variable");
+            spec["var"]=var;
+        }
+        list.append(spec);
+        root["controls"]=list;
+        return true;
+    }
+    if(t>=A::DateTime && t<=A::DayOfWeek){
+        auto date=QDateTime::currentDateTime();
+        if(t==A::DateTime && !val("year").isEmpty()){
+            int parts[6]={};
+            int i=0;
+            for(auto key:{"year","month","day","hour","minute","second"}){
+                bool ok=false;
+                parts[i++]=val(key,"0").toInt(&ok);
+                if(!ok)return fail("Expected numeric date/time component");
+            }
+            date=QDateTime(QDate(parts[0],parts[1],parts[2]),QTime(parts[3],parts[4],parts[5]));
+        }
+        if(t==A::DateTimeFromString){
+            date=QDateTime::fromString(value,val("format","yyyy-MM-dd HH:mm:ss"));
+            if(!date.isValid() && !p.contains("format"))date=QDateTime::fromString(value,Qt::ISODate);
+        }
+        else if(t!=A::DateTime && !value.isEmpty())date=QDateTime::fromString(value,Qt::ISODate);
+        if(!date.isValid())return fail("Invalid date or time");
+        if(t==A::DateTimeGetYear)return count(date.date().year());
+        if(t==A::DateTimeGetMonth)return count(date.date().month());
+        if(t==A::DateTimeGetDay)return count(date.date().day());
+        if(t==A::DayOfWeek)return count(date.date().dayOfWeek());
+        if(t==A::DateTimeGetHour)return count(date.time().hour());
+        if(t==A::DateTimeGetMinute)return count(date.time().minute());
+        if(t==A::DateTimeGetSecond)return count(date.time().second());
+        return output(date.toString(Qt::ISODate));
+    }
+    if(t>=A::CreateRect && t<=A::Rect_SetHeight){
+        if(t==A::CreateRect){
+            QMap<QString,int> rect;
+            for(auto k:{"x","y","width","height"}){
+                bool ok=false;int v=val(k,"0").toInt(&ok);
+                if(!ok || (v<0 && (k[0]=='w' || k[0]=='h')))return fail("Invalid rectangle");
+                rect[k]=v;
+            }
+            context.rectangles[name]=rect;return true;
+        }
+        if(!context.rectangles.contains(name))return fail("Unknown rectangle");
+        auto key=actionTypeToString(t).mid(8).toLower();
+        auto& rect=context.rectangles[name];
+        if(t<=A::Rect_GetHeight)return count(rect.value(key));
+        bool ok=false;int v=value.toInt(&ok);
+        if(!ok || (v<0 && (key=="width" || key=="height")))return fail("Invalid rectangle dimension");
+        rect[key]=v;return true;
+    }
+    if(t==A::CharToNumber){
+        auto chars=value.toStdU32String();
+        return chars.empty()?fail("Expected a character"):count(chars.front());
+    }
+    if(t==A::NumberToChar){
+        bool ok=false;char32_t code=value.toUInt(&ok);
+        if(!ok || code>0x10ffff || (code>=0xd800 && code<=0xdfff))return fail("Invalid Unicode character");
+        return output(QString::fromUcs4(&code,1));
+    }
+    if(t==A::CompareString){int cmp=value.compare(val("search"));return count((cmp>0)-(cmp<0));}
+    if(t==A::Array_Print)return output(m_arrays.value(name).join("\n"));
+    if(t==A::GetFileSize){
+        if(dry)return m_mockFiles.contains(path)?count(m_mockFiles.value(path).toUtf8().size()):fail("File not simulated");
+        QFileInfo info(path);return info.isFile()?count(info.size()):fail("File not found");
+    }
+    if(t==A::GetScriptArgument)return output(m_scriptArgument);
+    if(t==A::GetWindowTitle)return m_platform.windows && output(m_platform.windows->foregroundWindowTitle());
+    if(t==A::GetScreenWidth || t==A::GetScreenHeight){
+        if(!m_platform.screen)return fail("Screen unavailable");
+        auto area=m_platform.screen->virtualScreenGeometry();
+        return count(t==A::GetScreenWidth?area.width():area.height());
+    }
+    if(t>=A::Array_Create && t<=A::Array_Sort) {
+        if(name.isEmpty())return fail("Array name is empty");
+        auto& list=m_arrays[name];
+        bool ok=false;
+        int i=val("index","0").toInt(&ok);
+        if(t==A::Array_Create || t==A::Array_Clear)list.clear();
+        else if(t==A::Array_GetSize)return count(list.size());
+        else if(t==A::Array_Pop) {
+            if(list.empty())return fail("Empty array");
+            return output(list.takeLast());
+        } else if(t==A::Array_Push)list.append(value);
+        else if(t==A::Array_Sort) {
+            bool numeric=p.value("numeric").toBool(),desc=p.value("descending").toBool();
+            if(numeric) for(const auto& item:list) {
+                if(!std::isfinite(item.toDouble(&ok)) || !ok)return fail("Not a numeric array");
+            }
+            std::stable_sort(list.begin(),list.end(),[&](const QString& l,const QString& r){
+                if(numeric)return desc?l.toDouble()>r.toDouble():l.toDouble()<r.toDouble();
+                return desc?l>r:l<r;
+            });
+        } else {
+            if(!ok || i<0 || i>list.size() || (i==list.size() && t!=A::Array_Insert))return fail("Index out of range");
+            if(t==A::Array_Set)list[i]=value;
+            if(t==A::Array_Get)return output(list.at(i));
+            if(t==A::Array_Insert)list.insert(i,value);
+            if(t==A::Array_Remove)list.removeAt(i);
+        }
+        setVariable(name+"_len",QString::number(list.size()));return true;
+    }
+    if(t>=A::NamedData_Create && t<=A::NamedData_FromJSON) {
+        auto& map=context.maps[name];
+        const QString key=val("key");
+        if(t==A::NamedData_FromJSON) {
+            auto doc=QJsonDocument::fromJson(value.toUtf8());
+            if(!doc.isObject())return fail("Expected a JSON object");
+            map=doc.object();
+        } else if(t==A::NamedData_ToJSON)return output(QString::fromUtf8(QJsonDocument(map).toJson(QJsonDocument::Compact)));
+        else if(t==A::NamedData_Set)map.insert(key,value);
+        else if(t==A::NamedData_Get) {
+            auto v=map.value(key);
+            if(v.isUndefined())return fail("Unknown key");
+            if(v.isObject() || v.isArray())return output(QString::fromUtf8(QJsonDocument::fromVariant(v.toVariant()).toJson(QJsonDocument::Compact)));
+            return output(v.toVariant().toString());
+        } else if(t==A::NamedData_GetSize)return count(map.size());
+        else if(t==A::NamedData_HasKey)return count(map.contains(key));
+        else if(t==A::NamedData_Remove)map.remove(key);
+        else if(t==A::NamedData_GetNames) {
+            const auto dest=val("array","keys");
+            m_arrays[dest]=map.keys();setVariable(dest+"_len",QString::number(map.size()));
+        } else map={};
+        return true;
+    }
+    if(t>=A::Database_Connect && t<=A::Database_Close) {
+        const auto key=val("db","db");
+        if(t==A::Database_Close){context.connections.remove(key);return true;}
+        if(t<=A::Database_ConnectSQLite) {
+            auto c=std::make_shared<Connection>();
+            if(!dry) {
+                const bool sqlite=t==A::Database_ConnectSQLite;
+                auto db=QSqlDatabase::addDatabase(sqlite?"QSQLITE":"QODBC",c->id);
+                db.setDatabaseName(sqlite?path:val("dsn"));
+                if(db.databaseName().isEmpty() || !db.open())return fail(db.lastError().text());
+            }
+            context.connections.insert(key,c);return true;
+        }
+        auto c=context.connections.value(key);
+        if(!c)return fail("Database is not connected");
+        if(dry) {
+            detail="[dry] SQL skipped";
+            if(t==A::Database_GetField)return output("");
+            if(t==A::Database_RecordSetEOF || t==A::Database_RecordSetGetFieldCount)return count(t==A::Database_RecordSetEOF);
+            return true;
+        }
+        if(t==A::Database_Execute) {
+            c->query=QSqlQuery(QSqlDatabase::database(c->id));
+            c->row=false;
+            c->query.setForwardOnly(true);
+            if(!c->query.exec(val("sql")))return fail(c->query.lastError().text());
+            c->row=c->query.isSelect() && c->query.next();
+        } else if(t==A::Database_RecordSetEOF)return count(!c->row);
+        else if(t==A::Database_RecordSetMoveNext)c->row=c->query.next();
+        else if(t==A::Database_RecordSetGetFieldCount)return count(c->query.record().count());
+        else {
+            bool ok=false;
+            auto col=val("column","0");
+            int i=col.toInt(&ok);
+            if(!ok)i=c->query.record().indexOf(col);
+            if(!c->row || i<0 || i>=c->query.record().count())return fail("No current row or field");
+            return output(c->query.value(i).toString());
+        }
+        return !c->query.lastError().isValid() || fail(c->query.lastError().text());
+    }
+    if(t>=A::XLS_Open && t<=A::XLS_SheetColumnCount) {
+        const auto id=val("book","book"),tab=val("sheet","Sheet1");
+        if(t==A::XLS_Open || t==A::XLS_Save) {
+            if(!path.endsWith(".xlsx",Qt::CaseInsensitive))return fail("Expected .xlsx");
+            if(t==A::XLS_Open) {
+                QByteArray bytes;
+                if(dry)bytes=m_mockFiles.value(path).toLatin1();
+                else {
+                    QFile f(path);
+                    if(!f.open(QIODevice::ReadOnly) || f.size()>64*1024*1024)return fail("Cannot open workbook");
+                    bytes=f.readAll();
+                }
+                Workbook book;
+                if(!book.read(bytes,detail))return false;
+                context.books[id]=book;return true;
+            }
+            auto bytes=context.books.value(id).write(detail);
+            if(bytes.isEmpty())return false;
+            const bool replace=p.value("overwrite").toBool();
+            if(dry){
+                if(!replace && m_mockFiles.contains(path))return fail("File exists");
+                m_mockFiles[path]=QString::fromLatin1(bytes);return true;
+            }
+            if(!replace) {
+                QFile f(path);
+                if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly))return fail(f.errorString());
+                if(f.write(bytes)!=bytes.size() || !f.flush()){f.remove();return fail("Write failed");}
+                return true;
+            }
+            QSaveFile f(path);
+            if(!f.open(QIODevice::WriteOnly) || f.write(bytes)!=bytes.size() || !f.commit())return fail(f.errorString());
+            return true;
+        }
+        if(t==A::XLS_Create) {
+            Workbook fresh;
+            if(!fresh.add(tab))return fail("Invalid sheet name");
+            context.books[id]=fresh;return true;
+        }
+        if(!context.books.contains(id))return fail("Unknown workbook");
+        auto& book=context.books[id];
+        if(t==A::XLS_AddSheet)return book.add(tab) || fail("Invalid or duplicate sheet");
+        const auto sheetName=tab.isEmpty()?book.order.first():tab;
+        if(!book.sheets.contains(sheetName))return fail("Unknown sheet");
+        if(t==A::XLS_DelSheet) {
+            if(book.order.size()==1)return fail("Cannot delete the last sheet");
+            book.order.removeAll(tab);book.sheets.remove(tab);return true;
+        }
+        auto& sheet=book.sheets[sheetName];
+        int r=val("row","1").toInt(),c=val("col","1").toInt();
+        if(r<1 || r>1048576 || c<1 || c>16384)return fail("Invalid cell");
+        if(t==A::XLS_GetCell)return output(sheet.value({r,c}));
+        if(t==A::XLS_SetCell){sheet.insert({r,c},value);return true;}
+        bool byRow=t==A::XLS_DelRow || t==A::XLS_GetRow || t==A::XLS_SetRow;
+        if(t==A::XLS_DelRow || t==A::XLS_DelColumn) {
+            Workbook::Sheet next;
+            for(auto it=sheet.cbegin();it!=sheet.cend();++it) {
+                auto pos=it.key();
+                int& axis=byRow?pos.first:pos.second;
+                if(axis==(byRow?r:c))continue;
+                if(axis>(byRow?r:c))--axis;
+                next.insert(pos,it.value());
+            }
+            sheet=std::move(next);return true;
+        }
+        auto pos=[&](int i){return byRow?qMakePair(r,i):qMakePair(i,c);};
+        if(t==A::XLS_SetRow || t==A::XLS_SetColumn) {
+            if(!m_arrays.contains(name) || m_arrays.value(name).size()>(byRow?16384:1048576))return fail("Missing or oversized array");
+            int i=0;
+            for(const auto& item:std::as_const(m_arrays[name]))sheet.insert(pos(++i),item);
+            return true;
+        }
+        int rows=0,cols=0;
+        for(auto it=sheet.cbegin();it!=sheet.cend();++it) {
+            rows=qMax(rows,it.key().first);cols=qMax(cols,it.key().second);
+        }
+        if(t==A::XLS_SheetRowCount)return count(rows);
+        if(t==A::XLS_SheetColumnCount)return count(cols);
+        QStringList items;
+        for(int i=1;i<=(byRow?cols:rows);++i) items.append(sheet.value(pos(i)));
+        m_arrays[name]=items;setVariable(name+"_len",QString::number(items.size()));return true;
+    }
+    if(t==A::InputPara) {
+        if(dry)return output(value);
+        if(!m_inputHandler)return fail("InputPara requires the interactive editor");
+        auto answer=m_inputHandler(val("prompt"),value);
+        return answer?output(*answer):fail("Input cancelled");
+    }
+    if(t==A::WaitClipboardText) {
+        const int timeout=val("timeoutMs","5000").toInt();
+        if(timeout<0 || timeout>86400000)return fail("Invalid timeout");
+        if(dry)return output(m_mockClipboard);
+        auto* cb=QGuiApplication::clipboard();
+        if(!cb)return fail("Clipboard unavailable");
+        auto previous=cb->text();
+        auto start=activeTimeMs();
+        while(cb->text()==previous){
+            if(timeout && activeTimeMs()-start>=timeout)return fail("Clipboard timeout");
+            if(!waitInterval(30))return false;
+        }
+        return output(cb->text());
+    }
+    if(t==A::String_Trim)return output(value.trimmed());
+    if(t==A::String_IndexOf)return count(value.indexOf(val("search")));
+    auto unicode=value.toStdU32String();
+    if(t==A::String_Reverse)std::reverse(unicode.begin(),unicode.end());
+    else {
+        const int n=val("length","1").toInt();
+        if(n<0)return fail("Negative length");
+        if(size_t(n)<unicode.size()) unicode=unicode.substr(t==A::String_Left?0:unicode.size()-n,n);
+    }
+    return output(QString::fromStdU32String(unicode));
+}
+}

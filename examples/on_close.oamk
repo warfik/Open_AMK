@@ -1,0 +1,17 @@
+{
+  "format": "openamk",
+  "version": 1,
+  "name": "on_close",
+  "images": {},
+  "actions": [
+    {
+      "id": "on_close-1",
+      "type": "EndWindow",
+      "params": {
+        "form": "main"
+      },
+      "delayMs": 0,
+      "enabled": true
+    }
+  ]
+}

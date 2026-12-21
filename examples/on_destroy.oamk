@@ -1,0 +1,18 @@
+{
+  "actions": [
+    {
+      "type": "SetVariable",
+      "params": {
+        "var": "lastEvent",
+        "value": "%WindowMessage%"
+      },
+      "delayMs": 0,
+      "enabled": true,
+      "id": "on_destroy-0"
+    }
+  ],
+  "format": "openamk",
+  "version": 1,
+  "name": "Обработчик закрытия",
+  "images": {}
+}

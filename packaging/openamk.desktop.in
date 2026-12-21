@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OpenAMK
+GenericName=Mouse & Keyboard Automation
+GenericName[ru]=Автоматизация мыши и клавиатуры
+GenericName[de]=Maus- und Tastatur-Automatisierung
+Comment=Clean-Room Cross-Platform Mouse & Keyboard Automation Suite
+Comment[ru]=Кроссплатформенный редактор сценариев автоматизации мыши и клавиатуры
+Comment[de]=Plattformübergreifende Maus- und Tastatur-Automatisierung
+Exec=open_amk %f
+TryExec=open_amk
+Terminal=false
+Categories=Utility;Development;
+MimeType=application/x-openamk-script;
+Keywords=automation;macro;mouse;keyboard;rpa;autoclicker;
+StartupNotify=true

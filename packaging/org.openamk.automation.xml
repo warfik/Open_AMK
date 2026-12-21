@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-openamk-script">
+    <comment>OpenAMK Automation Script</comment>
+    <comment xml:lang="ru">Сценарий автоматизации OpenAMK</comment>
+    <comment xml:lang="de">OpenAMK-Automatisierungsskript</comment>
+    <sub-class-of type="application/json"/>
+    <glob pattern="*.oamk"/>
+  </mime-type>
+</mime-info>
