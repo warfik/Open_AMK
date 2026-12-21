@@ -5,6 +5,7 @@
 #include "core/ScriptIO.hpp"
 #include "core/Vision.hpp"
 #include "core/Packager.hpp"
+#include "core/Updater.hpp"
 #include <QCoreApplication>
 #include <iostream>
 
@@ -870,6 +871,67 @@ int main(int argc, char** argv) {
     regexAndFileSearch();
     screenshotFiles(tmp.path());
     pixelAndMultiVision();
+    // Updater unit tests: version comparison, GitHub JSON parsing, SHA-256 verification, portable trailer & atomic swap
+    {
+        CHECK(compareVersions("v1.0.1", "1.0.0") > 0);
+        CHECK(compareVersions("1.10.0", "1.2.0") > 0);
+        CHECK(compareVersions("1.0.0", "v1.0.0") == 0);
+        CHECK(compareVersions("1.0.0-beta.1", "1.0.0") < 0);
+        CHECK(compareVersions("2.0.0", "1.99.99") > 0);
+
+        const QByteArray sampleJson = R"({
+            "tag_name": "v1.2.3",
+            "draft": false,
+            "html_url": "https://github.com/warfik/Open_AMK/releases/tag/v1.2.3",
+            "body": "Bug fixes",
+            "assets": [
+                {"name": "OpenAMK-Windows-x64.exe", "size": 123456, "browser_download_url": "https://github.com/warfik/Open_AMK/releases/download/v1.2.3/OpenAMK-Windows-x64.exe"},
+                {"name": "SHA256SUMS.txt", "size": 512, "browser_download_url": "https://github.com/warfik/Open_AMK/releases/download/v1.2.3/SHA256SUMS.txt"}
+            ]
+        })";
+        const auto parsed = parseGitHubReleaseJson(sampleJson, QStringLiteral("OpenAMK-Windows-x64.exe"));
+        CHECK(parsed.has_value());
+        if (parsed) {
+            CHECK(parsed->version == "1.2.3");
+            CHECK(parsed->assetName == "OpenAMK-Windows-x64.exe");
+            CHECK(parsed->assetUrl.startsWith("https://"));
+            CHECK(parsed->checksumsUrl.endsWith("SHA256SUMS.txt"));
+            CHECK(parsed->assetSize == 123456);
+        }
+        // Draft releases and non-HTTPS URLs must be rejected
+        CHECK(!parseGitHubReleaseJson(R"({"tag_name":"v2.0.0","draft":true,"html_url":"https://example.com"})").has_value());
+        CHECK(!parseGitHubReleaseJson(R"({"tag_name":"v2.0.0","draft":false,"html_url":"http://insecure.example.com"})").has_value());
+
+        const QByteArray sums =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  OpenAMK-Windows-x64.exe\n"
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *OpenAMK-Linux-x86_64.deb\n";
+        CHECK(parseSha256ForAsset(sums, "OpenAMK-Windows-x64.exe") == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        CHECK(parseSha256ForAsset(sums, "OpenAMK-Linux-x86_64.deb") == "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+        CHECK(parseSha256ForAsset(sums, "Missing.bin").isEmpty());
+
+        const QString oldExe = tmp.path() + "/OpenAMK-test.exe";
+        const QString newExe = tmp.path() + "/OpenAMK-test.exe.download";
+        {
+            QFile f1(oldExe);
+            CHECK(f1.open(QIODevice::WriteOnly));
+            f1.write("old-binary");
+        }
+        CHECK(!isValidPortablePackage(oldExe));
+        {
+            QFile f2(newExe);
+            CHECK(f2.open(QIODevice::WriteOnly));
+            f2.write(QByteArray(64, 'X')); // fake stub + payload
+            struct { quint64 comp; quint64 raw; quint64 hash; char magic[8]; } tr{16, 32, 42, {'O','A','M','K','P','O','R','T'}};
+            f2.write(reinterpret_cast<const char*>(&tr), sizeof(tr));
+        }
+        CHECK(isValidPortablePackage(newExe));
+        const QString newHash = computeFileSha256(newExe);
+        CHECK(newHash.size() == 64);
+        QString swapErr;
+        CHECK(applyPortableUpdate(oldExe, newExe, &swapErr));
+        CHECK(computeFileSha256(oldExe) == newHash);
+        CHECK(QFileInfo::exists(oldExe + ".old"));
+    }
     std::cout << checks << " checks, " << failed << " failures." << std::endl;
     if (failed) return 1;
     return 0;

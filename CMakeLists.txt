@@ -37,7 +37,7 @@ option(OPENAMK_BUILD_RUNNER "Build standalone headless OpenAMKRunner binary" ON)
 option(OPENAMK_DEPLOY_QT "Run windeployqt automatically after Windows build" ON)
 
 # --- Qt 6 Discovery ---
-find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets Sql Xml)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets Sql Xml Network)
 
 # Qt 6.8.3's FindWrapOpenGL.cmake adds -framework AGL on macOS, which fails to
 # link with Xcode 26 / macOS 26 SDK where AGL.framework was removed (QTBUG-137687).
@@ -77,6 +77,8 @@ set(OPENAMK_CORE_SOURCES
     src/core/Engine.cpp
     src/core/Packager.hpp
     src/core/Packager.cpp
+    src/core/Updater.hpp
+    src/core/Updater.cpp
     src/core/Tools.hpp
     src/core/Tools.cpp
 )
@@ -97,8 +99,9 @@ target_include_directories(openamk_core PUBLIC
 
 target_link_libraries(openamk_core PUBLIC
     Qt6::Core
-    Qt6::Gui Qt6::Sql Qt6::Xml
+    Qt6::Gui Qt6::Sql Qt6::Xml Qt6::Network
 )
+target_compile_definitions(openamk_core PUBLIC OPENAMK_VERSION="${PROJECT_VERSION}")
 if(TARGET Qt6::CorePrivate AND Qt6_VERSION VERSION_GREATER_EQUAL 6.8)
     target_link_libraries(openamk_core PRIVATE Qt6::CorePrivate)
     target_compile_definitions(openamk_core PUBLIC OPENAMK_ZIP)

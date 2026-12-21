@@ -160,6 +160,8 @@ bool editOptions(QWidget* parent, AppOptions& options) {
     general->addRow(reopen);
     auto* compact=check(T("Show the step index in short mode","Короткие номера вложенных шагов","Kurze Schrittnummern"),options.shortIndex);
     general->addRow(compact);
+    auto* updates=check(T("Check for updates on startup","Проверять обновления при запуске","Beim Start nach Updates suchen"),options.checkUpdatesOnStartup);
+    general->addRow(updates);
 
     auto* hotkeys = page("dlg.options.tab_hotkeys");
     const QStringList labels { L("tools.run"), L("tools.stop"), L("tools.pause"), L("tools.record"),
@@ -235,6 +237,7 @@ bool editOptions(QWidget* parent, AppOptions& options) {
         options.shortIndex = compact->isChecked();
         options.enableLog = log->isChecked();
         options.autoLoadLastFile = reopen->isChecked();
+        options.checkUpdatesOnStartup = updates->isChecked();
         options.defaultDelayMs = delay->value();
         options.record.spyMode = minimize->isChecked();
         options.record.recordMouseMove = move->isChecked();

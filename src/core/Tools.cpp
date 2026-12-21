@@ -30,6 +30,7 @@ AppOptions AppSettingsStore::load() {
     o.enableLog = s.value(QStringLiteral("general/enableLog"), true).toBool();
     o.defaultDelayMs = s.value(QStringLiteral("general/defaultDelayMs"), 1000).toInt();
     o.autoLoadLastFile = s.value(QStringLiteral("general/autoLoadLastFile"), false).toBool();
+    o.checkUpdatesOnStartup = s.value(QStringLiteral("general/checkUpdatesOnStartup"), true).toBool();
     o.lastFilePath = s.value(QStringLiteral("general/lastFilePath")).toString();
     o.language = languageFromCode(s.value(QStringLiteral("general/language"), QStringLiteral("en")).toString());
     o.recentFiles = s.value(QStringLiteral("general/recentFiles")).toStringList();
@@ -59,6 +60,7 @@ void AppSettingsStore::save(const AppOptions& o) {
     s.setValue(QStringLiteral("general/enableLog"), o.enableLog);
     s.setValue(QStringLiteral("general/defaultDelayMs"), o.defaultDelayMs);
     s.setValue(QStringLiteral("general/autoLoadLastFile"), o.autoLoadLastFile);
+    s.setValue(QStringLiteral("general/checkUpdatesOnStartup"), o.checkUpdatesOnStartup);
     s.setValue(QStringLiteral("general/lastFilePath"), o.lastFilePath);
     s.setValue(QStringLiteral("general/language"), languageCode(o.language));
     s.setValue(QStringLiteral("general/recentFiles"), o.recentFiles);

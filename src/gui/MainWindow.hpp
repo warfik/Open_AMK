@@ -2,6 +2,7 @@
 #include "core/Engine.hpp"
 #include "core/ScriptIO.hpp"
 #include "core/Tools.hpp"
+#include "core/Updater.hpp"
 #include <QMainWindow>
 #include <QSet>
 #include <QElapsedTimer>
@@ -77,6 +78,9 @@ private:
     void handleHotkey(int id);
     void tool(bool mouse);
     void triggerShutdownCountdown();
+    void setupUpdater();
+    void checkForUpdates(bool manual);
+    void promptForUpdate(const ReleaseInfo& info);
     bool active() const;
     bool busy() const;
     bool capturing() const;
@@ -84,6 +88,7 @@ private:
     AppOptions options = AppSettingsStore::load();
     QVector<HotkeyBinding> bindings = AppSettingsStore::loadHotkeyBindings();
     SchedulerService scheduler;
+    UpdateManager updater;
     PlatformBackend native;
     ScriptEngine engine;
     QTimer tick;

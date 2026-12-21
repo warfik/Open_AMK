@@ -8,6 +8,9 @@
 #include "core/Packager.hpp"
 #include "core/PlatformDryRun.hpp"
 #include "core/RecordText.hpp"
+#include <QDesktopServices>
+#include <QProcess>
+#include <QUrl>
 #include <QtWidgets>
 #include "gui/StepOutline.hpp"
 
@@ -69,6 +72,7 @@ MainWindow::MainWindow(const QString& path, bool renderOnly)
         return;
     }
     setupPlayback();
+    setupUpdater();
     if (!path.isEmpty()) load(path);
     else if (options.autoLoadLastFile && QFileInfo::exists(options.lastFilePath)) load(options.lastFilePath);
     if (native.isWayland) status->setText(L("msg.wayland_warn"));
@@ -317,6 +321,7 @@ void MainWindow::buildUi() {
     bar->addSeparator();
 
     auto* aboutAct = add(help, L("help.about"), [this] { QMessageBox::about(this, "OpenAMK", L("help.about_body")); });
+    add(help, T("Check for updates...", "Проверить обновления…", "Nach Updates suchen..."), [this] { checkForUpdates(true); });
     add(help, T("Example script", "Пример сценария", "Beispielskript"), [this] { example(); });
     add(help, T("Smart Click help","Как настроить умный клик","Hilfe zu Smart-Klick"),
         [this]{ showSmartClickHelp(this); },QKeySequence::HelpContents);
@@ -784,6 +789,143 @@ void MainWindow::buildUi() {
     statusBar()->hide();
     status->setText(L("app.ready"));
     refresh(row);
+}
+
+void MainWindow::setupUpdater() {
+    connect(&updater, &UpdateManager::updateAvailable, this, [this](const ReleaseInfo& info, bool) {
+        promptForUpdate(info);
+    });
+    connect(&updater, &UpdateManager::upToDate, this, [this](const QString& ver, bool manual) {
+        if (!manual) return;
+        QMessageBox::information(this, "OpenAMK",
+            T("You are using the latest version (%1).",
+              "У вас установлена последняя версия (%1).",
+              "Sie verwenden bereits die neueste Version (%1).").arg(ver));
+    });
+    connect(&updater, &UpdateManager::checkFailed, this, [this](const QString& err, bool manual) {
+        if (!manual) return;
+        QMessageBox::warning(this, "OpenAMK",
+            T("Failed to check for updates:\n%1",
+              "Не удалось проверить обновления:\n%1",
+              "Update-Prüfung fehlgeschlagen:\n%1").arg(err));
+    });
+
+    if (options.checkUpdatesOnStartup &&
+        QGuiApplication::platformName() != QStringLiteral("offscreen") &&
+        !qEnvironmentVariableIsSet("OPENAMK_NO_UPDATE_CHECK")) {
+        QTimer::singleShot(3000, this, [this] { checkForUpdates(false); });
+    }
+}
+
+void MainWindow::checkForUpdates(bool manual) {
+    if (updater.isBusy()) {
+        if (manual) {
+            QMessageBox::information(this, "OpenAMK",
+                T("Update check is already in progress.",
+                  "Проверка обновлений уже выполняется.",
+                  "Update-Prüfung läuft bereits."));
+        }
+        return;
+    }
+    const QString ver = QCoreApplication::applicationVersion().isEmpty()
+        ? QStringLiteral(OPENAMK_VERSION)
+        : QCoreApplication::applicationVersion();
+    updater.checkForUpdates(ver, manual);
+}
+
+void MainWindow::promptForUpdate(const ReleaseInfo& info) {
+    const QString currentVer = QCoreApplication::applicationVersion().isEmpty()
+        ? QStringLiteral(OPENAMK_VERSION)
+        : QCoreApplication::applicationVersion();
+    const QString portableExe = portableLauncherPath();
+    const bool canSelfUpdate = !portableExe.isEmpty() && !info.assetUrl.isEmpty();
+
+    QMessageBox box(this);
+    box.setWindowTitle(T("Update available", "Доступно обновление", "Update verfügbar"));
+    box.setIcon(QMessageBox::Information);
+    box.setText(T("OpenAMK %1 is available (current: %2).",
+                  "Доступна новая версия OpenAMK %1 (текущая: %2).",
+                  "OpenAMK %1 ist verfügbar (aktuell: %2).").arg(info.version, currentVer));
+    if (!info.notes.isEmpty()) {
+        QString notes = info.notes;
+        if (notes.size() > 1200) notes = notes.left(1200) + QStringLiteral("\n...");
+        box.setDetailedText(notes);
+    }
+
+    QPushButton* installBtn = nullptr;
+    if (canSelfUpdate) {
+        installBtn = box.addButton(T("Update and restart", "Обновить и перезапустить", "Aktualisieren und neu starten"),
+                                   QMessageBox::AcceptRole);
+    }
+    auto* openPageBtn = box.addButton(T("Open release page", "Открыть страницу релиза", "Release-Seite öffnen"),
+                                      canSelfUpdate ? QMessageBox::ActionRole : QMessageBox::AcceptRole);
+    box.addButton(T("Later", "Позже", "Später"), QMessageBox::RejectRole);
+    box.exec();
+
+    if (box.clickedButton() == openPageBtn) {
+        QDesktopServices::openUrl(QUrl(info.htmlUrl));
+        return;
+    }
+    if (!canSelfUpdate || box.clickedButton() != installBtn) return;
+
+    if (busy()) {
+        QMessageBox::warning(this, "OpenAMK",
+            T("Stop playback or recording before updating.",
+              "Остановите воспроизведение или запись перед обновлением.",
+              "Stoppen Sie Wiedergabe oder Aufnahme vor dem Update."));
+        return;
+    }
+    if (!canReplace()) return;
+
+    auto* progress = new QProgressDialog(
+        T("Preparing update...", "Подготовка обновления…", "Update wird vorbereitet..."),
+        T("Cancel", "Отмена", "Abbrechen"), 0, 100, this);
+    progress->setWindowTitle(T("Updating OpenAMK", "Обновление OpenAMK", "OpenAMK wird aktualisiert"));
+    progress->setWindowModality(Qt::WindowModal);
+    progress->setMinimumDuration(0);
+    progress->setAutoClose(false);
+    progress->setAutoReset(false);
+    progress->show();
+
+    auto* connCtx = new QObject(progress);
+    connect(progress, &QProgressDialog::canceled, connCtx, [this, progress] {
+        updater.cancel();
+        progress->deleteLater();
+    });
+    connect(&updater, &UpdateManager::statusText, connCtx, [progress](const QString& text) {
+        progress->setLabelText(text);
+    });
+    connect(&updater, &UpdateManager::downloadProgress, connCtx, [progress](qint64 rec, qint64 tot) {
+        if (tot > 0) {
+            progress->setRange(0, 100);
+            progress->setValue(static_cast<int>(std::clamp<qint64>((rec * 100) / tot, 0, 100)));
+        } else {
+            progress->setRange(0, 0);
+        }
+    });
+    connect(&updater, &UpdateManager::installFailed, connCtx, [this, progress](const QString& err) {
+        progress->close();
+        progress->deleteLater();
+        QMessageBox::critical(this, "OpenAMK",
+            T("Update failed:\n%1", "Не удалось установить обновление:\n%1", "Update fehlgeschlagen:\n%1").arg(err));
+    });
+    connect(&updater, &UpdateManager::installReadyToRestart, connCtx, [this, progress](const QString& exePath) {
+        progress->close();
+        progress->deleteLater();
+        QStringList args;
+        if (!filename.isEmpty()) args << filename;
+        if (!QProcess::startDetached(exePath, args)) {
+            QMessageBox::warning(this, "OpenAMK",
+                T("Update installed, please restart OpenAMK manually.",
+                  "Обновление установлено. Перезапустите OpenAMK вручную.",
+                  "Update installiert. Bitte starten Sie OpenAMK manuell neu."));
+            return;
+        }
+        dirty = false;
+        QCoreApplication::quit();
+    });
+
+    updater.downloadAndInstallPortable(info, portableExe);
 }
 
 } // namespace openamk

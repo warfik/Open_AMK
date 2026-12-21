@@ -83,7 +83,7 @@ int main(int argc, char* argv[]) {
     else instance = std::make_unique<QCoreApplication>(argc, argv);
     auto& app = *instance;
     app.setApplicationName(QStringLiteral("OpenAMKRunner"));
-    app.setApplicationVersion(QStringLiteral("1.0.0"));
+    app.setApplicationVersion(QStringLiteral(OPENAMK_VERSION));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("OpenAMK Headless Script Runner"));

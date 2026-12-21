@@ -13,7 +13,7 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setApplicationName("OpenAMK");
     app.setOrganizationName("OpenAMK");
-    app.setApplicationVersion("1.0.0");
+    app.setApplicationVersion(QStringLiteral(OPENAMK_VERSION));
     QCommandLineParser args;
     args.addHelpOption();
     args.addVersionOption();

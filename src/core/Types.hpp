@@ -325,6 +325,7 @@ struct AppOptions {
     bool enableLog = true;
     int defaultDelayMs = 1000;
     bool autoLoadLastFile = false;
+    bool checkUpdatesOnStartup = true;
     QString lastFilePath;
     Language language = Language::En;
     QStringList recentFiles;

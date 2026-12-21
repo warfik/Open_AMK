@@ -179,6 +179,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int nShowCmd) {
     }
     const fs::path selfPath(std::wstring(selfBuf, selfLen));
 
+    // Clean up any previous executable renamed during a portable self-update.
+    {
+        const fs::path oldPath(selfPath.wstring() + L".old");
+        std::error_code rmEc;
+        for (int attempt = 0; attempt < 10 && fs::exists(oldPath, rmEc); ++attempt) {
+            if (fs::remove(oldPath, rmEc)) break;
+            Sleep(100);
+        }
+    }
+
     std::ifstream exe(selfPath, std::ios::binary);
     if (!exe) {
         showError(L"Cannot open OpenAMK executable.");
@@ -241,6 +251,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int nShowCmd) {
 
     std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
     mutableCmd.push_back(L'\0');
+
+    // Expose the portable single-file launcher path to OpenAMK.exe for in-place self-updates.
+    SetEnvironmentVariableW(L"OPENAMK_PORTABLE_EXE", selfPath.c_str());
 
     if (!CreateProcessW(targetExe.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
                         0, nullptr, nullptr, &si, &pi)) {
