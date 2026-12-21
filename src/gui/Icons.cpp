@@ -298,8 +298,11 @@ void applyTheme() {
         QMenuBar, QMenu { background:#ffffff; color:#1b2f47; font-size:9pt; }
         QMenuBar { padding:1px 3px; border-bottom:1px solid #cfd9e8; }
         QMenuBar::item { padding:2px 7px; border-radius:3px; }
-        QMenu { padding:2px; border:1px solid #788391; background:#91bfea; color:black; }
-        QMenu::item { padding:4px 22px 4px 24px; }
+        QMenu { padding:1px; border:1px solid #646f81; background:#ffffff; color:black; }
+        QMenu::item {
+            padding:3px 20px 3px 28px;
+            background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #b6d3ff,stop:0.105 #b6d3ff,stop:0.106 white,stop:1 white);
+        }
         QMenu::item:selected, QMenuBar::item:selected { background:#dce9ff; color:#0f3f8c; }
         QMenu::separator { height:1px; background:#dfe6f0; margin:2px 4px; }
 

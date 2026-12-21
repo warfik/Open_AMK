@@ -27,8 +27,8 @@ QVector<Group> categories() {
         {T("Windows", "Окна", "Fenster"), Icon::Window, {A::SwitchToWindow, A::WaitForWindow, A::CloseWindow,
             A::MinimizeWindow, A::MaximizeWindow, A::MoveResizeWindow, A::IfWindowExists}},
         {T("Files & CSV", "Файлы и CSV", "Dateien & CSV"), Icon::Folder, {A::OpenFileOrProgram, A::OpenWebsite,
-            A::CopyFile, A::DeleteFile, A::WriteFile, A::ReadFileToVar, A::FindFiles,
-            A::CsvReadCell, A::CsvWriteCell, A::IfFileExists}},
+            A::CopyFile, A::DeleteFile, A::IfFileExists, A::WriteFile, A::ReadFileToVar, A::FindFiles,
+            A::CsvReadCell, A::CsvWriteCell}},
         {T("Conditions (If / Else)", "Условия (If / Else)", "Bedingungen (If / Else)"), Icon::Condition,
             {A::IfVariableEquals, A::IfVariableNotEquals, A::IfVariableGreater, A::IfVariableLess,
              A::IfStringContains, A::IfFileExists, A::IfWindowExists, A::IfPictureExists, A::IfPixelColor, A::Else, A::EndIf,
@@ -484,10 +484,15 @@ void MainWindow::buildUi() {
             }
             m->addSeparator();
         }
+        QMenu* targetMenu=m;
         for (A t : group.types) {
+            if(group.icon==Icon::Folder && t==A::WriteFile){
+                m->addSeparator();
+                targetMenu=m->addMenu(T("Text files and CSV","Текстовые файлы и CSV","Textdateien und CSV"));
+            }
             if(t==A::MouseMove || t==A::MouseMoveRelative || t==A::MouseMoveRandom || t==A::KeyDown)m->addSeparator();
             const auto title=t==A::MouseClick?T("Left Click","Левый щелчок","Linksklick"):actionLabel(t);
-            auto* a = add(m, title, [this, t] {
+            auto* a = add(targetMenu, title, [this, t] {
                 if(t==A::MouseClick || t==A::MouseDoubleClick){insertWithParams(t,{{"button","left"}});return;}
                 if (t == A::SearchPicture || t == A::IfPictureExists) quickSmartClick(t, true);
                 else insert(t, false);
