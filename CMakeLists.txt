@@ -79,6 +79,8 @@ set(OPENAMK_CORE_SOURCES
     src/core/Packager.cpp
     src/core/Updater.hpp
     src/core/Updater.cpp
+    src/core/WinExtras.hpp
+    src/core/WinExtras.cpp
     src/core/Tools.hpp
     src/core/Tools.cpp
 )

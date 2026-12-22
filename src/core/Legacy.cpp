@@ -136,7 +136,10 @@ const QMap<A,QStringList> resultSignatures={
     {A::String_Left,{"value","#length"}},{A::String_Right,{"value","#length"}},{A::StringFormat,{"format","params"}},
     {A::NumberToChar,{"#value"}},{A::CharToNumber,{"value"}},{A::CompareString,{"value","search"}},
     {A::Array_GetSize,{"name"}},{A::Array_Get,{"name","#index"}},{A::Array_Pop,{"name"}},{A::Array_Print,{"name"}},
-    {A::NamedData_Get,{"name","key"}},{A::NamedData_GetSize,{"name"}},{A::NamedData_HasKey,{"name","key"}},{A::NamedData_ToJSON,{"name"}}
+    {A::NamedData_Get,{"name","key"}},{A::NamedData_GetSize,{"name"}},{A::NamedData_HasKey,{"name","key"}},{A::NamedData_ToJSON,{"name"}},
+    {A::GetModuleBaseAddress,{"proc","module"}},{A::ReadProcessMemoryInt,{"proc","address"}},{A::ReadProcessMemoryByte,{"proc","address"}},
+    {A::Solve,{"name"}},{A::BinData_GetSize,{"name"}},{A::BinData_GetByte,{"name","#index"}},{A::BinData_ToHex,{"name"}},
+    {A::GetCPUID,{}},{A::SendMessage,{"title","message","wParam","lParam"}},{A::WindowFromPoint,{"#x","#y"}}
 };
 const QMap<A,QStringList> statementSignatures={
     {A::CopyFile,{"src","dst"}},{A::DeleteFile,{"path"}},{A::SetClipboardHtml,{"value"}},
@@ -150,7 +153,15 @@ const QMap<A,QStringList> statementSignatures={
     {A::CopyImage,{"src","dest","#x","#y"}},{A::GetSubImage,{"src","dest","#x","#y","#width","#height"}},
     {A::SaveImage,{"name","path"}},{A::GetClipboardImage,{"name"}},{A::SetClipboardImage,{"name"}},
     {A::CaptureWindow,{"title","name"}},
-    {A::SetFileCreationTime,{"path","value"}},{A::SetFileLastModifyTime,{"path","value"}}
+    {A::SetFileCreationTime,{"path","value"}},{A::SetFileLastModifyTime,{"path","value"}},
+    {A::OpenProcess,{"proc","name"}},{A::CloseProcess,{"proc"}},
+    {A::WriteProcessMemoryInt,{"proc","address","value"}},{A::WriteProcessMemoryByte,{"proc","address","value"}},
+    {A::CreateSolver,{"name","equation"}},
+    {A::BinData_FromText,{"name","value"}},{A::BinData_SetByte,{"name","#index","value"}},
+    {A::MoveWindowToCenter,{"title"}},
+    {A::AlignLeft,{"title","reference","#value"}},{A::AlignRight,{"title","reference","#value"}},
+    {A::AlignTop,{"title","reference","#value"}},{A::AlignBottom,{"title","reference","#value"}},
+    {A::AlignHMid,{"title","reference","#value"}},{A::AlignVMid,{"title","reference","#value"}}
 };
 void checkText(const QString& text,const QString& step){
     require(!text.contains(QChar::Null) && !text.contains('$') && text.count('%')<2 && text.size()<524288,step+" unsupported literal");

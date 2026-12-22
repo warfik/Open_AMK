@@ -360,6 +360,43 @@ void MainWindow::buildUi() {
     add(tools, L("tools.mouse_clicker"), [this] { tool(true); });
     add(tools, L("tools.key_presser"), [this] { tool(false); });
     add(tools, L("tools.rename_var"), [this] { rename(); });
+    add(tools, T("Clipboard to Bin…", "Буфер обмена в Hex (Bin)…", "Zwischenablage zu Bin…"), [this] {
+        QDialog d(this);
+        d.setWindowTitle(T("Clipboard to Bin", "Буфер обмена в Hex (Bin)", "Zwischenablage zu Bin"));
+        d.resize(500, 320);
+        auto* lay = new QVBoxLayout(&d);
+        auto* hexEdit = new QPlainTextEdit;
+        hexEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        auto loadFromClip = [hexEdit] {
+            if (auto* cb = QGuiApplication::clipboard()) {
+                hexEdit->setPlainText(QString::fromLatin1(cb->text().toUtf8().toHex(' ').toUpper()));
+            }
+        };
+        loadFromClip();
+        lay->addWidget(new QLabel(T("UTF-8 hexadecimal bytes of clipboard text:",
+                                    "Шестнадцатеричные байты UTF-8 из буфера обмена:",
+                                    "Hexadezimale UTF-8-Bytes aus der Zwischenablage:")));
+        lay->addWidget(hexEdit);
+        auto* row = new QHBoxLayout;
+        auto* refreshBtn = new QPushButton(T("Read clipboard", "Прочитать буфер", "Zwischenablage lesen"));
+        auto* copyHexBtn = new QPushButton(T("Copy hex", "Копировать Hex", "Hex kopieren"));
+        auto* toTextBtn = new QPushButton(T("Decode hex to clipboard", "Декодировать в буфер", "Hex in Zwischenablage"));
+        auto* closeBtn = new QPushButton(L("btn.close"));
+        row->addWidget(refreshBtn); row->addWidget(copyHexBtn); row->addWidget(toTextBtn); row->addStretch(); row->addWidget(closeBtn);
+        lay->addLayout(row);
+        connect(refreshBtn, &QPushButton::clicked, &d, loadFromClip);
+        connect(copyHexBtn, &QPushButton::clicked, &d, [hexEdit] {
+            if (auto* cb = QGuiApplication::clipboard()) cb->setText(hexEdit->toPlainText());
+        });
+        connect(toTextBtn, &QPushButton::clicked, &d, [hexEdit] {
+            QString hex = hexEdit->toPlainText();
+            hex.remove(QStringLiteral("0x"), Qt::CaseInsensitive);
+            hex.remove(QRegularExpression(QStringLiteral("[\\s:,-]+")));
+            if (auto* cb = QGuiApplication::clipboard()) cb->setText(QString::fromUtf8(QByteArray::fromHex(hex.toLatin1())));
+        });
+        connect(closeBtn, &QPushButton::clicked, &d, &QDialog::accept);
+        d.exec();
+    });
     add(tools, L("tools.debug_run"), [this] { start(true); }, QKeySequence("Ctrl+F5"));
     tools->addSeparator();
     add(tools, L("tools.options"), [this] {

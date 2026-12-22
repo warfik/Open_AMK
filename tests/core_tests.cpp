@@ -1079,6 +1079,62 @@ int main(int argc, char** argv) {
         })).success);
         CHECK(QFileInfo(srcPng).lastModified().date() == QDate(2024, 5, 2));
     }
+    // Advanced Win32 / Solver / BinData / CPUID / Window alignment tests (cross-platform Dry-Run + pure math)
+    {
+        ScriptEngine e(createDryRunPlatform());
+        auto s = script({
+            // Process memory (mocked 64 KiB buffer at 0x400000 in dry-run)
+            act(A::OpenProcess, {{"proc", "p"}, {"name", "mock.exe"}}),
+            act(A::GetModuleBaseAddress, {{"proc", "p"}, {"module", ""}, {"var", "base"}}),
+            act(A::WriteProcessMemoryInt, {{"proc", "p"}, {"address", "0x400010"}, {"value", "123456789"}}),
+            act(A::ReadProcessMemoryInt, {{"proc", "p"}, {"address", "0x400010"}, {"var", "memInt"}}),
+            act(A::WriteProcessMemoryByte, {{"proc", "p"}, {"address", "0x400020"}, {"value", "205"}}),
+            act(A::ReadProcessMemoryByte, {{"proc", "p"}, {"address", "0x400020"}, {"var", "memByte"}}),
+            act(A::CloseProcess, {{"proc", "p"}}),
+            // Algebraic equation solver
+            act(A::CreateSolver, {{"name", "lin"}, {"equation", "3*x - 12 = 0"}}),
+            act(A::Solve, {{"name", "lin"}, {"var", "xLin"}}),
+            act(A::CreateSolver, {{"name", "quad"}, {"equation", "(x - 3)*(x - 3) = 0"}}),
+            act(A::Solve, {{"name", "quad"}, {"var", "xQuad"}}),
+            // BinData
+            act(A::BinData_FromText, {{"name", "bin"}, {"value", "48 65 6C 6C 6F"}}),
+            act(A::BinData_GetSize, {{"name", "bin"}, {"var", "binLen"}}),
+            act(A::BinData_GetByte, {{"name", "bin"}, {"index", "0"}, {"var", "b0"}}),
+            act(A::BinData_SetByte, {{"name", "bin"}, {"index", "0"}, {"value", "74"}}),
+            act(A::BinData_ToHex, {{"name", "bin"}, {"var", "hexOut"}}),
+            // CPUID, SendMessage, WindowFromPoint, MoveWindowToCenter & Align*
+            act(A::GetCPUID, {{"var", "cpu"}}),
+            act(A::SendMessage, {{"title", "DryRun Mock Window"}, {"message", "WM_COMMAND"}, {"wParam", "1"}, {"lParam", "0"}, {"var", "msgRes"}}),
+            act(A::WindowFromPoint, {{"x", "100"}, {"y", "100"}, {"var", "winPt"}}),
+            act(A::MoveWindowToCenter, {{"title", "DryRun Mock Window"}}),
+            act(A::AlignLeft, {{"title", "DryRun Mock Window"}, {"reference", ""}, {"value", "10"}}),
+            act(A::AlignRight, {{"title", "DryRun Mock Window"}, {"reference", ""}, {"value", "-10"}}),
+            act(A::AlignTop, {{"title", "DryRun Mock Window"}, {"reference", ""}, {"value", "5"}}),
+            act(A::AlignBottom, {{"title", "DryRun Mock Window"}, {"reference", ""}, {"value", "-5"}}),
+            act(A::AlignHMid, {{"title", "DryRun Mock Window"}, {"reference", ""}, {"value", "0"}}),
+            act(A::AlignVMid, {{"title", "DryRun Mock Window"}, {"reference", ""}, {"value", "0"}})
+        });
+        const auto res = e.executeSync(s);
+        CHECK(res.success);
+        CHECK(res.finalVariables.value("base") == "4194304");
+        CHECK(res.finalVariables.value("memInt") == "123456789");
+        CHECK(res.finalVariables.value("memByte") == "205");
+        CHECK(res.finalVariables.value("xLin") == "4");
+        CHECK(res.finalVariables.value("xQuad") == "3");
+        CHECK(res.finalVariables.value("binLen") == "5");
+        CHECK(res.finalVariables.value("b0") == "72");
+        CHECK(res.finalVariables.value("hexOut") == "4A 65 6C 6C 6F");
+        CHECK(res.finalVariables.value("cpu") == "DryRunCPU-00000000");
+        CHECK(res.finalVariables.value("msgRes") == "0");
+        CHECK(res.finalVariables.value("winPt") == "DryRun Mock Window");
+        // Invalid hex rejected
+        CHECK(!e.executeSync(script({act(A::BinData_FromText, {{"name", "bad"}, {"value", "ZZZ"}})})).success);
+        // Unsolvable real equation rejected
+        CHECK(!e.executeSync(script({
+            act(A::CreateSolver, {{"name", "nosol"}, {"equation", "x*x + 1 = 0"}}),
+            act(A::Solve, {{"name", "nosol"}, {"var", "r"}})
+        })).success);
+    }
     std::cout << checks << " checks, " << failed << " failures." << std::endl;
     if (failed) return 1;
     return 0;

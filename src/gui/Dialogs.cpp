@@ -501,7 +501,8 @@ void ActionEditor::parameters() {
             {"foreground","#17283d"},{"background","#ffffff"},{"title","OpenAMK"},
             {"x","12"},{"y","12"},{"width",parentForm?"400":(type==A::CreateImage||type==A::GetSubImage?"100":"140")},
             {"height",parentForm?"240":(type==A::CreateImage||type==A::GetSubImage?"100":"28")},
-            {"src","img1"},{"dest","img2"},
+            {"src","img1"},{"dest","img2"},{"proc","proc"},{"module",""},{"address","0x00400000"},
+            {"equation","2*x - 10 = 0"},{"reference",""},
             {"format",type==A::StringFormat?"Hello {0}!":"yyyy-MM-dd HH:mm:ss"},{"name",type==A::TaskKill?"notepad.exe":"items"},{"db","db"},{"column","0"},{"sheet","Sheet1"},
             {"book","book"},{"index","0"},{"row","1"},{"col","1"},{"array","keys"},{"timeoutMs",type==A::HttpGet?"15000":"5000"},
             {"length","1"},{"sql","SELECT 1"},{"prompt","Input"},{"key","key"},
@@ -527,6 +528,11 @@ void ActionEditor::parameters() {
             {"paths",T("Script paths (a.oamk;b.oamk)","Пути к сценариям (a.oamk;b.oamk)","Skriptpfade (a.oamk;b.oamk)")},
             {"src",T("Source image","Исходное изображение","Quellbild")},
             {"dest",T("Destination image","Целевое изображение","Zielbild")},
+            {"proc",T("Process handle name","Имя процесса (переменная)","Prozesshandle-Name")},
+            {"module",T("Module name (blank = main)","Имя модуля (пусто — главный)","Modulname (leer = Hauptmodul)")},
+            {"address",T("Memory address (hex/dec)","Адрес памяти (hex/dec)","Speicheradresse (Hex/Dez)")},
+            {"equation",T("Equation in x","Уравнение относительно x","Gleichung in x")},
+            {"reference",T("Reference window (blank = screen)","Опорное окно (пусто — экран)","Referenzfenster (leer = Bildschirm)")},
             {"argument",T("Argument","Аргумент","Argument")},
             {"timeoutMs",L("dlg.search_pic.timeout")}};
         for(auto k:schema.split(' ')) {
@@ -575,7 +581,7 @@ void ActionEditor::parameters() {
             else if(k=="descending")check(k,T("Descending","По убыванию","Absteigend"));
             else if(k=="numeric")check(k,T("Numeric","Как числа","Numerisch"));
             else if(k=="overwrite")check(k,T("Overwrite file","Заменить существующий файл","Datei überschreiben"));
-            else form->addRow(captions.value(k,k),field(k,initial.value(k),k=="value" || k=="sheet" || k=="year" || k=="argument" || (k=="title" && (type==A::MessageBoxEx || type==A::ConfirmBox || type==A::InputBox || type==A::InputBoxMultiLine || type==A::InputNumber || type==A::SelectList))?Input::Text:Input::Required));
+            else form->addRow(captions.value(k,k),field(k,initial.value(k),k=="value" || k=="sheet" || k=="year" || k=="argument" || k=="module" || k=="reference" || (k=="title" && (type==A::MessageBoxEx || type==A::ConfirmBox || type==A::InputBox || type==A::InputBoxMultiLine || type==A::InputNumber || type==A::SelectList))?Input::Text:Input::Required));
         }
         if(type==A::XLS_Save)form->addRow(new QLabel(T("Values only. Save to a new .xlsx file.","Только значения. Сохраните в новый файл .xlsx.","Nur Werte. Neue .xlsx-Datei verwenden.")));
     };

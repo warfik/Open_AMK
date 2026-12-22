@@ -1,5 +1,7 @@
 #include "core/Engine.hpp"
 #include "core/Automation.hpp"
+#include "core/Expression.hpp"
+#include "core/WinExtras.hpp"
 #include <QMimeData>
 #include <QDir>
 #include <QImageReader>
@@ -46,6 +48,12 @@ struct Connection {
         if(QSqlDatabase::contains(id)) QSqlDatabase::removeDatabase(id);
     }
 };
+struct ProcessSlot {
+    uint64_t handle = 0;
+    QByteArray mockMem;
+    uint64_t mockBase = 0x00400000ULL;
+    ~ProcessSlot() { winextras::closeProcessHandle(handle); }
+};
 struct DataContext {
     std::unique_ptr<Automation> automation;
     QSet<QString> simulatedObjects;
@@ -61,6 +69,9 @@ struct DataContext {
     QMap<QString,QImage> images;
     QImage mockClipboardImage;
     QMap<QString,std::shared_ptr<Connection>> connections;
+    QMap<QString,std::shared_ptr<ProcessSlot>> processes;
+    QMap<QString,QString> solvers;
+    QMap<QString,QByteArray> binData;
 };
 bool ScriptEngine::executeData(const Action& a,QString& detail) {
     if(!m_data)m_data=std::make_shared<DataContext>();
@@ -1004,6 +1015,258 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         if(cap.isNull())return fail("Failed to capture window");
         context.images.insert(imgName,cap.convertToFormat(QImage::Format_ARGB32));
         return true;
+    }
+    if(t==A::OpenProcess || t==A::CloseProcess || t==A::GetModuleBaseAddress ||
+       t==A::ReadProcessMemoryInt || t==A::ReadProcessMemoryByte ||
+       t==A::WriteProcessMemoryInt || t==A::WriteProcessMemoryByte) {
+        const QString slotName=val("proc","proc").trimmed();
+        if(slotName.isEmpty())return fail("Missing process variable name");
+        if(t==A::OpenProcess) {
+            const QString target=name.trimmed();
+            if(target.isEmpty())return fail("OpenProcess requires process name or PID");
+            auto slot=std::make_shared<ProcessSlot>();
+            if(dry) {
+                slot->mockMem=QByteArray(65536,'\0');
+                context.processes.insert(slotName,std::move(slot));
+                return true;
+            }
+            QString err;
+            slot->handle=winextras::openProcessByNameOrPid(target,&err);
+            if(!slot->handle)return fail(err);
+            context.processes.insert(slotName,std::move(slot));
+            return true;
+        }
+        if(t==A::CloseProcess) {
+            return context.processes.remove(slotName)>0 || fail("Unknown process handle: "+slotName);
+        }
+        auto slot=context.processes.value(slotName);
+        if(!slot)return fail("Unknown process handle: "+slotName);
+        if(t==A::GetModuleBaseAddress) {
+            if(dry)return output(QString::number(slot->mockBase));
+            QString err;
+            const auto base=winextras::getModuleBaseAddress(slot->handle,val("module"),&err);
+            return base?output(QString::number(*base)):fail(err);
+        }
+        bool addrOk=false;
+        const quint64 addr=val("address").trimmed().toULongLong(&addrOk,0);
+        if(!addrOk)return fail("Invalid memory address");
+        if(dry) {
+            if(addr<slot->mockBase || addr-slot->mockBase>=static_cast<quint64>(slot->mockMem.size()))
+                return fail("Mock memory address out of bounds");
+            const qsizetype off=static_cast<qsizetype>(addr-slot->mockBase);
+            if(t==A::ReadProcessMemoryByte) return count(static_cast<unsigned char>(slot->mockMem.at(off)));
+            if(t==A::WriteProcessMemoryByte) {
+                bool ok=false; const int b=value.trimmed().toInt(&ok,0);
+                if(!ok || b<0 || b>255)return fail("Byte value must be 0..255");
+                slot->mockMem[off]=static_cast<char>(b);
+                return true;
+            }
+            if(off+4>slot->mockMem.size())return fail("Mock memory int out of bounds");
+            if(t==A::ReadProcessMemoryInt) {
+                int32_t v=0; std::memcpy(&v,slot->mockMem.constData()+off,4);
+                return output(QString::number(v));
+            }
+            bool ok=false; const int32_t v=static_cast<int32_t>(value.trimmed().toLongLong(&ok,0));
+            if(!ok)return fail("Invalid integer value");
+            std::memcpy(slot->mockMem.data()+off,&v,4);
+            return true;
+        }
+        QString err;
+        if(t==A::ReadProcessMemoryInt) {
+            const auto v=winextras::readProcessInt(slot->handle,addr,&err);
+            return v?output(QString::number(*v)):fail(err);
+        }
+        if(t==A::ReadProcessMemoryByte) {
+            const auto v=winextras::readProcessByte(slot->handle,addr,&err);
+            return v?count(*v):fail(err);
+        }
+        if(t==A::WriteProcessMemoryInt) {
+            bool ok=false; const int32_t v=static_cast<int32_t>(value.trimmed().toLongLong(&ok,0));
+            if(!ok)return fail("Invalid integer value");
+            return winextras::writeProcessInt(slot->handle,addr,v,&err) || fail(err);
+        }
+        bool ok=false; const int b=value.trimmed().toInt(&ok,0);
+        if(!ok || b<0 || b>255)return fail("Byte value must be 0..255");
+        return winextras::writeProcessByte(slot->handle,addr,static_cast<uint8_t>(b),&err) || fail(err);
+    }
+    if(t==A::CreateSolver) {
+        const QString sName=name.trimmed(), eq=val("equation").trimmed();
+        if(sName.isEmpty() || eq.isEmpty())return fail("CreateSolver requires name and equation");
+        context.solvers.insert(sName,eq);
+        return true;
+    }
+    if(t==A::Solve) {
+        const QString sName=name.trimmed();
+        if(!context.solvers.contains(sName))return fail("Unknown solver: "+sName);
+        const QString eq=context.solvers.value(sName);
+        QString expr=eq;
+        const qsizetype eqPos=eq.indexOf('=');
+        if(eqPos>=0) expr=QStringLiteral("(%1)-(%2)").arg(eq.left(eqPos),eq.mid(eqPos+1));
+        static const QRegularExpression xTok(QStringLiteral("\\b[xX]\\b"));
+        auto evalAt=[&](double x)->std::optional<double>{
+            QString sub=expr;
+            sub.replace(xTok,QStringLiteral("(%1)").arg(QString::number(x,'g',17)));
+            return ExpressionEvaluator::evaluate(sub);
+        };
+        auto refineBracket=[&](double lo,double hi,double flo)->std::optional<double>{
+            for(int iter=0;iter<90;++iter) {
+                const double mid=0.5*(lo+hi);
+                const auto fmid=evalAt(mid);
+                if(!fmid)return std::nullopt;
+                if(std::abs(*fmid)<1e-12 || std::abs(hi-lo)<1e-12)return mid;
+                if((flo<0 && *fmid<0) || (flo>0 && *fmid>0)){ lo=mid; flo=*fmid; }
+                else { hi=mid; }
+            }
+            return 0.5*(lo+hi);
+        };
+        std::optional<double> root;
+        // 1) Fast exact/bracketed scan across fine and wide ranges
+        QVector<double> grid;
+        for(int i=-200;i<=200;++i) grid.append(i*0.5);
+        for(double mag : {200.0,1000.0,10000.0,100000.0,1000000.0}) { grid.prepend(-mag); grid.append(mag); }
+        std::sort(grid.begin(),grid.end());
+        std::optional<double> prevX,prevF;
+        for(double x : grid) {
+            const auto fx=evalAt(x);
+            if(!fx) continue;
+            if(std::abs(*fx)<1e-11){ root=x; break; }
+            if(prevF && ((*prevF<0 && *fx>0) || (*prevF>0 && *fx<0))) {
+                root=refineBracket(*prevX,x,*prevF);
+                if(root) break;
+            }
+            prevX=x; prevF=*fx;
+        }
+        // 2) Newton-Raphson fallback for tangent/even-multiplicity roots like (x-3)^2=0
+        if(!root) {
+            for(double x0 : {0.0, 1.0, -1.0, 5.0, -5.0, 20.0}) {
+                double x=x0;
+                for(int iter=0;iter<80;++iter) {
+                    const auto fx=evalAt(x);
+                    if(!fx) break;
+                    if(std::abs(*fx)<1e-9){ root=x; break; }
+                    const double h=std::max(1e-6,std::abs(x)*1e-6);
+                    const auto f1=evalAt(x+h), f2=evalAt(x-h);
+                    if(!f1 || !f2) break;
+                    const double df=(*f1-*f2)/(2.0*h);
+                    if(std::abs(df)<1e-14) break;
+                    const double next=x-(*fx)/df;
+                    if(!std::isfinite(next)) break;
+                    x=next;
+                }
+                if(root) break;
+            }
+        }
+        if(!root)return fail("No real solution found for equation: "+eq);
+        if(std::abs(*root)<1e-11) *root=0.0;
+        const double rounded=std::round(*root);
+        if(std::abs(*root-rounded)<1e-9) {
+            const auto chk=evalAt(rounded);
+            if(chk && std::abs(*chk)<1e-9) *root=rounded;
+        }
+        return output(ExpressionEvaluator::formatNumber(*root));
+    }
+    if(t==A::BinData_FromText || t==A::BinData_GetSize || t==A::BinData_GetByte ||
+       t==A::BinData_SetByte || t==A::BinData_ToHex) {
+        const QString bName=name.trimmed();
+        if(bName.isEmpty())return fail("Missing BinData name");
+        if(t==A::BinData_FromText) {
+            QString hex=value;
+            hex.remove(QStringLiteral("0x"),Qt::CaseInsensitive);
+            hex.remove(QRegularExpression(QStringLiteral("[\\s:,-]+")));
+            if(hex.size()%2!=0 || !QRegularExpression(QStringLiteral("^[0-9a-fA-F]*$")).match(hex).hasMatch())
+                return fail("Invalid hex data");
+            context.binData.insert(bName,QByteArray::fromHex(hex.toLatin1()));
+            return true;
+        }
+        if(!context.binData.contains(bName))return fail("Unknown BinData: "+bName);
+        auto& bytes=context.binData[bName];
+        if(t==A::BinData_GetSize)return count(bytes.size());
+        if(t==A::BinData_ToHex) {
+            const QByteArray hex=bytes.toHex(' ').toUpper();
+            return output(QString::fromLatin1(hex));
+        }
+        bool idxOk=false;
+        const int idx=val("index","0").toInt(&idxOk);
+        if(!idxOk || idx<0 || idx>=bytes.size())return fail("BinData index out of range");
+        if(t==A::BinData_GetByte)return count(static_cast<unsigned char>(bytes.at(idx)));
+        bool valOk=false;
+        const int bv=value.trimmed().toInt(&valOk,0);
+        if(!valOk || bv<0 || bv>255)return fail("Byte value must be 0..255");
+        bytes[idx]=static_cast<char>(bv);
+        return true;
+    }
+    if(t==A::GetCPUID) {
+        return output(dry?QStringLiteral("DryRunCPU-00000000"):winextras::getCpuId());
+    }
+    if(t==A::SendMessage) {
+        const QString winTitle=val("title").trimmed();
+        const QString msgStr=val("message").trimmed();
+        static const QMap<QString,uint32_t> wmMap={
+            {"WM_CLOSE",0x0010},{"WM_DESTROY",0x0002},{"WM_SETTEXT",0x000C},{"WM_KEYDOWN",0x0100},
+            {"WM_KEYUP",0x0101},{"WM_CHAR",0x0102},{"WM_COMMAND",0x0111},{"WM_SYSCOMMAND",0x0112},
+            {"WM_HSCROLL",0x0114},{"WM_VSCROLL",0x0115},{"WM_LBUTTONDOWN",0x0201},{"WM_LBUTTONUP",0x0202},
+            {"WM_LBUTTONDBLCLK",0x0203},{"WM_RBUTTONDOWN",0x0204},{"WM_RBUTTONUP",0x0205},
+            {"WM_RBUTTONDBLCLK",0x0206},{"WM_MBUTTONDOWN",0x0207},{"WM_MBUTTONUP",0x0208},
+            {"WM_MBUTTONDBLCLK",0x0209},{"WM_MOUSEWHEEL",0x020A}
+        };
+        uint32_t msgId=0;
+        if(wmMap.contains(msgStr.toUpper())) msgId=wmMap.value(msgStr.toUpper());
+        else {
+            bool ok=false; msgId=msgStr.toUInt(&ok,0);
+            if(!ok)return fail("Unknown or invalid window message: "+msgStr);
+        }
+        bool wOk=false,lOk=false;
+        const quint64 wp=val("wParam","0").trimmed().toULongLong(&wOk,0);
+        const qint64 lp=val("lParam","0").trimmed().toLongLong(&lOk,0);
+        if(!wOk || !lOk)return fail("Invalid wParam or lParam");
+        if(dry)return output("0");
+        if(!m_platform.windows)return fail("Window backend unavailable");
+        bool isHwnd=false;
+        uint64_t hwnd=winTitle.toULongLong(&isHwnd,0);
+        if(!isHwnd || hwnd==0) hwnd=windowTarget(a,winTitle);
+        if(!hwnd)return fail("Window not found: "+winTitle);
+        QString err;
+        const auto res=winextras::sendWindowMessage(hwnd,msgId,wp,lp,&err);
+        return res?output(QString::number(*res)):fail(err);
+    }
+    if(t==A::WindowFromPoint) {
+        bool xOk=false,yOk=false;
+        const int px=val("x","0").toInt(&xOk), py=val("y","0").toInt(&yOk);
+        if(!xOk || !yOk)return fail("Invalid screen coordinates");
+        if(dry)return output(QStringLiteral("DryRun Mock Window"));
+        QString err;
+        const auto title=winextras::windowTitleFromPoint(px,py,&err);
+        return title?output(*title):fail(err);
+    }
+    if(t==A::MoveWindowToCenter || t==A::AlignLeft || t==A::AlignRight ||
+       t==A::AlignTop || t==A::AlignBottom || t==A::AlignHMid || t==A::AlignVMid) {
+        if(!m_platform.windows || !m_platform.screen)return fail("Window or screen backend unavailable");
+        const QString winTitle=val("title").trimmed();
+        const uint64_t handle=windowTarget(a,winTitle);
+        if(!handle)return fail("Window not found: "+winTitle);
+        QRect geom;
+        for(const auto& w:m_platform.windows->listWindows()) if(w.handle==handle){ geom=w.geometry; break; }
+        if(geom.isEmpty())return fail("Window geometry is empty");
+        QRect refRect=m_platform.screen->virtualScreenGeometry();
+        if(t!=A::MoveWindowToCenter) {
+            const QString refTitle=val("reference").trimmed();
+            if(!refTitle.isEmpty()) {
+                const uint64_t refHandle=windowTarget(a,refTitle);
+                if(!refHandle)return fail("Reference window not found: "+refTitle);
+                for(const auto& w:m_platform.windows->listWindows()) if(w.handle==refHandle){ refRect=w.geometry; break; }
+            }
+        }
+        const int offset=t==A::MoveWindowToCenter?0:val("value","0").toInt();
+        QRect next=geom;
+        if(t==A::MoveWindowToCenter) {
+            next.moveTo(refRect.x()+(refRect.width()-geom.width())/2, refRect.y()+(refRect.height()-geom.height())/2);
+        } else if(t==A::AlignLeft) next.moveLeft(refRect.left()+offset);
+        else if(t==A::AlignRight) next.moveRight(refRect.right()+offset);
+        else if(t==A::AlignTop) next.moveTop(refRect.top()+offset);
+        else if(t==A::AlignBottom) next.moveBottom(refRect.bottom()+offset);
+        else if(t==A::AlignHMid) next.moveLeft(refRect.x()+(refRect.width()-geom.width())/2+offset);
+        else if(t==A::AlignVMid) next.moveTop(refRect.y()+(refRect.height()-geom.height())/2+offset);
+        return m_platform.windows->moveResizeWindow(handle,next) || fail("Failed to move window");
     }
     if(t==A::WaitClipboardText) {
         const int timeout=val("timeoutMs","5000").toInt();
