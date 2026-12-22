@@ -73,7 +73,7 @@ QNetworkRequest makeRequest(const QUrl& url, const QString& accept, const QStrin
     QNetworkRequest req(url);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(30000);
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("OpenAMK/%1").arg(version.isEmpty() ? QStringLiteral("1.0.0") : version));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("OpenAMK/%1").arg(version.isEmpty() ? QStringLiteral(OPENAMK_VERSION) : version));
     if (!accept.isEmpty()) {
         req.setRawHeader("Accept", accept.toUtf8());
     }

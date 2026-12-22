@@ -74,9 +74,9 @@ constexpr Entry kTable[] = {
     // Help menu
     {"help.about", "About OpenAMK...", "О программе OpenAMK...", "Über OpenAMK..."},
     {"help.about_body",
-     "OpenAMK 1.0.0\n\nClean-room cross-platform mouse & keyboard automation suite (C++20 / Qt 6).\n\nSupports Windows (Win32), Linux (X11/XTest), and macOS (CoreGraphics).\nFormats: .oamk JSON scripts with embedded Base64 PNG templates.",
-     "OpenAMK 1.0.0\n\nКроссплатформенный RPA-инструмент автоматизации мыши и клавиатуры (C++20 / Qt 6, clean-room).\n\nПоддерживает Windows (Win32), Linux (X11/XTest) и macOS (CoreGraphics).\nФормат: сценарии .oamk (JSON со встроенными PNG-шаблонами в Base64).",
-     "OpenAMK 1.0.0\n\nPlattformübergreifende Maus- & Tastatur-Automatisierung (C++20 / Qt 6, Clean-Room).\n\nUnterstützt Windows (Win32), Linux (X11/XTest) und macOS (CoreGraphics).\nFormat: .oamk JSON-Skripte mit eingebetteten Base64-PNG-Vorlagen."},
+     "OpenAMK " OPENAMK_VERSION "\n\nClean-room cross-platform mouse & keyboard automation suite (C++20 / Qt 6).\n\nSupports Windows (Win32), Linux (X11/XTest), and macOS (CoreGraphics).\nFormats: .oamk JSON scripts with embedded Base64 PNG templates.",
+     "OpenAMK " OPENAMK_VERSION "\n\nКроссплатформенный RPA-инструмент автоматизации мыши и клавиатуры (C++20 / Qt 6, clean-room).\n\nПоддерживает Windows (Win32), Linux (X11/XTest) и macOS (CoreGraphics).\nФормат: сценарии .oamk (JSON со встроенными PNG-шаблонами в Base64).",
+     "OpenAMK " OPENAMK_VERSION "\n\nPlattformübergreifende Maus- & Tastatur-Automatisierung (C++20 / Qt 6, Clean-Room).\n\nUnterstützt Windows (Win32), Linux (X11/XTest) und macOS (CoreGraphics).\nFormat: .oamk JSON-Skripte mit eingebetteten Base64-PNG-Vorlagen."},
 
     // Toolbar
     {"tb.record", "RECORD", "ЗАПИСЬ", "AUFNAHME"},
