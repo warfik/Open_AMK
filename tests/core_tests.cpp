@@ -1064,6 +1064,20 @@ int main(int argc, char** argv) {
             act(A::CreateImage, {{"name", "small"}, {"width", "10"}, {"height", "10"}, {"background", "#000000"}}),
             act(A::GetSubImage, {{"src", "small"}, {"dest", "bad"}, {"x", "50"}, {"y", "50"}, {"width", "5"}, {"height", "5"}})
         })).success);
+        // SetFileCreationTime / SetFileLastModifyTime (dry-run validation + live timestamp update on temp file)
+        CHECK(e.executeSync(script({
+            act(A::SetFileCreationTime, {{"path", srcPng}, {"value", "2024-05-01T12:30:00"}}),
+            act(A::SetFileLastModifyTime, {{"path", srcPng}, {"value", "2024-05-02 08:15:00"}})
+        })).success);
+        CHECK(!e.executeSync(script({act(A::SetFileLastModifyTime, {{"path", srcPng}, {"value", "not-a-date"}})})).success);
+        auto livePlatform = createDryRunPlatform();
+        livePlatform.isDryRun = false;
+        ScriptEngine liveEng(livePlatform);
+        CHECK(liveEng.executeSync(script({
+            act(A::SetFileLastModifyTime, {{"path", srcPng}, {"value", "2024-05-02 08:15:00"}}),
+            act(A::GetFileLastModifyTime, {{"path", srcPng}, {"var", "mtime"}})
+        })).success);
+        CHECK(QFileInfo(srcPng).lastModified().date() == QDate(2024, 5, 2));
     }
     std::cout << checks << " checks, " << failed << " failures." << std::endl;
     if (failed) return 1;

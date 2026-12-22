@@ -113,6 +113,8 @@ int main(int argc,char** argv){
     function(ActionType::TaskKill,{{"name","demo.exe"}});
     function(ActionType::CreateImage,{{"name","img"},{"width","64"},{"height","32"},{"background","#ffffff"}});
     function(ActionType::CaptureWindow,{{"title","Main"},{"name","shot"}});
+    function(ActionType::SetFileCreationTime,{{"path","a.txt"},{"value","2024-05-01 10:00:00"}});
+    function(ActionType::SetFileLastModifyTime,{{"path","a.txt"},{"value","2024-05-02 12:00:00"}});
     function(ActionType::PlayRandomScript,{{"paths","a.oamk;b.oamk"},{"argument","arg1"}});
     if(!ScriptIO::writeLegacy(path,functions,&error) || !ScriptIO::loadFromFile(path,copy,&error)
        || copy.actions.size()!=functions.actions.size()){std::cerr<<error.toStdString();return 19;}

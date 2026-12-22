@@ -149,7 +149,8 @@ const QMap<A,QStringList> statementSignatures={
     {A::LoadImage,{"name","path"}},{A::CreateImage,{"name","#width","#height","background"}},
     {A::CopyImage,{"src","dest","#x","#y"}},{A::GetSubImage,{"src","dest","#x","#y","#width","#height"}},
     {A::SaveImage,{"name","path"}},{A::GetClipboardImage,{"name"}},{A::SetClipboardImage,{"name"}},
-    {A::CaptureWindow,{"title","name"}}
+    {A::CaptureWindow,{"title","name"}},
+    {A::SetFileCreationTime,{"path","value"}},{A::SetFileLastModifyTime,{"path","value"}}
 };
 void checkText(const QString& text,const QString& step){
     require(!text.contains(QChar::Null) && !text.contains('$') && text.count('%')<2 && text.size()<524288,step+" unsupported literal");

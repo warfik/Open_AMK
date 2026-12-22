@@ -204,6 +204,21 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         auto date=t==A::GetFileCreationTime?file.birthTime():file.lastModified();
         return date.isValid()?output(date.toString(Qt::ISODate)):fail("File timestamp unavailable");
     }
+    if(t==A::SetFileCreationTime || t==A::SetFileLastModifyTime){
+        QDateTime dt=QDateTime::fromString(value.trimmed(),Qt::ISODate);
+        if(!dt.isValid()) dt=QDateTime::fromString(value.trimmed(),QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        if(!dt.isValid())return fail("Invalid date/time (expected ISO 8601 or yyyy-MM-dd HH:mm:ss)");
+        if(dry) return true;
+        QString filePath=path.trimmed();
+        if(filePath.isEmpty())return fail("File path required");
+        if(!m_baseDir.isEmpty() && QFileInfo(filePath).isRelative()) filePath=QDir(m_baseDir).filePath(filePath);
+        QFile f(filePath);
+        if(!f.exists())return fail("File not found: "+filePath);
+        if(!f.open(QIODevice::ReadWrite | QIODevice::ExistingOnly))return fail("Cannot open file: "+f.errorString());
+        const bool ok=f.setFileTime(dt,t==A::SetFileCreationTime?QFileDevice::FileBirthTime:QFileDevice::FileModificationTime);
+        f.close();
+        return ok || fail("Setting file timestamp is not supported on this filesystem");
+    }
     if(t==A::GetImageWidth || t==A::GetImageHeight){
         if(context.images.contains(path)){
             const auto& im=context.images[path];
