@@ -194,12 +194,16 @@ set(OPENAMK_GUI_SOURCES
 )
 if(WIN32)
     list(APPEND OPENAMK_GUI_SOURCES packaging/openamk.rc)
+elseif(APPLE)
+    set(OPENAMK_MAC_ICON "${CMAKE_CURRENT_SOURCE_DIR}/packaging/openamk.icns")
+    set_source_files_properties("${OPENAMK_MAC_ICON}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+    list(APPEND OPENAMK_GUI_SOURCES "${OPENAMK_MAC_ICON}")
 endif()
 
 add_executable(OpenAMK ${OPENAMK_GUI_SOURCES})
 qt_add_resources(OpenAMK "openamk_guides"
     PREFIX "/" BASE "${CMAKE_CURRENT_SOURCE_DIR}"
-    FILES docs/smart-click-ru.md)
+    FILES docs/smart-click-ru.md packaging/openamk.png)
 
 target_link_libraries(OpenAMK PRIVATE
     openamk_core
@@ -231,6 +235,7 @@ elseif(APPLE)
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/Info.plist.in"
         MACOSX_BUNDLE_BUNDLE_NAME "OpenAMK"
         MACOSX_BUNDLE_GUI_IDENTIFIER "org.openamk.automation"
+        MACOSX_BUNDLE_ICON_FILE "openamk.icns"
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
     )
@@ -297,6 +302,10 @@ if(UNIX AND NOT APPLE)
     )
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/openamk.desktop"
         DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/applications"
+    )
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/openamk.png"
+        DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/512x512/apps"
+        RENAME "openamk.png"
     )
     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/org.openamk.automation.xml"
         DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/mime/packages"

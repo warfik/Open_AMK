@@ -10,6 +10,7 @@ Comment[ru]=Кроссплатформенный редактор сценари
 Comment[de]=Plattformübergreifende Maus- und Tastatur-Automatisierung
 Exec=open_amk %f
 TryExec=open_amk
+Icon=openamk
 Terminal=false
 Categories=Utility;Development;
 MimeType=application/x-openamk-script;

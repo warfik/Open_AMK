@@ -1,5 +1,6 @@
 #include "gui/Icons.hpp"
 #include <QApplication>
+#include <QFile>
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
@@ -192,11 +193,22 @@ QIcon iconFor(Icon name) {
         break;
     }
     case I::Logo: {
+        QLinearGradient bg(2, 2, 22, 22);
+        bg.setColorAt(0.0, QColor("#2563eb"));
+        bg.setColorAt(1.0, QColor("#0f3a8c"));
+        p.setPen(QPen(QColor(255, 255, 255, 95), 0.7));
+        p.setBrush(bg);
+        box(0.8, 0.8, 22.4, 22.4, 5.5);
+        // Smart-click amber target ring & dot
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor("#fbbf24"), 1.7));
+        p.drawEllipse(QPointF(9.2, 9.0), 4.0, 4.0);
         p.setPen(Qt::NoPen);
-        p.setBrush(blue);
-        box(0, 0, 24, 24, 5.5);
+        p.setBrush(QColor("#fbbf24"));
+        p.drawEllipse(QPointF(9.2, 9.0), 1.8, 1.8);
+        // Bold white cursor pointer locking onto the target
         p.setBrush(Qt::white);
-        p.drawPolygon(QPolygonF{{7.5, 5.5}, {18.2, 12.0}, {7.5, 18.5}});
+        p.drawPolygon(QPolygonF{{9.6, 9.6}, {18.6, 13.0}, {14.8, 14.8}, {17.8, 17.8}, {16.2, 19.4}, {13.2, 16.4}, {11.4, 20.0}});
         break;
     }
     case I::Step: {
@@ -336,7 +348,8 @@ void applyTheme() {
     palette.setColor(QPalette::Disabled, QPalette::HighlightedText, QColor("#33475e"));
 
     qApp->setPalette(palette);
-    qApp->setWindowIcon(iconFor(Icon::Logo));
+    const QString appIconRes = QStringLiteral(":/packaging/openamk.png");
+    qApp->setWindowIcon(QFile::exists(appIconRes) ? QIcon(appIconRes) : iconFor(Icon::Logo));
 
     qApp->setStyleSheet(R"(
         QMainWindow, QDialog, QMessageBox {

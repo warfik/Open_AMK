@@ -20,6 +20,8 @@
     <string>${MACOSX_BUNDLE_BUNDLE_NAME}</string>
     <key>CFBundleDisplayName</key>
     <string>OpenAMK</string>
+    <key>CFBundleIconFile</key>
+    <string>openamk.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
