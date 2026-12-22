@@ -1,10 +1,10 @@
 # OpenAMK
 
-[English](README.md) · [Русский](README.ru.md) · [Deutsch](README.de.md)
+[English](README.md) · [Русский](README.ru.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Italiano](README.it.md) · [हिन्दी](README.hi.md) · [日本語](README.ja.md) · [中文](README.zh.md)
 
 **OpenAMK** ist ein unabhängig entwickelter (Clean-Room), plattformübergreifender Editor und Kommandozeilen-Runner für Maus- und Tastaturautomatisierung in **C++20** und **Qt 6** (`Core`, `Gui`, `Widgets`, `Network`, `Sql`, `Xml`).
 
-Sprachen der Oberfläche: **Deutsch** (`de`), **English** (`en`), **Русский** (`ru`) — im Menü „Sprache“ oder per `--lang=de|en|ru` umschaltbar.
+Sprachen der Oberfläche: **Deutsch** (`de`), **English** (`en`), **Русский** (`ru`), **Français** (`fr`), **Español** (`es`), **Italiano** (`it`), **हिन्दी** (`hi`), **日本語** (`ja`), **中文** (`zh`). Standardmäßig verwendet OpenAMK automatisch die Systemsprache unter Windows, Linux und macOS und lässt sich jederzeit im Menü „Sprache“ oder per `--lang=system|de|en|ru|fr|es|it|hi|ja|zh` umschalten.
 
 ---
 
@@ -37,14 +37,14 @@ Fertige Pakete aus dem neuesten GitHub-Release ([alle Releases](https://github.c
 
 ### Kontrollfluss, Mathematik & Skripting
 - **Ablaufsteuerung:** `If` / `Else` / `EndIf` (Variablen, Text/RegExp, Dateien, Fenster, Bilder, Pixelfarben), `For` (Anzahl oder Zeitdauer), `While`, `Switch` / `Case` / `Default`, `ExitLoop`, `ContinueLoop`, `Label` / `Goto`, `CallScript`, `PlayRandomScript`, `StopScript`, `ExitScript`.
-- **Formeln & Mathematik:** Inline-Ausdrücke `${= ... }` und `EvalExpression` mit `abs`, `round`, `floor`, `ceil`, `sqrt`, `min`, `max`, `pow`, `clamp`, Trigonometrie (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`), `exp`, `log`, `log10`, `mod` sowie Laufzeit-Tokens (`${CURSOR_X}`, `${SCREEN_W}`, `${ITERATION}`, `${ACTIVE_WINDOW}`, `${TIMESTAMP_MS}`).
+- **Formeln & Mathematik:** Inline-Ausdrücke `${= ... }`, `EvalExpression` (`abs`, `round`, `floor`, `ceil`, `sqrt`, `min`, `max`, `pow`, `clamp`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log10`, `mod`), Gleichungslöser (`CreateSolver` / `Solve`) sowie Laufzeit-Tokens (`${CURSOR_X}`, `${SCREEN_W}`, `${ITERATION}`, `${ACTIVE_WINDOW}`, `${TIMESTAMP_MS}`).
 - **Texte, Datum & Hashes:** reguläre Ausdrücke (`StringRegexMatch`), `StringFormat`, Trimmen/Umkehren/Zuschneiden/Ersetzen, `MD5`, Datumsfunktionen (`DateTime*`, `Tomorrow`, `Yesterday`, `DayOfWeek`, `TimeSpan*`).
 
 ### Daten, Netzwerk, Dialoge & Automatisierung
 - **Strukturierte Daten:** Arrays (`Array_*`), Wörterbücher (`NamedData_*`), natives **JSON** (`JsonGet`, `JsonSet`, `NamedData_ToJSON`/`FromJSON`), **CSV** (`CsvReadCell`/`WriteCell`), **Excel `.xlsx`** (`XLS_*`) sowie **SQLite- und ODBC**-Datenbanken (`Database_*`).
-- **Netzwerk & System:** `HttpGet` (HTTP/HTTPS mit Timeout und 8-MiB-Limit), `RunCommand`, `PlaySound` (WAV), `TaskKill`, Zwischenablage (Text/HTML + `WaitClipboardText`), Dateioperationen & `FindFiles`, Windows **COM / OLE Automation** (`CreateObject`, `OleInvoke`, `OleGet/SetProperty`).
+- **Netzwerk & System:** `HttpGet` (HTTP/HTTPS mit Timeout und 8-MiB-Limit), `RunCommand`, `PlaySound` (WAV), `TaskKill`, `GetCPUID`, `BinData_*` (+ **Zwischenablage in Binär…**), Zwischenablage (Text/HTML + `WaitClipboardText`), Dateioperationen & Zeitstempel (`FindFiles`, `SetFileCreationTime`, `SetFileLastModifyTime`), plattformübergreifender Prozessspeicher (`OpenProcess`, `GetModuleBaseAddress`, `ReadProcessMemory*`, `WriteProcessMemory*` auf Windows/Linux/macOS) sowie Windows **COM / OLE Automation** (`CreateObject`, `OleInvoke`, `OleGet/SetProperty`).
 - **Dialoge & Formular-Builder:** `MessageBox`, `MessageBoxEx`, `ConfirmBox`, `InputBox`, `InputBoxMultiLine`, `InputNumber`, `SelectList`, `InputPara` sowie modale Fenster (`CreateDialog`, `CreateEdit`, `CreateButton`, `CreateStatic`, `CreatePictureBox`, Befehls-/Nachrichten-Handler).
-- **Fenstersteuerung:** Aktivieren, auf Erscheinen/Verschwinden warten, Schließen, Minimieren/Maximieren, Position/Größe ändern, Fensterliste und Hintergrundsteuerung unter Windows (`PostMessage`).
+- **Fenstersteuerung:** Aktivieren, auf Erscheinen/Verschwinden warten, Schließen, Minimieren/Maximieren, Position/Größe ändern, Ausrichten (`MoveWindowToCenter`, `AlignLeft`/`Right`/`Top`/`Bottom`/`HMid`/`VMid`), `WindowFromPoint`, `SendMessage` (Win32 / X11-EWMH / macOS CoreGraphics-AX), Fensterliste und Hintergrundsteuerung (`PostMessage`).
 
 ### Werkzeuge, Kompatibilität & Sicherheit
 - **Simulation (Dry Run):** isoliertes In-Memory-Backend für Eingaben, Bildschirm, Fenster, Dateien, Zwischenablage und HTTP. Die CLI simuliert externe Skripte standardmäßig und unterstützt wiederholbares `--frame file.png` für Offline-Tests.

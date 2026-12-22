@@ -47,14 +47,7 @@ void showSmartClickHelp(QWidget* parent) {
     auto font = page->font();
     if (font.pointSize()>0) font.setPointSize(font.pointSize()+1);
     page->setFont(font);
-    QString text = T(
-        "## Choose a target\n\nCapture the first image closely and select an area with room for movement. Check the position without moving the pointer. To follow the object without clicking, choose **Move cursor without clicking**.\n\n"
-        "## Rotation\n\nUse the 360° option for objects that turn. A circular mask removes the corners of the template. The search tests 1° steps. Symmetric shapes may match more than one angle. The pointer offset stays in screen coordinates.\n\n"
-        "## Marker and motion\n\nChoose whether a second image must be present or absent within the radius, measured between centres. Both images must fit in the search area. Only moving targets compares two frames at acquisition. Follow updates the pointer until the duration expires. A pending click is cancelled if the target or its required condition is lost.",
-        "Умный клик",
-        "## Ziel wählen\n\nDas erste Bild eng zuschneiden und einen Suchbereich mit genügend Platz für Bewegung wählen. Die Positionsprüfung bewegt den Zeiger nicht. Zum Verfolgen ohne Klick **Zeiger ohne Klick bewegen** wählen.\n\n"
-        "## Drehung\n\nFür rotierende Objekte die 360°-Suche einschalten. Eine Kreismaske blendet die Bildecken aus. Der Suchschritt beträgt 1°. Symmetrische Formen können unter mehreren Winkeln übereinstimmen. Der Zeigerversatz bleibt in Bildschirmkoordinaten.\n\n"
-        "## Marke und Bewegung\n\nDas zweite Bild muss je nach Filter innerhalb des Radius vorhanden sein oder fehlen. Der Radius bezieht sich auf die Bildmitten. Beide Bilder müssen in den Suchbereich passen. Die Bewegung wird zu Beginn anhand zweier Aufnahmen geprüft. Bei Zielverlust oder ungültiger Bedingung entfällt der abschließende Klick.");
+    QString text = L("help.smart_click_body");
     if (Localization::instance().currentLanguage()==Language::Ru) {
         QFile file(QStringLiteral(":/docs/smart-click-ru.md"));
         if (file.open(QIODevice::ReadOnly)) text=QString::fromUtf8(file.readAll());

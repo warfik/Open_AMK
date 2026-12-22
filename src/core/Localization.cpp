@@ -29,6 +29,7 @@ constexpr Entry kTable[] = {
     {"menu.insert", "&Insert", "&Вставка", "&Einfügen"},
     {"menu.tools", "&Tools", "&Инструменты", "&Werkzeuge"},
     {"menu.language", "&Language", "&Язык", "&Sprache"},
+    {"lang.system_default", "System Default (%1)", "Язык системы (%1)", "Systemsprache (%1)"},
     {"menu.help", "&Help", "&Справка", "&Hilfe"},
 
     // File menu
@@ -77,6 +78,10 @@ constexpr Entry kTable[] = {
      "OpenAMK " OPENAMK_VERSION "\n\nClean-room cross-platform mouse & keyboard automation suite (C++20 / Qt 6).\n\nSupports Windows (Win32), Linux (X11/XTest), and macOS (CoreGraphics).\nFormats: .oamk JSON scripts with embedded Base64 PNG templates.",
      "OpenAMK " OPENAMK_VERSION "\n\nКроссплатформенный RPA-инструмент автоматизации мыши и клавиатуры (C++20 / Qt 6, clean-room).\n\nПоддерживает Windows (Win32), Linux (X11/XTest) и macOS (CoreGraphics).\nФормат: сценарии .oamk (JSON со встроенными PNG-шаблонами в Base64).",
      "OpenAMK " OPENAMK_VERSION "\n\nPlattformübergreifende Maus- & Tastatur-Automatisierung (C++20 / Qt 6, Clean-Room).\n\nUnterstützt Windows (Win32), Linux (X11/XTest) und macOS (CoreGraphics).\nFormat: .oamk JSON-Skripte mit eingebetteten Base64-PNG-Vorlagen."},
+    {"help.smart_click_body",
+     "## Choose a target\n\nCapture the first image closely and select an area with room for movement. Check the position without moving the pointer. To follow the object without clicking, choose **Move cursor without clicking**.\n\n## Rotation\n\nUse the 360° option for objects that turn. A circular mask removes the corners of the template. The search tests 1° steps. Symmetric shapes may match more than one angle. The pointer offset stays in screen coordinates.\n\n## Marker and motion\n\nChoose whether a second image must be present or absent within the radius, measured between centres. Both images must fit in the search area. Only moving targets compares two frames at acquisition. Follow updates the pointer until the duration expires. A pending click is cancelled if the target or its required condition is lost.",
+     "Умный клик",
+     "## Ziel wählen\n\nDas erste Bild eng zuschneiden und einen Suchbereich mit genügend Platz für Bewegung wählen. Die Positionsprüfung bewegt den Zeiger nicht. Zum Verfolgen ohne Klick **Zeiger ohne Klick bewegen** wählen.\n\n## Drehung\n\nFür rotierende Objekte die 360°-Suche einschalten. Eine Kreismaske blendet die Bildecken aus. Der Suchschritt beträgt 1°. Symmetrische Formen können unter mehreren Winkeln übereinstimmen. Der Zeigerversatz bleibt in Bildschirmkoordinaten.\n\n## Marke und Bewegung\n\nDas zweite Bild muss je nach Filter innerhalb des Radius vorhanden sein oder fehlen. Der Radius bezieht sich auf die Bildmitten. Beide Bilder müssen in den Suchbereich passen. Die Bewegung wird zu Beginn anhand zweier Aufnahmen geprüft. Bei Zielverlust oder ungültiger Bedingung entfällt der abschließende Klick."},
 
     // Toolbar
     {"tb.record", "RECORD", "ЗАПИСЬ", "AUFNAHME"},
@@ -240,23 +245,50 @@ Localization::Localization(QObject* parent) : QObject(parent) {
     loadFromSettings();
 }
 
+Language Localization::detectSystemLanguage() {
+    const QLocale sys = QLocale::system();
+    for (const QString& uiLang : sys.uiLanguages()) {
+        if (const auto parsed = tryLanguageFromCode(uiLang)) {
+            return *parsed;
+        }
+    }
+    if (const auto parsed = tryLanguageFromCode(sys.name())) {
+        return *parsed;
+    }
+    switch (sys.language()) {
+        case QLocale::Russian:  return Language::Ru;
+        case QLocale::German:   return Language::De;
+        case QLocale::French:   return Language::Fr;
+        case QLocale::Spanish:  return Language::Es;
+        case QLocale::Italian:  return Language::It;
+        case QLocale::Hindi:    return Language::Hi;
+        case QLocale::Japanese: return Language::Ja;
+        case QLocale::Chinese:  return Language::Zh;
+        default:                return Language::En;
+    }
+}
+
 bool Localization::hasPersistedLanguage() const {
     QSettings settings(QStringLiteral("OpenAMK"), QStringLiteral("OpenAMK"));
-    return settings.contains(QStringLiteral("general/language"));
+    const QString v = settings.value(QStringLiteral("general/language")).toString().trimmed().toLower();
+    return !v.isEmpty() && v != QStringLiteral("system") && v != QStringLiteral("auto");
 }
 
 void Localization::loadFromSettings() {
     QSettings settings(QStringLiteral("OpenAMK"), QStringLiteral("OpenAMK"));
-    if (settings.contains(QStringLiteral("general/language"))) {
-        m_lang = languageFromCode(settings.value(QStringLiteral("general/language")).toString());
+    const QString saved = settings.value(QStringLiteral("general/language")).toString().trimmed().toLower();
+    if (saved.isEmpty() || saved == QStringLiteral("system") || saved == QStringLiteral("auto")) {
+        m_followSystem = true;
+        m_lang = detectSystemLanguage();
     } else {
-        const QString sysLang = QLocale::system().name();
-        m_lang = languageFromCode(sysLang);
+        m_followSystem = false;
+        m_lang = languageFromCode(saved);
     }
 }
 
 void Localization::setLanguage(Language lang, bool persist) {
-    const bool changed = (m_lang != lang);
+    const bool changed = (m_lang != lang) || m_followSystem;
+    m_followSystem = false;
     m_lang = lang;
     if (persist) {
         QSettings settings(QStringLiteral("OpenAMK"), QStringLiteral("OpenAMK"));
@@ -268,9 +300,28 @@ void Localization::setLanguage(Language lang, bool persist) {
     }
 }
 
+void Localization::setFollowSystemLanguage(bool persist) {
+    const Language sysLang = detectSystemLanguage();
+    const bool changed = !m_followSystem || (m_lang != sysLang);
+    m_followSystem = true;
+    m_lang = sysLang;
+    if (persist) {
+        QSettings settings(QStringLiteral("OpenAMK"), QStringLiteral("OpenAMK"));
+        settings.setValue(QStringLiteral("general/language"), QStringLiteral("system"));
+        settings.sync();
+    }
+    if (changed) {
+        emit languageChanged(m_lang);
+    }
+}
+
 void Localization::applyCliOverride(const QString& langCode) {
-    if (!langCode.trimmed().isEmpty()) {
-        setLanguage(languageFromCode(langCode), true);
+    const QString trimmed = langCode.trimmed().toLower();
+    if (trimmed.isEmpty()) return;
+    if (trimmed == QStringLiteral("system") || trimmed == QStringLiteral("auto")) {
+        setFollowSystemLanguage(false);
+    } else {
+        setLanguage(languageFromCode(trimmed), false);
     }
 }
 
@@ -283,8 +334,27 @@ QString Localization::trKey(const char* key) const {
     switch (m_lang) {
         case Language::Ru: return QString::fromUtf8(e->ru);
         case Language::De: return QString::fromUtf8(e->de);
-        case Language::En:
-        default:           return QString::fromUtf8(e->en);
+        case Language::En: return QString::fromUtf8(e->en);
+        default: {
+            if (const char* translated = detail::lookupExtraKey(key, m_lang)) {
+                return QString::fromUtf8(translated);
+            }
+            return QString::fromUtf8(e->en);
+        }
+    }
+}
+
+QString Localization::trInline(const char* en, const char* ru, const char* de) const {
+    switch (m_lang) {
+        case Language::Ru: return QString::fromUtf8(ru);
+        case Language::De: return QString::fromUtf8(de);
+        case Language::En: return QString::fromUtf8(en);
+        default: {
+            if (const char* translated = detail::lookupExtraInline(en, m_lang)) {
+                return QString::fromUtf8(translated);
+            }
+            return QString::fromUtf8(en);
+        }
     }
 }
 

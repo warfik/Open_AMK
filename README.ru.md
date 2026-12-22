@@ -1,10 +1,10 @@
 # OpenAMK
 
-[English](README.md) · [Русский](README.ru.md) · [Deutsch](README.de.md)
+[English](README.md) · [Русский](README.ru.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Italiano](README.it.md) · [हिन्दी](README.hi.md) · [日本語](README.ja.md) · [中文](README.zh.md)
 
 **OpenAMK** — независимый (clean-room) кроссплатформенный редактор и исполнитель сценариев автоматизации мыши и клавиатуры на **C++20** и **Qt 6** (`Core`, `Gui`, `Widgets`, `Network`, `Sql`, `Xml`).
 
-Языки интерфейса: **Русский** (`ru`), **English** (`en`), **Deutsch** (`de`) — переключение на лету в меню «Язык» или через параметр `--lang=ru|en|de`.
+Языки интерфейса: **Русский** (`ru`), **English** (`en`), **Deutsch** (`de`), **Français** (`fr`), **Español** (`es`), **Italiano** (`it`), **हिन्दी** (`hi`), **日本語** (`ja`), **中文** (`zh`). По умолчанию OpenAMK автоматически подстраивается под системный язык на Windows, Linux и macOS, но вы в любой момент можете выбрать другой язык в меню «Язык» или через `--lang=system|ru|en|de|fr|es|it|hi|ja|zh`.
 
 ---
 
@@ -37,14 +37,14 @@
 
 ### Логика, математика и сценарии
 - **Управление потоком:** `If` / `Else` / `EndIf` (переменные, строки/RegExp, файлы, окна, картинки, пиксели), циклы `For` (по количеству или длительности) и `While`, `Switch` / `Case` / `Default`, выход и продолжение цикла, метки и переходы (`Label`/`Goto`), подпрограммы (`CallScript`), случайный выбор сценария (`PlayRandomScript`), `StopScript`, `ExitScript`.
-- **Формулы и математика:** встроенные выражения `${= ... }` и `EvalExpression`: `abs`, `round`, `floor`, `ceil`, `sqrt`, `min`, `max`, `pow`, `clamp`, тригонометрия (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`), `exp`, `log`, `log10`, `mod` и системные токены (`${CURSOR_X}`, `${SCREEN_W}`, `${ITERATION}`, `${ACTIVE_WINDOW}`, `${TIMESTAMP_MS}`).
+- **Формулы и математика:** встроенные выражения `${= ... }`, `EvalExpression` (`abs`, `round`, `floor`, `ceil`, `sqrt`, `min`, `max`, `pow`, `clamp`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log10`, `mod`), алгебраический решатель уравнений (`CreateSolver` / `Solve`) и системные токены (`${CURSOR_X}`, `${SCREEN_W}`, `${ITERATION}`, `${ACTIVE_WINDOW}`, `${TIMESTAMP_MS}`).
 - **Строки, даты и хеши:** регулярные выражения (`StringRegexMatch`), форматирование (`StringFormat`), обрезка/замена/поиск/разворот, `MD5`, операции с датами (`DateTime*`, `Tomorrow`, `Yesterday`, `DayOfWeek`, `TimeSpan*`).
 
 ### Данные, сеть, диалоги и автоматизация
 - **Структуры и таблицы:** массивы (`Array_*`), словари (`NamedData_*`), нативный **JSON** (`JsonGet`, `JsonSet`, `NamedData_ToJSON`/`FromJSON`), **CSV** (`CsvReadCell`/`WriteCell`), **Excel `.xlsx`** (`XLS_*`) и базы данных **SQLite / ODBC** (`Database_*`).
-- **Сеть и система:** `HttpGet` (HTTP/HTTPS с тайм-аутом и лимитом 8 МиБ), запуск команд (`RunCommand`), воспроизведение WAV (`PlaySound`), завершение процессов (`TaskKill`), буфер обмена (текст/HTML + `WaitClipboardText`), файловые команды и `FindFiles`, **COM / OLE Automation** в Windows (`CreateObject`, `OleInvoke`, `OleGet/SetProperty`).
+- **Сеть и система:** `HttpGet` (HTTP/HTTPS с тайм-аутом и лимитом 8 МиБ), `RunCommand`, `PlaySound` (WAV), `TaskKill`, `GetCPUID`, бинарные буферы `BinData_*` (и инструмент **Буфер в бинарный вид…**), буфер обмена (текст/HTML + `WaitClipboardText`), файловые команды и метки времени (`FindFiles`, `SetFileCreationTime`, `SetFileLastModifyTime`), кроссплатформенная память процессов (`OpenProcess`, `GetModuleBaseAddress`, `ReadProcessMemory*`, `WriteProcessMemory*` на Windows/Linux/macOS) и **COM / OLE Automation** в Windows (`CreateObject`, `OleInvoke`, `OleGet/SetProperty`).
 - **Диалоги и конструктор форм:** `MessageBox`, `MessageBoxEx`, `ConfirmBox`, `InputBox`, `InputBoxMultiLine`, `InputNumber`, `SelectList`, `InputPara`, а также конструктор модальных окон (`CreateDialog`, `CreateEdit`, `CreateButton`, `CreateStatic`, `CreatePictureBox`, обработчики событий).
-- **Управление окнами:** активация, ожидание появления/исчезновения, закрытие, сворачивание/разворачивание, изменение размера и позиции, список окон и фоновый ввод в Windows (`PostMessage`).
+- **Управление окнами:** активация, ожидание появления/исчезновения, закрытие, сворачивание/разворачивание, перемещение и выравнивание (`MoveWindowToCenter`, `AlignLeft`/`Right`/`Top`/`Bottom`/`HMid`/`VMid`), `WindowFromPoint`, прямые сообщения окнам `SendMessage` (Win32 / X11-EWMH / macOS CoreGraphics-AX), список окон и фоновый ввод (`PostMessage`).
 
 ### Встроенные инструменты, совместимость и безопасность
 - **Симуляция (Dry Run):** безопасный режим с виртуальным вводом, экраном, окнами, файлами, буфером и HTTP. В консоли внешние сценарии по умолчанию запускаются в симуляции; ключ `--frame file.png` можно повторять для офлайн-проверки по кадрам.

@@ -3,7 +3,6 @@
 #include "core/Localization.hpp"
 #include <QApplication>
 #include <QCommandLineParser>
-#include <QInputDialog>
 #include <QTranslator>
 #include <QLibraryInfo>
 #include <QDir>
@@ -17,7 +16,7 @@ int main(int argc, char** argv) {
     QCommandLineParser args;
     args.addHelpOption();
     args.addVersionOption();
-    args.addOption({"lang", "Interface language (en, ru, de)", "language"});
+    args.addOption({"lang", "Interface language (system, en, ru, de, fr, es, it, hi, ja, zh)", "language"});
     args.addOption({"screenshot", "Render main window to PNG and exit", "png"});
     args.addPositionalArgument("file", "Open a script without executing it", "[file.oamk]");
     args.process(app);
@@ -25,22 +24,16 @@ int main(int argc, char** argv) {
     applyTheme();
     auto& local = Localization::instance();
     if (args.isSet("lang")) local.applyCliOverride(args.value("lang"));
-    if (!local.hasPersistedLanguage() && !args.isSet("screenshot")) {
-        QStringList languages{"English", "Русский", "Deutsch"};
-        bool ok = false;
-        QString name = QInputDialog::getItem(nullptr,L("app.lang_prompt_title"),L("app.lang_prompt_text"),
-                                               languages,int(local.currentLanguage()),false,&ok);
-        if (!ok) return 0;
-        local.setLanguage(Language(languages.indexOf(name)));
-    }
     QTranslator ui;
     auto translate = [&]{
         app.removeTranslator(&ui);
         const auto code = languageCode(local.currentLanguage());
-        const auto base = "qtbase_" + code;
+        const auto qtCode = (code == QStringLiteral("zh")) ? QStringLiteral("zh_CN") : code;
+        const auto base = "qtbase_" + qtCode;
         const auto path = QLibraryInfo::path(QLibraryInfo::TranslationsPath);
         if (ui.load(base, app.applicationDirPath()+"/translations") ||
-            ui.load(base, path) || ui.load("qt_" + code, path)) app.installTranslator(&ui);
+            ui.load(base, path) || ui.load("qt_" + qtCode, path) ||
+            ui.load("qtbase_" + code, path) || ui.load("qt_" + code, path)) app.installTranslator(&ui);
     };
     QObject::connect(&local,&Localization::languageChanged,&app,translate);
     translate();

@@ -1,10 +1,10 @@
 # OpenAMK
 
-[English](README.md) · [Русский](README.ru.md) · [Deutsch](README.de.md)
+[English](README.md) · [Русский](README.ru.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Italiano](README.it.md) · [हिन्दी](README.hi.md) · [日本語](README.ja.md) · [中文](README.zh.md)
 
 **OpenAMK** is a clean-room, cross-platform mouse & keyboard automation editor and headless script runner written in **C++20** and **Qt 6** (`Core`, `Gui`, `Widgets`, `Network`, `Sql`, `Xml`).
 
-Interface languages: **English** (`en`), **Русский** (`ru`), **Deutsch** (`de`) — switch live in the **Language** menu or pass `--lang=en|ru|de`.
+Interface languages: **English** (`en`), **Русский** (`ru`), **Deutsch** (`de`), **Français** (`fr`), **Español** (`es`), **Italiano** (`it`), **हिन्दी** (`hi`), **日本語** (`ja`), **中文** (`zh`). By default OpenAMK automatically follows your operating system language on Windows, Linux, and macOS, and can be switched live at any time in the **Language** menu or via `--lang=system|en|ru|de|fr|es|it|hi|ja|zh`.
 
 ---
 
@@ -37,14 +37,14 @@ Pre-built packages from the latest GitHub Release ([all releases](https://github
 
 ### Control Flow, Math & Scripting
 - **Control flow:** `If` / `Else` / `EndIf` (variables, strings/regex, files, windows, images, pixel colors), `For` (by count or duration), `While`, `Switch` / `Case` / `Default`, `ExitLoop`, `ContinueLoop`, `Label` / `Goto`, `CallScript`, `PlayRandomScript`, `StopScript`, `ExitScript`.
-- **Expressions & math:** inline `${= ... }` formulas and `EvalExpression` with `abs`, `round`, `floor`, `ceil`, `sqrt`, `min`, `max`, `pow`, `clamp`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log10`, `mod`, plus runtime tokens (`${CURSOR_X}`, `${SCREEN_W}`, `${ITERATION}`, `${ACTIVE_WINDOW}`, `${TIMESTAMP_MS}`).
+- **Expressions & math:** inline `${= ... }` formulas, `EvalExpression` (`abs`, `round`, `floor`, `ceil`, `sqrt`, `min`, `max`, `pow`, `clamp`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log10`, `mod`), algebraic equation solver (`CreateSolver` / `Solve`), and runtime tokens (`${CURSOR_X}`, `${SCREEN_W}`, `${ITERATION}`, `${ACTIVE_WINDOW}`, `${TIMESTAMP_MS}`).
 - **Strings, dates & hashing:** regex capture (`StringRegexMatch`), `StringFormat`, trim/reverse/slice/replace/compare, `MD5`, `DateTime` helpers (`Tomorrow`, `Yesterday`, `DayOfWeek`, `TimeSpan*`).
 
 ### Data, Networking, UI & Automation
 - **Structured data:** `Array_*` (push/pop/sort/slice/print), `NamedData_*` dictionaries, native **JSON** (`JsonGet`, `JsonSet`, `NamedData_ToJSON`/`FromJSON`), **CSV** (`CsvReadCell`/`WriteCell`), **Excel `.xlsx`** (`XLS_*`), and **SQLite / ODBC** databases (`Database_*`).
-- **Networking & system:** `HttpGet` (HTTP/HTTPS with timeout and 8 MiB safety cap), `RunCommand`, `PlaySound` (WAV), `TaskKill`, clipboard text/HTML + `WaitClipboardText`, file operations & `FindFiles`, Windows **COM / OLE Automation** (`CreateObject`, `OleInvoke`, `OleGet/SetProperty`).
+- **Networking & system:** `HttpGet` (HTTP/HTTPS with timeout and 8 MiB safety cap), `RunCommand`, `PlaySound` (WAV), `TaskKill`, `GetCPUID`, `BinData_*` (+ **Clipboard to Bin…**), clipboard text/HTML + `WaitClipboardText`, file operations & timestamps (`FindFiles`, `SetFileCreationTime`, `SetFileLastModifyTime`), cross-platform process memory (`OpenProcess`, `GetModuleBaseAddress`, `ReadProcessMemory*`, `WriteProcessMemory*` on Windows/Linux/macOS), and Windows **COM / OLE Automation** (`CreateObject`, `OleInvoke`, `OleGet/SetProperty`).
 - **Interactive dialogs & custom forms:** `MessageBox`, `MessageBoxEx`, `ConfirmBox`, `InputBox`, `InputBoxMultiLine`, `InputNumber`, `SelectList`, `InputPara`, plus a modal GUI form builder (`CreateDialog`, `CreateEdit`, `CreateButton`, `CreateStatic`, `CreatePictureBox`, command/message handlers).
-- **Window control:** activate, wait for appear/disappear, close, minimize, maximize, move/resize, list windows, and Windows background input (`PostMessage`).
+- **Window control:** activate, wait for appear/disappear, close, minimize, maximize, move/resize, center & align (`MoveWindowToCenter`, `AlignLeft`/`Right`/`Top`/`Bottom`/`HMid`/`VMid`), `WindowFromPoint`, `SendMessage` (Win32 / X11-EWMH / macOS CoreGraphics-AX), list windows, and background input (`PostMessage`).
 
 ### Built-in Tools, Compatibility & Safety
 - **Simulation (Dry Run):** safe in-memory mock backend for input, screen, windows, files, clipboard, and HTTP. CLI supports `--dry-run` (default for external scripts) and repeatable `--frame file.png` for offline vision testing.

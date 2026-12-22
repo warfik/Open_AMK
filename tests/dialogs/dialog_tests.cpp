@@ -333,7 +333,7 @@ int main(int argc, char** argv) {
     screen.fill(Qt::cyan);
     auto dry = createDryRunPlatform(screen);
     QTimer::singleShot(30000, [] { check(false, "Dialog test timeout"); });
-    for (auto lang : {Language::En, Language::Ru, Language::De}) {
+    for (auto lang : allLanguages()) {
         Localization::instance().setLanguage(lang, false);
         checkActions(parent, dry);
         checkTrackingSettings(parent,dry);

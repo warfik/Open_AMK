@@ -14,6 +14,7 @@
 #include <QVector>
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 namespace openamk {
 using FormDispatch=std::function<QVariantMap(const QString&,const QString&,const QVariantMap&,const QString&)>;
@@ -24,23 +25,70 @@ using FormDispatch=std::function<QVariantMap(const QString&,const QString&,const
 enum class Language {
     En = 0,
     Ru = 1,
-    De = 2
+    De = 2,
+    Fr = 3,
+    Es = 4,
+    It = 5,
+    Hi = 6,
+    Ja = 7,
+    Zh = 8
 };
+
+inline const QVector<Language>& allLanguages() {
+    static const QVector<Language> list = {
+        Language::En, Language::Ru, Language::De,
+        Language::Fr, Language::Es, Language::It,
+        Language::Hi, Language::Ja, Language::Zh
+    };
+    return list;
+}
 
 inline QString languageCode(Language lang) {
     switch (lang) {
         case Language::Ru: return QStringLiteral("ru");
         case Language::De: return QStringLiteral("de");
+        case Language::Fr: return QStringLiteral("fr");
+        case Language::Es: return QStringLiteral("es");
+        case Language::It: return QStringLiteral("it");
+        case Language::Hi: return QStringLiteral("hi");
+        case Language::Ja: return QStringLiteral("ja");
+        case Language::Zh: return QStringLiteral("zh");
         case Language::En:
         default:           return QStringLiteral("en");
     }
 }
 
-inline Language languageFromCode(const QString& code) {
+inline QString languageNativeName(Language lang) {
+    switch (lang) {
+        case Language::Ru: return QStringLiteral("Русский");
+        case Language::De: return QStringLiteral("Deutsch");
+        case Language::Fr: return QStringLiteral("Français");
+        case Language::Es: return QStringLiteral("Español");
+        case Language::It: return QStringLiteral("Italiano");
+        case Language::Hi: return QStringLiteral("हिन्दी");
+        case Language::Ja: return QStringLiteral("日本語");
+        case Language::Zh: return QStringLiteral("中文 (简体)");
+        case Language::En:
+        default:           return QStringLiteral("English");
+    }
+}
+
+inline std::optional<Language> tryLanguageFromCode(const QString& code) {
     const QString lower = code.trimmed().toLower();
     if (lower.startsWith(QStringLiteral("ru"))) return Language::Ru;
     if (lower.startsWith(QStringLiteral("de"))) return Language::De;
-    return Language::En;
+    if (lower.startsWith(QStringLiteral("fr"))) return Language::Fr;
+    if (lower.startsWith(QStringLiteral("es"))) return Language::Es;
+    if (lower.startsWith(QStringLiteral("it"))) return Language::It;
+    if (lower.startsWith(QStringLiteral("hi"))) return Language::Hi;
+    if (lower.startsWith(QStringLiteral("ja")) || lower.startsWith(QStringLiteral("jp"))) return Language::Ja;
+    if (lower.startsWith(QStringLiteral("zh")) || lower.startsWith(QStringLiteral("cn"))) return Language::Zh;
+    if (lower.startsWith(QStringLiteral("en"))) return Language::En;
+    return std::nullopt;
+}
+
+inline Language languageFromCode(const QString& code) {
+    return tryLanguageFromCode(code).value_or(Language::En);
 }
 
 // ----------------------------------------------------------------------------

@@ -32,7 +32,10 @@ AppOptions AppSettingsStore::load() {
     o.autoLoadLastFile = s.value(QStringLiteral("general/autoLoadLastFile"), false).toBool();
     o.checkUpdatesOnStartup = s.value(QStringLiteral("general/checkUpdatesOnStartup"), true).toBool();
     o.lastFilePath = s.value(QStringLiteral("general/lastFilePath")).toString();
-    o.language = languageFromCode(s.value(QStringLiteral("general/language"), QStringLiteral("en")).toString());
+    const QString langRaw = s.value(QStringLiteral("general/language")).toString().trimmed().toLower();
+    o.language = (langRaw.isEmpty() || langRaw == QStringLiteral("system") || langRaw == QStringLiteral("auto"))
+        ? Localization::detectSystemLanguage()
+        : languageFromCode(langRaw);
     o.recentFiles = s.value(QStringLiteral("general/recentFiles")).toStringList();
 
     o.hotkeys.startPlay = s.value(QStringLiteral("hotkeys/startPlay"), QStringLiteral("Num+1")).toString();
@@ -62,7 +65,8 @@ void AppSettingsStore::save(const AppOptions& o) {
     s.setValue(QStringLiteral("general/autoLoadLastFile"), o.autoLoadLastFile);
     s.setValue(QStringLiteral("general/checkUpdatesOnStartup"), o.checkUpdatesOnStartup);
     s.setValue(QStringLiteral("general/lastFilePath"), o.lastFilePath);
-    s.setValue(QStringLiteral("general/language"), languageCode(o.language));
+    s.setValue(QStringLiteral("general/language"),
+               Localization::instance().usesSystemLanguage() ? QStringLiteral("system") : languageCode(o.language));
     s.setValue(QStringLiteral("general/recentFiles"), o.recentFiles);
 
     s.setValue(QStringLiteral("hotkeys/startPlay"), o.hotkeys.startPlay);

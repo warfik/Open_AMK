@@ -57,7 +57,9 @@ MainWindow::MainWindow(const QString& path, bool renderOnly)
     : native(renderOnly ? createDryRunPlatform() : createNativePlatform()), engine(createDryRunPlatform()) {
     options.language = Localization::instance().currentLanguage();
     setMinimumSize(640, 370);
-    resize(QSize(options.language==Language::De?800:708,396).boundedTo(screen()->availableGeometry().size()-QSize(40,76)));
+    const bool wideLang = (options.language == Language::De || options.language == Language::Fr ||
+                           options.language == Language::Es || options.language == Language::It);
+    resize(QSize(wideLang ? 800 : 720, 396).boundedTo(screen()->availableGeometry().size() - QSize(40, 76)));
     history.clear(script);
     saved = ScriptIO::serializeToJson(script);
     buildUi();
@@ -407,16 +409,28 @@ void MainWindow::buildUi() {
     }, QKeySequence("Ctrl+,"));
 
     auto* languageGroup = new QActionGroup(lang);
-    for (auto language : {Language::En, Language::Ru, Language::De}) {
-        auto* a = add(lang, QStringList{"English", "Русский", "Deutsch"}.at(int(language)), [this, language] {
-            if (language == options.language) return;
+    const bool followSystem = Localization::instance().usesSystemLanguage();
+    const Language sysLang = Localization::detectSystemLanguage();
+    auto* sysAct = add(lang, L("lang.system_default").arg(languageNativeName(sysLang)), [this] {
+        if (Localization::instance().usesSystemLanguage()) return;
+        Localization::instance().setFollowSystemLanguage(true);
+        options.language = Localization::instance().currentLanguage();
+        QTimer::singleShot(0, this, [this] { buildUi(); });
+    });
+    sysAct->setCheckable(true);
+    languageGroup->addAction(sysAct);
+    sysAct->setChecked(followSystem);
+    lang->addSeparator();
+    for (auto language : allLanguages()) {
+        auto* a = add(lang, languageNativeName(language), [this, language] {
+            if (!Localization::instance().usesSystemLanguage() && language == options.language) return;
             options.language = language;
-            Localization::instance().setLanguage(language);
+            Localization::instance().setLanguage(language, true);
             QTimer::singleShot(0, this, [this] { buildUi(); });
         });
         a->setCheckable(true);
         languageGroup->addAction(a);
-        a->setChecked(language == options.language);
+        a->setChecked(!followSystem && language == options.language);
     }
 
     // --- Central Compact Layout: Narrow Left Icon Rail + Steps Table + Slim Play Options ---

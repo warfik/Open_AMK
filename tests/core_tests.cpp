@@ -7,6 +7,7 @@
 #include "core/Packager.hpp"
 #include "core/Updater.hpp"
 #include "core/WinExtras.hpp"
+#include "core/Localization.hpp"
 #include <QCoreApplication>
 #include <iostream>
 
@@ -1158,6 +1159,35 @@ int main(int argc, char** argv) {
             CHECK(winextras::writeProcessByte(selfProc, byteAddr, 0xA5, &procErr));
             CHECK(memByteTarget == 0xA5);
             winextras::closeProcessHandle(selfProc);
+        }
+
+        // Cross-platform 9-language localization & system-default verification
+        {
+            CHECK(allLanguages().size() == 9);
+            for (const auto lang : allLanguages()) {
+                const QString code = languageCode(lang);
+                CHECK(!code.isEmpty());
+                CHECK(languageFromCode(code) == lang);
+                CHECK(!languageNativeName(lang).isEmpty());
+                Localization::instance().setLanguage(lang, false);
+                CHECK(Localization::instance().currentLanguage() == lang);
+                CHECK(!Localization::instance().usesSystemLanguage());
+                CHECK(!L("menu.file").isEmpty());
+                CHECK(!L("lang.system_default").isEmpty());
+                CHECK(!L("help.smart_click_body").isEmpty());
+                const QString inlineStr = T("Move mouse", "Переместить мышь", "Maus bewegen");
+                CHECK(!inlineStr.isEmpty());
+                if (lang != Language::En) CHECK(inlineStr != QStringLiteral("Move mouse"));
+            }
+            CHECK(languageFromCode(QStringLiteral("fr_FR")) == Language::Fr);
+            CHECK(languageFromCode(QStringLiteral("es-MX")) == Language::Es);
+            CHECK(languageFromCode(QStringLiteral("it_IT")) == Language::It);
+            CHECK(languageFromCode(QStringLiteral("hi_IN")) == Language::Hi);
+            CHECK(languageFromCode(QStringLiteral("ja_JP")) == Language::Ja);
+            CHECK(languageFromCode(QStringLiteral("zh-Hans-CN")) == Language::Zh);
+            Localization::instance().setFollowSystemLanguage(false);
+            CHECK(Localization::instance().usesSystemLanguage());
+            CHECK(Localization::instance().currentLanguage() == Localization::detectSystemLanguage());
         }
     }
     std::cout << checks << " checks, " << failed << " failures." << std::endl;

@@ -58,6 +58,7 @@ endif()
 set(OPENAMK_CORE_SOURCES
     src/core/Localization.hpp
     src/core/Localization.cpp
+    src/core/LocalizationExtra.cpp
     src/core/Types.hpp
     src/core/Expression.hpp
     src/core/Expression.cpp
@@ -281,7 +282,7 @@ if(WIN32 OR APPLE)
     install(SCRIPT ${deployment_script})
 endif()
 
-install(FILES README.md README.ru.md README.de.md LICENSE DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/openamk" OPTIONAL)
+install(FILES README.md README.ru.md README.de.md README.fr.md README.es.md README.it.md README.hi.md README.ja.md README.zh.md LICENSE DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/openamk" OPTIONAL)
 install(DIRECTORY examples/
     DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/openamk/examples"
 )
