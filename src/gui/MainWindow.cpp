@@ -218,7 +218,9 @@ void MainWindow::buildUi() {
     };
     auto* enable = only(L("edit.toggle_enable"), [flip] { flip(false); }, QKeySequence("Ctrl+E"));
     auto* bp = only(L("edit.toggle_breakpoint"), [flip] { flip(true); }, QKeySequence("F9"));
-    context = {update, cut, cp, pasteAction, up, down, enable, bp, del};
+    expandRecord = add(change, T("Expand record to steps", "Развернуть запись в шаги", "Aufnahme in Schritte umwandeln"),
+                       [this] { expandSelectedRecord(); });
+    context = {update, expandRecord, cut, cp, pasteAction, up, down, enable, bp, del};
     change->addSeparator();
     add(change, L("edit.select_all"), [this] { table->selectAll(); }, QKeySequence::SelectAll);
     add(change, L("edit.find"), [this] { find(false); }, QKeySequence::Find);
@@ -926,6 +928,27 @@ void MainWindow::promptForUpdate(const ReleaseInfo& info) {
     });
 
     updater.downloadAndInstallPortable(info, portableExe);
+}
+
+void MainWindow::expandSelectedRecord() {
+    const auto rows = selected();
+    if (rows.size() != 1) return;
+    const int row = rows.first();
+    if (row < 0 || row >= script.actions.size()) return;
+    const auto& act = script.actions.at(row);
+    if (act.type != A::PlayRecord) return;
+    const auto expanded = record::expand(act);
+    if (expanded.isEmpty()) {
+        QMessageBox::information(this, "OpenAMK",
+            T("The selected recording is empty.", "Выбранная запись пуста.", "Die ausgewählte Aufnahme ist leer."));
+        return;
+    }
+    auto draft = script;
+    draft.actions.removeAt(row);
+    for (int i = 0; i < expanded.size(); ++i) {
+        draft.actions.insert(row + i, expanded.at(i));
+    }
+    commit(std::move(draft), row);
 }
 
 } // namespace openamk

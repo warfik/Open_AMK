@@ -115,4 +115,63 @@ bool write(const QString& path, const QVector<RecordedEvent>& events, QString& e
     if (out.status() != QTextStream::Ok || !f.commit()) { error = f.errorString(); return false; }
     return true;
 }
+
+QVector<Action> expand(const Action& recordAction) {
+    QVector<Action> steps;
+    if (recordAction.type != ActionType::PlayRecord || recordAction.recordedEvents.isEmpty()) return steps;
+    const bool relative = recordAction.params.value(QStringLiteral("mode"), QStringLiteral("fixed")).toString() == QStringLiteral("relative");
+    const int speedPct = std::clamp(recordAction.params.value(QStringLiteral("speedPercent"), 100).toInt(), 10, 1000);
+    auto scaleMs = [speedPct](qint64 ms) -> int {
+        if (ms <= 0) return 0;
+        const qint64 scaled = std::max<qint64>(1, (ms * 100) / speedPct);
+        return static_cast<int>(std::clamp<qint64>(scaled, 1, 86400000));
+    };
+
+    std::optional<QPoint> prevPos;
+    for (const auto& ev : recordAction.recordedEvents) {
+        const int waitMs = scaleMs(ev.delayMs);
+        if (waitMs > 0) {
+            Action d;
+            d.type = ActionType::Delay;
+            d.delayMs = waitMs;
+            d.params = {{QStringLiteral("ms"), waitMs}};
+            steps.append(d);
+        }
+        Action step;
+        step.delayMs = 0;
+        if (ev.type == E::KeyDown || ev.type == E::KeyUp) {
+            step.type = ev.type == E::KeyDown ? ActionType::KeyDown : ActionType::KeyUp;
+            step.params = {{QStringLiteral("key"), ev.keyName}};
+            steps.append(step);
+            continue;
+        }
+        const QPoint pt(ev.x, ev.y);
+        if (ev.type == E::MouseMove || !prevPos || *prevPos != pt) {
+            Action mv;
+            mv.delayMs = 0;
+            if (relative && prevPos) {
+                mv.type = ActionType::MouseMoveRelative;
+                mv.params = {{QStringLiteral("dx"), pt.x() - prevPos->x()}, {QStringLiteral("dy"), pt.y() - prevPos->y()}};
+            } else {
+                mv.type = ActionType::MouseMove;
+                mv.params = {{QStringLiteral("x"), pt.x()}, {QStringLiteral("y"), pt.y()}};
+            }
+            steps.append(mv);
+            prevPos = pt;
+        }
+        if (ev.type == E::MouseMove) continue;
+        if (ev.type == E::MouseWheel) {
+            step.type = ActionType::MouseScroll;
+            step.params = {{QStringLiteral("delta"), ev.wheelDelta}};
+        } else if (ev.type == E::MouseDown || ev.type == E::MouseUp) {
+            step.type = ev.type == E::MouseDown ? ActionType::MouseDown : ActionType::MouseUp;
+            step.params = {{QStringLiteral("button"), mouseButtonToString(ev.button)}};
+        }
+        steps.append(step);
+    }
+    if (!steps.isEmpty() && recordAction.delayMs > 0) {
+        steps.last().delayMs = recordAction.delayMs;
+    }
+    return steps;
+}
 }

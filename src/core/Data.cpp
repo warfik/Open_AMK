@@ -9,7 +9,14 @@
 #include <QCoreApplication>
 #include <QFile>
 #include <QFileInfo>
+#include <QEventLoop>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QTimer>
+#include <QUrl>
 #include <QGuiApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -620,6 +627,119 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         if(!m_inputHandler)return fail("InputPara requires the interactive editor");
         auto answer=m_inputHandler(val("prompt"),value);
         return answer?output(*answer):fail("Input cancelled");
+    }
+    if(t==A::HttpGet) {
+        const QString urlStr=val("url").trimmed();
+        const QUrl url(urlStr);
+        if(!url.isValid() || (url.scheme().compare("http",Qt::CaseInsensitive)!=0 &&
+            url.scheme().compare("https",Qt::CaseInsensitive)!=0) || url.host().isEmpty())
+            return fail("HttpGet requires a valid http:// or https:// URL");
+        bool ok=false;
+        const int timeout=val("timeoutMs","15000").toInt(&ok);
+        if(!ok || timeout<100 || timeout>300000)return fail("Invalid HTTP timeout (100..300000 ms)");
+        if(dry)return output(m_mockFiles.value(urlStr));
+        QNetworkAccessManager nam;
+        QNetworkRequest req(url);
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(timeout);
+        req.setHeader(QNetworkRequest::UserAgentHeader,QStringLiteral("OpenAMK/" OPENAMK_VERSION));
+        QNetworkReply* reply=nam.get(req);
+        QEventLoop loop;
+        QTimer guard;
+        guard.setInterval(40);
+        constexpr qint64 kMaxBytes=8LL*1024*1024;
+        QByteArray body;
+        bool tooLarge=false;
+        QObject::connect(reply,&QNetworkReply::readyRead,&loop,[&]{
+            const QByteArray chunk=reply->readAll();
+            if(body.size()+chunk.size()>kMaxBytes){tooLarge=true;reply->abort();return;}
+            body.append(chunk);
+        });
+        QObject::connect(reply,&QNetworkReply::finished,&loop,&QEventLoop::quit);
+        QObject::connect(&guard,&QTimer::timeout,&loop,[&]{
+            if(m_stopRequested.load() || playbackExpired()){reply->abort();loop.quit();}
+        });
+        guard.start();
+        loop.exec();
+        guard.stop();
+        const auto err=reply->error();
+        const QString errStr=reply->errorString();
+        if(!tooLarge) body.append(reply->readAll());
+        reply->deleteLater();
+        if(m_stopRequested.load() || playbackExpired())return false;
+        if(tooLarge)return fail("HTTP response exceeded 8 MiB limit");
+        if(err!=QNetworkReply::NoError)return fail("HTTP GET failed: "+errStr);
+        return output(QString::fromUtf8(body));
+    }
+    if(t==A::ConfirmBox || t==A::InputBox || t==A::InputBoxMultiLine || t==A::InputNumber || t==A::SelectList) {
+        const QString title=val("title","OpenAMK");
+        const QString prompt=val("prompt");
+        if(t==A::SelectList) {
+            const QString rawItems=val("items").trimmed();
+            QStringList list;
+            const auto doc=QJsonDocument::fromJson(rawItems.toUtf8());
+            if(doc.isArray()) {
+                for(const auto item:doc.array()) if(!item.toString().isEmpty()) list.append(item.toString());
+            } else {
+                const QChar sep=rawItems.contains('\n')?QChar('\n'):(rawItems.contains(';')?QChar(';'):QChar(','));
+                for(const auto& part:rawItems.split(sep,Qt::SkipEmptyParts)) {
+                    const auto trimmed=part.trimmed();
+                    if(!trimmed.isEmpty()) list.append(trimmed);
+                }
+            }
+            if(list.isEmpty())return fail("SelectList requires at least one item");
+            if(dry)return output(!value.isEmpty() && list.contains(value)?value:list.first());
+            if(!m_formHandler)return fail("SelectList requires the interactive editor");
+            auto res=m_formHandler({{"dialogKind","select"},{"title",title},{"prompt",prompt},{"items",list},{"value",value}},{});
+            if(!res || !res->value("accepted").toBool())return fail("Selection cancelled");
+            return output(res->value("value").toString());
+        }
+        if(t==A::ConfirmBox) {
+            if(dry)return output("1");
+            if(!m_formHandler)return fail("ConfirmBox requires the interactive editor");
+            auto res=m_formHandler({{"dialogKind","confirm"},{"title",title},{"prompt",prompt}},{});
+            return res?output(res->value("value").toString()):fail("Dialog unavailable");
+        }
+        if(t==A::InputNumber) {
+            const QString def=value.isEmpty()?QStringLiteral("0"):value;
+            if(dry)return output(def);
+            if(!m_formHandler)return fail("InputNumber requires the interactive editor");
+            auto res=m_formHandler({{"dialogKind","number"},{"title",title},{"prompt",prompt},{"value",def}},{});
+            if(!res || !res->value("accepted").toBool())return fail("Input cancelled");
+            return output(res->value("value").toString());
+        }
+        if(dry)return output(value);
+        if(!m_formHandler)return fail("Input dialog requires the interactive editor");
+        auto res=m_formHandler({{"dialogKind",t==A::InputBoxMultiLine?"multiline":"input"},
+                                {"title",title},{"prompt",prompt},{"value",value}},{});
+        if(!res || !res->value("accepted").toBool())return fail("Input cancelled");
+        return output(res->value("value").toString());
+    }
+    if(t==A::PlayRandomScript) {
+        const QString rawPaths=val("paths").trimmed();
+        QStringList candidates;
+        const auto doc=QJsonDocument::fromJson(rawPaths.toUtf8());
+        if(doc.isArray()) {
+            for(const auto item:doc.array()) {
+                const auto s=item.toString().trimmed();
+                if(!s.isEmpty()) candidates.append(s);
+            }
+        } else {
+            const QChar sep=rawPaths.contains('\n')?QChar('\n'):QChar(';');
+            for(const auto& part:rawPaths.split(sep,Qt::SkipEmptyParts)) {
+                const auto s=part.trimmed();
+                if(!s.isEmpty()) candidates.append(s);
+            }
+        }
+        if(candidates.isEmpty())return fail("PlayRandomScript requires at least one script path");
+        const int pick=QRandomGenerator::global()->bounded(candidates.size());
+        Action call;
+        call.type=A::CallScript;
+        call.params={{"path",candidates.at(pick)},{"argument",val("argument")}};
+        const QString outVar=p.value("var").toString().trimmed();
+        if(!outVar.isEmpty()) call.params["var"]=outVar;
+        int unusedPc=-1;
+        return executeAction(call,detail,unusedPc);
     }
     if(t==A::WaitClipboardText) {
         const int timeout=val("timeoutMs","5000").toInt();

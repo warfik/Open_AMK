@@ -55,6 +55,7 @@ private:
     void rename();
     void importText();
     void exportText();
+    void expandSelectedRecord();
     void example();
     bool canReplace();
     bool save(bool choose);
@@ -121,7 +122,7 @@ private:
     QCheckBox *dry = nullptr, *stopOnError = nullptr, *background = nullptr,
               *returnFocus = nullptr, *shutdownAfter = nullptr;
     QLabel *stats = nullptr, *status = nullptr;
-    QAction *exportRecord = nullptr, *undo = nullptr, *redo = nullptr, *pasteAction = nullptr, *playAction = nullptr,
+    QAction *exportRecord = nullptr, *expandRecord = nullptr, *undo = nullptr, *redo = nullptr, *pasteAction = nullptr, *playAction = nullptr,
             *recAction = nullptr, *stopAction = nullptr, *pauseAction = nullptr, *stepAction = nullptr;
     QList<QAction*> mutating, selectionOnly, context;
 };

@@ -932,6 +932,53 @@ int main(int argc, char** argv) {
         CHECK(computeFileSha256(oldExe) == newHash);
         CHECK(QFileInfo::exists(oldExe + ".old"));
     }
+    // Clean-room high-priority actions: HttpGet (dry-run), interactive dialogs, PlayRandomScript, and record::expand
+    {
+        ScriptEngine e(createDryRunPlatform());
+        // Dry-run HttpGet & interactive dialogs
+        const auto subA = tmp.path() + "/rand_a.oamk";
+        const auto subB = tmp.path() + "/rand_b.oamk";
+        CHECK(ScriptIO::saveToFile(subA, script({act(A::ExitScript, {{"value", "from_a"}})})));
+        CHECK(ScriptIO::saveToFile(subB, script({act(A::ExitScript, {{"value", "from_b"}})})));
+        auto s = script({
+            act(A::HttpGet, {{"url", "https://example.com/api"}, {"timeoutMs", "5000"}, {"var", "httpBody"}}),
+            act(A::ConfirmBox, {{"prompt", "Continue?"}, {"title", "Test"}, {"var", "confirmed"}}),
+            act(A::InputBox, {{"prompt", "Name"}, {"value", "Alice"}, {"var", "name"}}),
+            act(A::InputBoxMultiLine, {{"prompt", "Notes"}, {"value", "Line1\nLine2"}, {"var", "notes"}}),
+            act(A::InputNumber, {{"prompt", "Count"}, {"value", "42"}, {"var", "num"}}),
+            act(A::SelectList, {{"prompt", "Pick"}, {"items", "Red;Green;Blue"}, {"value", "Green"}, {"var", "color"}}),
+            act(A::PlayRandomScript, {{"paths", subA + ";" + subB}, {"var", "picked"}})
+        });
+        const auto res = e.executeSync(s);
+        CHECK(res.success);
+        CHECK(res.finalVariables.value("confirmed") == "1");
+        CHECK(res.finalVariables.value("name") == "Alice");
+        CHECK(res.finalVariables.value("notes") == "Line1\nLine2");
+        CHECK(res.finalVariables.value("num") == "42");
+        CHECK(res.finalVariables.value("color") == "Green");
+        CHECK(res.finalVariables.value("picked") == "from_a" || res.finalVariables.value("picked") == "from_b");
+        // Invalid HTTP URL rejected
+        CHECK(!e.executeSync(script({act(A::HttpGet, {{"url", "file:///etc/passwd"}, {"var", "bad"}})})).success);
+        // Empty SelectList rejected
+        CHECK(!e.executeSync(script({act(A::SelectList, {{"prompt", "Pick"}, {"items", ""}, {"var", "bad"}})})).success);
+
+        // Expand PlayRecord into editable steps
+        Action rec;
+        rec.type = A::PlayRecord;
+        rec.delayMs = 250;
+        rec.params = {{"mode", "fixed"}, {"speedPercent", 100}};
+        RecordedEvent ev1; ev1.type = E::MouseMove; ev1.x = 100; ev1.y = 200; ev1.delayMs = 0;
+        RecordedEvent ev2; ev2.type = E::MouseDown; ev2.x = 100; ev2.y = 200; ev2.button = MouseButton::Left; ev2.delayMs = 50;
+        RecordedEvent ev3; ev3.type = E::MouseUp;   ev3.x = 100; ev3.y = 200; ev3.button = MouseButton::Left; ev3.delayMs = 20;
+        RecordedEvent ev4; ev4.type = E::KeyDown;   ev4.keyName = "A"; ev4.delayMs = 10;
+        rec.recordedEvents = {ev1, ev2, ev3, ev4};
+        const auto expanded = record::expand(rec);
+        CHECK(expanded.size() == 7); // Move, Delay(50), MouseDown, Delay(20), MouseUp, Delay(10), KeyDown
+        CHECK(expanded.first().type == A::MouseMove && expanded.first().params.value("x").toInt() == 100);
+        CHECK(expanded.at(1).type == A::Delay && expanded.at(1).delayMs == 50);
+        CHECK(expanded.last().type == A::KeyDown && expanded.last().params.value("key").toString() == "A");
+        CHECK(expanded.last().delayMs == 250);
+    }
     std::cout << checks << " checks, " << failed << " failures." << std::endl;
     if (failed) return 1;
     return 0;

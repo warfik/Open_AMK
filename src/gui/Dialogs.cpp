@@ -501,8 +501,9 @@ void ActionEditor::parameters() {
             {"foreground","#17283d"},{"background","#ffffff"},{"title","OpenAMK"},
             {"x","12"},{"y","12"},{"width",parentForm?"400":"140"},{"height",parentForm?"240":"28"},
             {"format","yyyy-MM-dd HH:mm:ss"},{"name","items"},{"db","db"},{"column","0"},{"sheet","Sheet1"},
-            {"book","book"},{"index","0"},{"row","1"},{"col","1"},{"array","keys"},{"timeoutMs","5000"},
-            {"length","1"},{"sql","SELECT 1"},{"prompt","Input"},{"key","key"}};
+            {"book","book"},{"index","0"},{"row","1"},{"col","1"},{"array","keys"},{"timeoutMs",type==A::HttpGet?"15000":"5000"},
+            {"length","1"},{"sql","SELECT 1"},{"prompt","Input"},{"key","key"},
+            {"url","https://example.com"},{"items","Option 1;Option 2;Option 3"},{"paths","script1.oamk;script2.oamk"}};
         const QMap<QString,QString> captions={
             {"year",T("Year (blank for now)","Год (пусто — сейчас)","Jahr (leer für jetzt)")},
             {"month",T("Month","Месяц","Monat")},{"day",T("Day","День","Tag")},
@@ -520,6 +521,9 @@ void ActionEditor::parameters() {
             {"sheet",T("Sheet","Лист","Blatt")},{"book",T("Workbook","Книга","Arbeitsmappe")},
             {"array",T("Array","Массив","Array")},{"key",T("Key","Ключ","Schlüssel")},
             {"prompt",T("Prompt","Вопрос","Frage")},{"length",length},{"search",T("Find","Найти","Suchen")},
+            {"url","URL"},{"items",T("Items (A;B;C or JSON)","Элементы (A;B;C или JSON)","Einträge (A;B;C oder JSON)")},
+            {"paths",T("Script paths (a.oamk;b.oamk)","Пути к сценариям (a.oamk;b.oamk)","Skriptpfade (a.oamk;b.oamk)")},
+            {"argument",T("Argument","Аргумент","Argument")},
             {"timeoutMs",L("dlg.search_pic.timeout")}};
         for(auto k:schema.split(' ')) {
             if(k=="var")variable(type==A::CreateEdit?"input":"result");
@@ -567,7 +571,7 @@ void ActionEditor::parameters() {
             else if(k=="descending")check(k,T("Descending","По убыванию","Absteigend"));
             else if(k=="numeric")check(k,T("Numeric","Как числа","Numerisch"));
             else if(k=="overwrite")check(k,T("Overwrite file","Заменить существующий файл","Datei überschreiben"));
-            else form->addRow(captions.value(k,k),field(k,initial.value(k),k=="value" || k=="sheet" || k=="year" || (k=="title" && type==A::MessageBoxEx)?Input::Text:Input::Required));
+            else form->addRow(captions.value(k,k),field(k,initial.value(k),k=="value" || k=="sheet" || k=="year" || k=="argument" || (k=="title" && (type==A::MessageBoxEx || type==A::ConfirmBox || type==A::InputBox || type==A::InputBoxMultiLine || type==A::InputNumber || type==A::SelectList))?Input::Text:Input::Required));
         }
         if(type==A::XLS_Save)form->addRow(new QLabel(T("Values only. Save to a new .xlsx file.","Только значения. Сохраните в новый файл .xlsx.","Nur Werte. Neue .xlsx-Datei verwenden.")));
     };

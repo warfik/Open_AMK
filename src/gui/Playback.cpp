@@ -927,10 +927,12 @@ void MainWindow::syncState() {
 
     for (auto* a : mutating) a->setEnabled(!isBusy);
     for (auto* a : selectionOnly) a->setEnabled(!isBusy && hasSel);
-    if (exportRecord) {
+    if (exportRecord || expandRecord) {
         const auto rows = table->selectionModel()->selectedRows();
-        exportRecord->setEnabled(!isBusy && rows.size()==1 && rows.first().row()<script.actions.size() &&
-                                 script.actions.at(rows.first().row()).type==A::PlayRecord);
+        const bool isRecRow = !isBusy && rows.size()==1 && rows.first().row()<script.actions.size() &&
+                              script.actions.at(rows.first().row()).type==A::PlayRecord;
+        if (exportRecord) exportRecord->setEnabled(isRecRow);
+        if (expandRecord) expandRecord->setEnabled(isRecRow);
     }
     if (undo) undo->setEnabled(!isBusy && history.canUndo());
     if (redo) redo->setEnabled(!isBusy && history.canRedo());

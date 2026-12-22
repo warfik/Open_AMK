@@ -2,6 +2,7 @@
 #include <QCloseEvent>
 #include "core/Types.hpp"
 #include <QDialog>
+#include <QInputDialog>
 #include <QMessageBox>
 #include <QTimer>
 #include <QKeyEvent>
@@ -76,6 +77,39 @@ inline std::optional<QVariantMap> showScriptForm(QWidget* parent,const QVariantM
         if(timeout>0)QTimer::singleShot(timeout,&box,[&]{expired=true;box.done(0);});
         box.exec();
         return QVariantMap{{"button",expired?0:ids.value(box.clickedButton(),2)}};
+    }
+    const QString dialogKind=spec.value("dialogKind").toString();
+    if(!dialogKind.isEmpty()){
+        const QString title=spec.value("title").toString().isEmpty()?QStringLiteral("OpenAMK"):spec.value("title").toString();
+        const QString prompt=spec.value("prompt").toString();
+        if(dialogKind=="confirm"){
+            const auto ans=QMessageBox::question(parent,title,prompt,QMessageBox::Yes|QMessageBox::No,QMessageBox::Yes);
+            return QVariantMap{{"accepted",true},{"value",ans==QMessageBox::Yes?QStringLiteral("1"):QStringLiteral("0")}};
+        }
+        if(dialogKind=="input"){
+            bool ok=false;
+            const QString txt=QInputDialog::getText(parent,title,prompt,QLineEdit::Normal,spec.value("value").toString(),&ok);
+            return QVariantMap{{"accepted",ok},{"value",txt}};
+        }
+        if(dialogKind=="multiline"){
+            bool ok=false;
+            const QString txt=QInputDialog::getMultiLineText(parent,title,prompt,spec.value("value").toString(),&ok);
+            return QVariantMap{{"accepted",ok},{"value",txt}};
+        }
+        if(dialogKind=="number"){
+            bool ok=false;
+            const double init=spec.value("value").toString().toDouble();
+            const double val=QInputDialog::getDouble(parent,title,prompt,init,-1e12,1e12,4,&ok);
+            return QVariantMap{{"accepted",ok},{"value",QString::number(val,'g',15)}};
+        }
+        if(dialogKind=="select"){
+            const QStringList items=spec.value("items").toStringList();
+            int idx=items.indexOf(spec.value("value").toString());
+            if(idx<0) idx=0;
+            bool ok=false;
+            const QString chosen=QInputDialog::getItem(parent,title,prompt,items,idx,false,&ok);
+            return QVariantMap{{"accepted",ok},{"value",chosen}};
+        }
     }
     ScriptDialog dialog(parent);
     dialog.setWindowTitle("OpenAMK — "+spec.value("title").toString());
