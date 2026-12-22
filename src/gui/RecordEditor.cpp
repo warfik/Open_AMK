@@ -34,10 +34,10 @@ public:
         if (!idx.isValid()) return {};
         const auto& line = lines.at(idx.row());
         if (role == Qt::ForegroundRole) {
-            if (line.startsWith("Delay")) return QColor("#687990");
-            if (line.startsWith("Mouse Position")) return QColor("#107248");
-            if (line.startsWith("Keyboard")) return QColor("#1c57b9");
-            return QColor("#c0344d");
+            if (line.startsWith("Delay")) return QColor("#47586e");
+            if (line.startsWith("Mouse Position")) return QColor("#0d623d");
+            if (line.startsWith("Keyboard")) return QColor("#17499e");
+            return QColor("#a32138");
         }
         if (role != Qt::DisplayRole) return {};
         if (!idx.column()) return idx.row()+1;

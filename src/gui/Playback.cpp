@@ -94,7 +94,8 @@ public:
         setPlaceholderText(T("Click here to record keys", "Нажмите здесь для записи клавиш",
                              "Hier klicken, um Tasten aufzunehmen"));
         setMinimumWidth(fontMetrics().horizontalAdvance(placeholderText()) + 24);
-        setStyleSheet("QLineEdit {border:1px solid #cbd5e1;} QLineEdit:focus {border:2px solid #be123c;}");
+        setStyleSheet("QLineEdit {background:#ffffff; color:#17283d; border:1px solid #9eb2cc; border-radius:3px; padding:1px 5px;}"
+                      "QLineEdit:focus {background:#ffffff; color:#17283d; border:2px solid #be123c;}");
     }
 };
 
@@ -904,7 +905,7 @@ void MainWindow::refresh(int focusRow) {
         if(node.last>i)stepItem->setData(Qt::UserRole,collapsed.contains(a.id));
         stepItem->setToolTip(a.comment);
         if (a.breakpoint) {
-            stepItem->setForeground(QColor(QStringLiteral("#c62828")));
+            stepItem->setForeground(QColor(QStringLiteral("#a61b1b")));
             stepItem->setText("● "+stepItem->text());
         }
         const int depth = node.depth;
@@ -923,10 +924,15 @@ void MainWindow::refresh(int focusRow) {
         delayItem->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
 
         if (!a.enabled) {
-            const QColor muted(QStringLiteral("#9aa3af"));
-            stepItem->setForeground(muted);
-            descItem->setForeground(muted);
-            delayItem->setForeground(muted);
+            const QColor muted(QStringLiteral("#4d5f75"));
+            const QColor disabledRowBg(QStringLiteral("#f2f5fa"));
+            QFont f = stepItem->font();
+            f.setItalic(true);
+            for (auto* cell : {stepItem, descItem, delayItem}) {
+                cell->setForeground(muted);
+                cell->setBackground(disabledRowBg);
+                cell->setFont(f);
+            }
         }
 
         table->setItem(i, 0, stepItem);
@@ -1004,7 +1010,7 @@ void MainWindow::syncState() {
 
     if (stats) {
         const bool simulate = dry->isChecked();
-        stats->setStyleSheet(simulate ? QString() : QStringLiteral("color:#b91c1c; font-weight:600;"));
+        stats->setStyleSheet(simulate ? QString() : QStringLiteral("color:#a61b1b; font-weight:600;"));
         stats->setText(QStringLiteral("%1 · %2 · %3 %4")
                            .arg(simulate ? T("Simulation", "Симуляция", "Simulation")
                                          : T("Live input", "Реальный ввод", "Echte Eingabe"), native.backendName)
@@ -1479,11 +1485,16 @@ void MainWindow::showFloatingStopPill(const QString& labelText, bool forRecordin
     pill->setAttribute(Qt::WA_ShowWithoutActivating);
     auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), pill);
     connect(escape, &QShortcut::activated, this, [this] { stop(); });
+    pill->setObjectName(QStringLiteral("stopPill"));
     pill->setStyleSheet(
-        "QWidget{background:#ffffff;border:1px solid #2563eb;border-radius:4px;}"
-        "QLabel{border:none;color:#17283d;font-weight:600;padding:0 3px;}"
-        "QPushButton{border:1px solid #cbd5e1;border-radius:3px;padding:2px 8px;background:#f8fafc;font-weight:600;}"
-        "QPushButton:hover{background:#fee2e2;border-color:#ef4444;color:#991b1b;}");
+        "QWidget#stopPill{background:#ffffff;border:1px solid #2563eb;border-radius:4px;}"
+        "QLabel{background:transparent;border:none;color:#142538;font-weight:600;padding:0 3px;}"
+        "QPushButton{border:1px solid #9eb2cc;border-radius:3px;padding:2px 8px;background:#f5f8fd;color:#142538;font-weight:600;}"
+        "QPushButton:hover{background:#fee2e2;border-color:#dc2626;color:#881313;}"
+        "QPushButton:pressed{background:#fecaca;border-color:#b91c1c;color:#7f1d1d;}"
+        "QToolButton{border:1px solid #9eb2cc;border-radius:3px;padding:2px 5px;background:#f5f8fd;color:#142538;font-weight:600;}"
+        "QToolButton:hover{background:#e3eeff;border-color:#2463cc;color:#0f2847;}"
+        "QToolButton:pressed{background:#cfe2ff;border-color:#1c4ea8;color:#0d2340;}");
     auto* hl = new QHBoxLayout(pill);
     hl->setContentsMargins(6, 3, 6, 3);
     hl->setSpacing(4);

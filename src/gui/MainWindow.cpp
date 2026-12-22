@@ -519,7 +519,7 @@ void MainWindow::buildUi() {
                     auto argsList=it.value().second.split(' ');
                     const bool out=argsList.removeAll("var")>0;
                     signature->setText((out?QString("Set <u>ReturnValue</u> = "):QString("Call "))+it.key()+
-                        "(<span style='color:#b62626'><u>"+argsList.join("</u>, <u>")+"</u></span>)");
+                        "(<span style='color:#a61b1b'><u>"+argsList.join("</u>, <u>")+"</u></span>)");
                 };
                 connect(choice,&QComboBox::currentTextChanged,&box,updateSignature);
                 connect(buttons,&QDialogButtonBox::accepted,&box,&QDialog::accept);
@@ -620,6 +620,15 @@ void MainWindow::buildUi() {
 
     table = new QTableWidget(0, 3);
     table->setObjectName("steps");
+    {
+        // Keep StepDelegate's right-margin selection fill aligned with QTableView#steps QSS.
+        QPalette tp = table->palette();
+        tp.setColor(QPalette::Active, QPalette::Highlight, QColor("#cfe2ff"));
+        tp.setColor(QPalette::Active, QPalette::HighlightedText, QColor("#0f2e66"));
+        tp.setColor(QPalette::Inactive, QPalette::Highlight, QColor("#dbe8fa"));
+        tp.setColor(QPalette::Inactive, QPalette::HighlightedText, QColor("#17283d"));
+        table->setPalette(tp);
+    }
     auto* outlineDelegate=new StepDelegate(table);
     table->setItemDelegateForColumn(0,outlineDelegate);
     outlineDelegate->toggle=[this](int row){
@@ -722,7 +731,12 @@ void MainWindow::buildUi() {
     auto* viewLog = new QToolButton;
     viewLog->setObjectName("foldBtn");
     viewLog->setText(T("View Execution Log", "Журнал выполнения", "Ausführungsprotokoll"));
-    viewLog->setStyleSheet("font-weight:normal;text-decoration:underline;color:#475c77;");
+    viewLog->setStyleSheet(
+        "QToolButton { background:transparent; border:1px solid transparent; padding:0px 3px;"
+        " font-weight:normal; text-decoration:underline; color:#184587; }"
+        "QToolButton:hover { background:#dce8f8; border-color:#9db9e2; color:#0f2e66; }"
+        "QToolButton:pressed { background:#c7dcf8; border-color:#7aa2d8; color:#0d2340; }"
+        "QToolButton:disabled { color:#4d5f75; }");
     connect(viewLog, &QToolButton::clicked, this, [this] { details->setVisible(details->isHidden()); });
     right->addWidget(optHeader);
 
