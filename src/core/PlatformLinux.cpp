@@ -1,4 +1,4 @@
-#if defined(__linux__)
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
 
 #include "core/Platform.hpp"
 #include "core/PollingMouseRecorder.hpp"
@@ -588,4 +588,4 @@ PlatformBackend createNativePlatform() {
 
 } // namespace openamk
 
-#endif // __linux__
+#endif // Linux / BSD X11

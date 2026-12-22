@@ -1,5 +1,5 @@
-п»ї#ifndef AppVersion
-  #define AppVersion "1.3.3"
+#ifndef AppVersion
+  #define AppVersion "1.4.0"
 #endif
 
 [Setup]
@@ -29,13 +29,13 @@ Name: "de"; MessagesFile: "compiler:Languages\German.isl"
 
 [CustomMessages]
 en.EditScripts=Open .oamk scripts in the OpenAMK editor
-ru.EditScripts=РћС‚РєСЂС‹РІР°С‚СЊ СЃС†РµРЅР°СЂРёРё .oamk РІ СЂРµРґР°РєС‚РѕСЂРµ OpenAMK
-de.EditScripts=.oamk-Skripte im OpenAMK-Editor Г¶ffnen
+ru.EditScripts=Открывать сценарии .oamk в редакторе OpenAMK
+de.EditScripts=.oamk-Skripte im OpenAMK-Editor offnen
 en.ScriptName=OpenAMK script
-ru.ScriptName=РЎС†РµРЅР°СЂРёР№ OpenAMK
+ru.ScriptName=Сценарий OpenAMK
 de.ScriptName=OpenAMK-Skript
 en.Examples=Sample scripts
-ru.Examples=РџСЂРёРјРµСЂС‹ СЃС†РµРЅР°СЂРёРµРІ
+ru.Examples=Примеры сценариев
 de.Examples=Beispielskripte
 
 [Tasks]

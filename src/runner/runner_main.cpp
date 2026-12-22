@@ -72,7 +72,7 @@ int main(int argc, char* argv[]) {
     // Compiled standalone executables (no positional .oamk arg) run LIVE by default
     // unless --dry-run is explicitly specified; external CLI scripts default to dry-run.
     const bool defaultLive = !hasPositional && !cliDry;
-#if defined(Q_OS_LINUX)
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
     const bool hasDisplay = qEnvironmentVariableIsSet("DISPLAY") || qEnvironmentVariableIsSet("QT_QPA_PLATFORM");
 #else
     const bool hasDisplay = true;

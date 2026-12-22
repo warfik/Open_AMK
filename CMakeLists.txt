@@ -16,7 +16,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(OpenAMK
-    VERSION 1.3.3
+    VERSION 1.4.0
     DESCRIPTION "Clean-Room Cross-Platform Mouse & Keyboard Automation Suite"
     LANGUAGES CXX
 )
@@ -38,6 +38,7 @@ option(OPENAMK_DEPLOY_QT "Run windeployqt automatically after Windows build" ON)
 
 # --- Qt 6 Discovery ---
 find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets Sql Xml Network)
+find_package(Qt6 QUIET COMPONENTS CorePrivate)
 
 # Qt 6.8.3's FindWrapOpenGL.cmake adds -framework AGL on macOS, which fails to
 # link with Xcode 26 / macOS 26 SDK where AGL.framework was removed (QTBUG-137687).
@@ -134,10 +135,10 @@ elseif(UNIX)
     find_package(Threads REQUIRED)
     find_package(X11 REQUIRED)
     if(NOT X11_XTest_FOUND AND NOT TARGET X11::Xtst)
-        message(FATAL_ERROR "libXtst not found! Install it (e.g. sudo apt install libxtst-dev).")
+        message(FATAL_ERROR "libXtst not found! Install it (e.g. sudo apt install libxtst-dev / pkg install libXtst).")
     endif()
-    find_path(XCB_INCLUDE_DIR NAMES xcb/xcb.h REQUIRED)
-    find_library(XCB_LIBRARY NAMES xcb REQUIRED)
+    find_path(XCB_INCLUDE_DIR NAMES xcb/xcb.h HINTS /usr/local/include /usr/X11R6/include REQUIRED)
+    find_library(XCB_LIBRARY NAMES xcb HINTS /usr/local/lib /usr/X11R6/lib REQUIRED)
     target_include_directories(openamk_core PUBLIC ${X11_INCLUDE_DIR} ${XCB_INCLUDE_DIR})
     if(TARGET X11::Xtst)
         set(OPENAMK_XTST_LIB X11::Xtst)
@@ -150,6 +151,9 @@ elseif(UNIX)
         ${XCB_LIBRARY}
         Threads::Threads
     )
+    if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+        target_link_libraries(openamk_core PUBLIC util)
+    endif()
     if(X11_Xfixes_FOUND)
         target_link_libraries(openamk_core PUBLIC ${X11_Xfixes_LIB})
         target_compile_definitions(openamk_core PRIVATE OPENAMK_HAVE_XFIXES=1)
@@ -157,7 +161,11 @@ elseif(UNIX)
 endif()
 
 if(NOT MSVC)
-    target_compile_options(openamk_core PUBLIC -Wall -Wextra -Wpedantic)
+    if(CMAKE_CXX_COMPILER MATCHES "(^|/|-)l\\+\\+$|lcc")
+        target_compile_options(openamk_core PUBLIC -Wall -Wextra)
+    else()
+        target_compile_options(openamk_core PUBLIC -Wall -Wextra -Wpedantic)
+    endif()
 endif()
 
 # ============================================================================
@@ -318,10 +326,19 @@ set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Cross-Platform Mouse and Keyboard Automation Suite")
 set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
 
-if(UNIX AND NOT APPLE)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(CPACK_GENERATOR "DEB;TGZ")
     set(CPACK_DEBIAN_PACKAGE_MAINTAINER "OpenAMK Maintainers")
     set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6widgets6, libqt6sql6, libqt6sql6-sqlite, libqt6xml6, qt6-qpa-plugins, libx11-6, libxtst6, libxcb1")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "arm64")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^e2k")
+        set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "e2k")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
+        set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "amd64")
+    endif()
+elseif(UNIX AND NOT APPLE)
+    set(CPACK_GENERATOR "TGZ")
 elseif(APPLE)
     set(CPACK_GENERATOR "DragNDrop")
 elseif(WIN32)

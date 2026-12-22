@@ -21,14 +21,25 @@
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
 #include <string>
-#include <sys/uio.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/uio.h>
+#elif defined(__FreeBSD__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
+#include <sys/ptrace.h>
+#include <sys/wait.h>
+#include <libutil.h>
+#endif
 // Include X11 headers last so Xlib macros (None, Bool, Status, KeyPress) do not collide with Qt.
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -74,11 +85,36 @@ QString getCpuId() {
             .arg(static_cast<quint32>(edx), 8, 16, QChar('0'))
             .toUpper();
     }
+#elif defined(__e2k__)
+    QString e2kModel;
+#if defined(__iset__)
+    e2kModel = QStringLiteral("E2K-V%1").arg(__iset__);
+#else
+    e2kModel = QStringLiteral("E2K");
+#endif
+#if defined(__linux__)
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    std::string line;
+    while (std::getline(cpuinfo, line)) {
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const QString key = QString::fromUtf8(line.substr(0, colon).c_str()).trimmed().toLower();
+        const QString val = QString::fromUtf8(line.substr(colon + 1).c_str()).trimmed();
+        if ((key == QStringLiteral("model name") || key == QStringLiteral("cpu_arch")) && !val.isEmpty()) {
+            e2kModel = val.simplified().replace(QLatin1Char(' '), QLatin1Char('_')).toUpper();
+            break;
+        }
+    }
+#endif
+    const QByteArray e2kId = QSysInfo::machineUniqueId();
+    return QStringLiteral("%1-%2").arg(
+        e2kModel,
+        e2kId.isEmpty() ? QStringLiteral("ELBRUS00") : QString::fromLatin1(e2kId.left(16)).toUpper());
 #endif
     const QByteArray id = QSysInfo::machineUniqueId();
     return QStringLiteral("%1-%2")
-        .arg(QSysInfo::currentCpuArchitecture(),
-             id.isEmpty() ? QStringLiteral("00000000") : QString::fromLatin1(id.left(16)));
+        .arg(QSysInfo::currentCpuArchitecture().toUpper(),
+             id.isEmpty() ? QStringLiteral("00000000") : QString::fromLatin1(id.left(16)).toUpper());
 }
 
 #if defined(_WIN32)
@@ -248,7 +284,7 @@ std::optional<QString> windowTitleFromPoint(int x, int y, QString* errorOut) {
     return QString::number(reinterpret_cast<quintptr>(hwnd));
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
 
 namespace {
 
@@ -273,13 +309,18 @@ struct XDisplayGuard {
     XDisplayGuard& operator=(const XDisplayGuard&) = delete;
 };
 
-bool readLinuxMemory(pid_t pid, uint64_t address, void* dst, size_t len, QString* errorOut) {
+#if defined(__linux__)
+bool readPosixMemory(pid_t pid, uint64_t address, void* dst, size_t len, QString* errorOut) {
+    if (pid == ::getpid()) {
+        std::memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), len);
+        return true;
+    }
     iovec local{dst, len};
     iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(address)), len};
     const ssize_t n = ::process_vm_readv(pid, &local, 1, &remote, 1, 0);
     if (n == static_cast<ssize_t>(len)) return true;
     const int err = errno;
-    if (err == ENOSYS) {
+    if (err == ENOSYS || err == EPERM) {
         const QByteArray memPath = QStringLiteral("/proc/%1/mem").arg(pid).toUtf8();
         const int fd = ::open(memPath.constData(), O_RDONLY);
         if (fd >= 0) {
@@ -295,13 +336,17 @@ bool readLinuxMemory(pid_t pid, uint64_t address, void* dst, size_t len, QString
     return false;
 }
 
-bool writeLinuxMemory(pid_t pid, uint64_t address, const void* src, size_t len, QString* errorOut) {
+bool writePosixMemory(pid_t pid, uint64_t address, const void* src, size_t len, QString* errorOut) {
+    if (pid == ::getpid()) {
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), src, len);
+        return true;
+    }
     iovec local{const_cast<void*>(src), len};
     iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(address)), len};
     const ssize_t n = ::process_vm_writev(pid, &local, 1, &remote, 1, 0);
     if (n == static_cast<ssize_t>(len)) return true;
     const int err = errno;
-    if (err == ENOSYS) {
+    if (err == ENOSYS || err == EPERM) {
         const QByteArray memPath = QStringLiteral("/proc/%1/mem").arg(pid).toUtf8();
         const int fd = ::open(memPath.constData(), O_RDWR);
         if (fd >= 0) {
@@ -316,6 +361,64 @@ bool writeLinuxMemory(pid_t pid, uint64_t address, const void* src, size_t len, 
     if (errorOut) *errorOut = QStringLiteral("process_vm_writev failed: %1").arg(QString::fromLocal8Bit(std::strerror(err)));
     return false;
 }
+#elif defined(__FreeBSD__)
+bool freebsdPtraceIo(pid_t pid, int op, uint64_t address, void* buf, size_t len, QString* errorOut) {
+    if (::ptrace(PT_ATTACH, pid, nullptr, 0) != 0) {
+        if (errorOut) *errorOut = QStringLiteral("ptrace(PT_ATTACH) failed: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
+        return false;
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    ptrace_io_desc io{};
+    io.piod_op = op;
+    io.piod_offs = reinterpret_cast<void*>(static_cast<uintptr_t>(address));
+    io.piod_addr = buf;
+    io.piod_len = len;
+    const int rc = ::ptrace(PT_IO, pid, reinterpret_cast<caddr_t>(&io), 0);
+    const int ioErr = errno;
+    ::ptrace(PT_DETACH, pid, reinterpret_cast<caddr_t>(1), 0);
+    if (rc != 0 || io.piod_len != len) {
+        if (errorOut) *errorOut = QStringLiteral("ptrace(PT_IO) failed: %1").arg(QString::fromLocal8Bit(std::strerror(ioErr)));
+        return false;
+    }
+    return true;
+}
+
+bool readPosixMemory(pid_t pid, uint64_t address, void* dst, size_t len, QString* errorOut) {
+    if (pid == ::getpid()) {
+        std::memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), len);
+        return true;
+    }
+    return freebsdPtraceIo(pid, PIOD_READ_D, address, dst, len, errorOut);
+}
+
+bool writePosixMemory(pid_t pid, uint64_t address, const void* src, size_t len, QString* errorOut) {
+    if (pid == ::getpid()) {
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), src, len);
+        return true;
+    }
+    std::vector<uint8_t> tmp(static_cast<const uint8_t*>(src), static_cast<const uint8_t*>(src) + len);
+    return freebsdPtraceIo(pid, PIOD_WRITE_D, address, tmp.data(), len, errorOut);
+}
+#else
+bool readPosixMemory(pid_t pid, uint64_t address, void* dst, size_t len, QString* errorOut) {
+    if (pid == ::getpid()) {
+        std::memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), len);
+        return true;
+    }
+    if (errorOut) *errorOut = QStringLiteral("External process memory access is not supported on this BSD variant");
+    return false;
+}
+
+bool writePosixMemory(pid_t pid, uint64_t address, const void* src, size_t len, QString* errorOut) {
+    if (pid == ::getpid()) {
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), src, len);
+        return true;
+    }
+    if (errorOut) *errorOut = QStringLiteral("External process memory access is not supported on this BSD variant");
+    return false;
+}
+#endif
 
 QString readX11WindowTitle(Display* dpy, Window w) {
     Atom utf8 = XInternAtom(dpy, "UTF8_STRING", False);
@@ -412,6 +515,7 @@ uint64_t openProcessByNameOrPid(const QString& nameOrPid, QString* errorOut) {
     if (isPid && pidVal > 0) {
         pid = static_cast<pid_t>(pidVal);
     } else {
+#if defined(__linux__)
         QDir procDir(QStringLiteral("/proc"));
         const QStringList entries = procDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
         for (const QString& entry : entries) {
@@ -433,6 +537,19 @@ uint64_t openProcessByNameOrPid(const QString& nameOrPid, QString* errorOut) {
                 break;
             }
         }
+#elif defined(__FreeBSD__)
+        int cnt = 0;
+        if (kinfo_proc* procs = ::kinfo_getallproc(&cnt)) {
+            for (int i = 0; i < cnt; ++i) {
+                const QString comm = QString::fromUtf8(procs[i].ki_comm).trimmed();
+                if (comm.compare(target, Qt::CaseInsensitive) == 0) {
+                    pid = procs[i].ki_pid;
+                    break;
+                }
+            }
+            std::free(procs);
+        }
+#endif
         if (pid <= 0) {
             if (errorOut) *errorOut = QStringLiteral("Process not found: %1").arg(target);
             return 0;
@@ -452,12 +569,13 @@ std::optional<uint64_t> getModuleBaseAddress(uint64_t handle, const QString& mod
         if (errorOut) *errorOut = QStringLiteral("Invalid process handle");
         return std::nullopt;
     }
+    const QString target = moduleName.trimmed();
+#if defined(__linux__)
     std::ifstream maps(QStringLiteral("/proc/%1/maps").arg(handle).toStdString());
     if (!maps.is_open()) {
         if (errorOut) *errorOut = QStringLiteral("Cannot open /proc/%1/maps").arg(handle);
         return std::nullopt;
     }
-    const QString target = moduleName.trimmed();
     std::string rawLine;
     while (std::getline(maps, rawLine)) {
         const QString line = QString::fromUtf8(rawLine.c_str(), static_cast<qsizetype>(rawLine.size())).trimmed();
@@ -477,6 +595,35 @@ std::optional<uint64_t> getModuleBaseAddress(uint64_t handle, const QString& mod
             return static_cast<uint64_t>(startAddr);
         }
     }
+#elif defined(__FreeBSD__)
+    int cnt = 0;
+    if (kinfo_vmentry* vms = ::kinfo_getvmmap(static_cast<pid_t>(handle), &cnt)) {
+        std::optional<uint64_t> found;
+        for (int i = 0; i < cnt; ++i) {
+            const QString mapPath = QString::fromUtf8(vms[i].kve_path).trimmed();
+            const QString baseName = mapPath.isEmpty() ? QString() : QFileInfo(mapPath).fileName();
+            if (target.isEmpty()) {
+                if (!mapPath.isEmpty() || (vms[i].kve_protection & KVME_PROTECTION_EXECUTE)) {
+                    found = static_cast<uint64_t>(vms[i].kve_start);
+                    break;
+                }
+            } else if (!mapPath.isEmpty() &&
+                       (baseName.compare(target, Qt::CaseInsensitive) == 0 ||
+                        mapPath.compare(target, Qt::CaseInsensitive) == 0)) {
+                found = static_cast<uint64_t>(vms[i].kve_start);
+                break;
+            }
+        }
+        std::free(vms);
+        if (found) return found;
+    }
+#endif
+    if (static_cast<pid_t>(handle) == ::getpid() && target.isEmpty()) {
+        Dl_info dli{};
+        if (::dladdr(reinterpret_cast<const void*>(&openProcessByNameOrPid), &dli) != 0 && dli.dli_fbase) {
+            return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dli.dli_fbase));
+        }
+    }
     if (errorOut) *errorOut = QStringLiteral("Module not found: %1").arg(target);
     return std::nullopt;
 }
@@ -487,7 +634,7 @@ std::optional<int32_t> readProcessInt(uint64_t handle, uint64_t address, QString
         return std::nullopt;
     }
     int32_t value = 0;
-    if (!readLinuxMemory(static_cast<pid_t>(handle), address, &value, sizeof(value), errorOut))
+    if (!readPosixMemory(static_cast<pid_t>(handle), address, &value, sizeof(value), errorOut))
         return std::nullopt;
     return value;
 }
@@ -498,7 +645,7 @@ std::optional<uint8_t> readProcessByte(uint64_t handle, uint64_t address, QStrin
         return std::nullopt;
     }
     uint8_t value = 0;
-    if (!readLinuxMemory(static_cast<pid_t>(handle), address, &value, sizeof(value), errorOut))
+    if (!readPosixMemory(static_cast<pid_t>(handle), address, &value, sizeof(value), errorOut))
         return std::nullopt;
     return value;
 }
@@ -508,7 +655,7 @@ bool writeProcessInt(uint64_t handle, uint64_t address, int32_t value, QString* 
         if (errorOut) *errorOut = QStringLiteral("Invalid process handle");
         return false;
     }
-    return writeLinuxMemory(static_cast<pid_t>(handle), address, &value, sizeof(value), errorOut);
+    return writePosixMemory(static_cast<pid_t>(handle), address, &value, sizeof(value), errorOut);
 }
 
 bool writeProcessByte(uint64_t handle, uint64_t address, uint8_t value, QString* errorOut) {
@@ -516,7 +663,7 @@ bool writeProcessByte(uint64_t handle, uint64_t address, uint8_t value, QString*
         if (errorOut) *errorOut = QStringLiteral("Invalid process handle");
         return false;
     }
-    return writeLinuxMemory(static_cast<pid_t>(handle), address, &value, sizeof(value), errorOut);
+    return writePosixMemory(static_cast<pid_t>(handle), address, &value, sizeof(value), errorOut);
 }
 
 std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t wParam, int64_t lParam, QString* errorOut) {

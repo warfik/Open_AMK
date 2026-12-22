@@ -18,6 +18,9 @@ Pre-built packages from the latest GitHub Release ([all releases](https://github
 | **Linux (x86_64)** | [DEB package](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.deb) · [TAR.GZ archive](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.tar.gz) |
 | **macOS Apple Silicon (arm64)** | [DMG installer](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-arm64.dmg) |
 | **macOS Intel (x86_64)** | [DMG installer](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-x86_64.dmg) |
+| **Linux ARM64 (Raspberry Pi 4/5, Ubuntu)** | [DEB](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-arm64.deb) · [TAR.GZ](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-arm64.tar.gz) |
+| **Linux Elbrus (e2k)** | [DEB](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-e2k.deb) · [TAR.GZ](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-e2k.tar.gz) |
+| **FreeBSD (x86_64)** | [TAR.GZ](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-FreeBSD-x86_64.tar.gz) |
 
 [GitHub Actions](https://github.com/warfik/Open_AMK/actions) · [Clean-Room Specification](docs/clean-room-spec.md) · [Compatibility Matrix (RU)](docs/parity-ru.md) · [Smart Click Guide (RU)](docs/smart-click-ru.md) · [MIT License](LICENSE)
 

@@ -24,7 +24,6 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
             if git ls-remote --tags "https://github.com/${{ github.repository }}.git" "refs/tags/v*" | awk '{print $1}' | grep -qx "${{ github.sha }}"; then
-              echo "Release tag already exists on ${{ github.sha }}; skipping duplicate branch build."
               echo "should_build=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -42,6 +41,8 @@ jobs:
             target: Windows-x64
           - os: ubuntu-24.04
             target: Linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: Linux-arm64
           - os: macos-15-intel
             target: macOS
     runs-on: ${{ matrix.os }}
@@ -56,7 +57,6 @@ jobs:
           if [[ -d /Applications/Xcode_16.4.app ]]; then
             sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
           fi
-          xcodebuild -version
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -88,20 +88,19 @@ jobs:
         run: |
           set -o pipefail
           bash scripts/build_linux.sh --package 2>&1 | tee "$RUNNER_TEMP/build.log"
+          file build/linux-release/open_amk
           mkdir release
-          cp dist/*.deb release/OpenAMK-Linux-x86_64.deb
-          cp dist/*.tar.gz release/OpenAMK-Linux-x86_64.tar.gz
+          cp dist/*.deb release/OpenAMK-${{ matrix.target }}.deb
+          cp dist/*.tar.gz release/OpenAMK-${{ matrix.target }}.tar.gz
       - name: macOS build, tests and packaging (x86_64 + arm64)
         if: runner.os == 'macOS'
         run: |
           export CMAKE_PREFIX_PATH="$QT_ROOT_DIR"
           set -o pipefail
           mkdir release
-
           rm -rf dist
           bash scripts/build_macos.sh --arch=x86_64 --package 2>&1 | tee "$RUNNER_TEMP/build.log"
           cp dist/*.dmg release/OpenAMK-macOS-x86_64.dmg
-
           rm -rf dist
           bash scripts/build_macos.sh --arch=arm64 --skip-tests --package 2>&1 | tee -a "$RUNNER_TEMP/build.log"
           cp dist/*.dmg release/OpenAMK-macOS-arm64.dmg
@@ -111,7 +110,7 @@ jobs:
         run: |
           log="$RUNNER_TEMP/build.log"
           if [[ -f "$log" ]]; then
-            grep -Ei 'error:|error C[0-9]+|error LNK|CMake Error|failed|undefined reference|not found|assertion|fatal error|cannot find' "$log" | head -n 10 |
+            grep -Ei 'error:|error C[0-9]+|error LNK|CMake Error|failed|undefined reference|fatal error' "$log" | head -n 10 |
               while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
           fi
       - uses: actions/upload-artifact@v6
@@ -120,8 +119,68 @@ jobs:
           path: release/*
           if-no-files-found: error
 
+  freebsd:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build on FreeBSD 14 (x86_64)
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.3'
+          usesh: true
+          prepare: |
+            pkg install -y cmake ninja pkgconf qt6-base libX11 libXtst libxcb libXfixes mesa-libs
+          run: |
+            sh scripts/build_bsd.sh --package
+            mkdir -p release
+            cp dist/*.tar.gz release/OpenAMK-FreeBSD-x86_64.tar.gz
+            file build/bsd-release/open_amk
+      - uses: actions/upload-artifact@v6
+        with:
+          name: OpenAMK-FreeBSD-x86_64
+          path: release/*
+          if-no-files-found: error
+
+  elbrus:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build rpm2cpio cpio file dpkg-dev python3
+          sudo mkdir -p /opt/mcst && sudo chown -R "$USER" /opt/mcst /usr/local/bin
+      - name: Install MCST lcc cross-compiler and qemu-e2k
+        uses: mrognor/lcc-env-action@0.1.1
+      - name: Build e2kv5 sysroot (ALT Linux p11 Qt6 + X11)
+        run: python3 scripts/ci_setup_elbrus_sysroot.py "$RUNNER_TEMP/e2k-sysroot"
+      - name: Cross-compile OpenAMK for Elbrus (e2k)
+        run: |
+          set -o pipefail
+          bash scripts/build_elbrus.sh --sysroot="$RUNNER_TEMP/e2k-sysroot" --cc=lcc --cxx=l++ --skip-tests --package
+          mkdir release
+          cp dist/*.deb release/OpenAMK-Linux-e2k.deb
+          cp dist/*.tar.gz release/OpenAMK-Linux-e2k.tar.gz
+      - uses: actions/upload-artifact@v6
+        with:
+          name: OpenAMK-Linux-e2k
+          path: release/*
+          if-no-files-found: error
+
   publish:
-    needs: package
+    needs: [package, freebsd, elbrus]
     if: always() && needs.package.result != 'skipped' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:

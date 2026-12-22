@@ -113,6 +113,20 @@ QString expectedPlatformAssetName() {
 #else
     return QStringLiteral("OpenAMK-macOS-x86_64.dmg");
 #endif
+#elif defined(Q_OS_FREEBSD) || defined(__FreeBSD__)
+#if defined(Q_PROCESSOR_ARM_64) || defined(__aarch64__)
+    return QStringLiteral("OpenAMK-FreeBSD-arm64.tar.gz");
+#else
+    return QStringLiteral("OpenAMK-FreeBSD-x86_64.tar.gz");
+#endif
+#elif defined(Q_OS_OPENBSD) || defined(__OpenBSD__)
+    return QStringLiteral("OpenAMK-OpenBSD-x86_64.tar.gz");
+#elif defined(Q_OS_NETBSD) || defined(__NetBSD__)
+    return QStringLiteral("OpenAMK-NetBSD-x86_64.tar.gz");
+#elif defined(__e2k__)
+    return QStringLiteral("OpenAMK-Linux-e2k.deb");
+#elif defined(Q_PROCESSOR_ARM_64) || defined(__aarch64__)
+    return QStringLiteral("OpenAMK-Linux-arm64.deb");
 #else
     return QStringLiteral("OpenAMK-Linux-x86_64.deb");
 #endif
