@@ -1,31 +1,72 @@
 # OpenAMK
 
-[English](README.md) · [Deutsch](README.de.md) · [Русский](README.ru.md)
+[English](README.md) · [Русский](README.ru.md) · [Deutsch](README.de.md)
 
-OpenAMK — независимый редактор и исполнитель сценариев автоматизации мыши и клавиатуры на C++20 и Qt 6. Интерфейс переключается между русским, английским и немецким через меню «Язык» или параметр `--lang=ru|en|de`.
+**OpenAMK** — независимый (clean-room) кроссплатформенный редактор и исполнитель сценариев автоматизации мыши и клавиатуры на **C++20** и **Qt 6** (`Core`, `Gui`, `Widgets`, `Network`, `Sql`, `Xml`).
+
+Языки интерфейса: **Русский** (`ru`), **English** (`en`), **Deutsch** (`de`) — переключение на лету в меню «Язык» или через параметр `--lang=ru|en|de`.
+
+---
 
 ## Скачать
 
-[Сборка релиза](.github/workflows/build.yml) прикрепляет пакеты для тех платформ, где сборка и тесты прошли успешно. Прямые ссылки заработают после первого стабильного релиза с этими файлами.
+Готовые сборки из последнего стабильного релиза на GitHub ([все релизы](https://github.com/warfik/Open_AMK/releases) · [контрольные суммы SHA-256](https://github.com/warfik/Open_AMK/releases/latest/download/SHA256SUMS.txt)):
 
-[Windows x64 ZIP](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.zip) · [Windows x64 EXE](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.exe) · [Linux x86_64 DEB](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.deb) · [Linux x86_64 TAR.GZ](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.tar.gz) · [macOS arm64 DMG](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-arm64.dmg) · [macOS Intel DMG](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-x86_64.dmg) · [SHA-256](https://github.com/warfik/Open_AMK/releases/latest/download/SHA256SUMS.txt)
+| Платформа | Файлы для скачивания |
+|---|---|
+| **Windows 10 / 11 (x64)** | [Портативный EXE (один файл)](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.exe) · [ZIP-архив](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.zip) |
+| **Linux (x86_64)** | [DEB-пакет](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.deb) · [TAR.GZ-архив](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.tar.gz) |
+| **macOS Apple Silicon (arm64)** | [DMG-образ](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-arm64.dmg) |
+| **macOS Intel (x86_64)** | [DMG-образ](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-x86_64.dmg) |
 
-[GitHub Releases](https://github.com/warfik/Open_AMK/releases) · [GitHub Actions](https://github.com/warfik/Open_AMK/actions) · [MIT](LICENSE)
+[GitHub Actions](https://github.com/warfik/Open_AMK/actions) · [Спецификация (clean-room)](docs/clean-room-spec.md) · [Совместимость с AMaK](docs/parity-ru.md) · [Руководство по умному клику](docs/smart-click-ru.md) · [Лицензия MIT](LICENSE)
 
+---
+
+## Возможности
+
+### Мышь, клавиатура и запись действий
+- **Мышь:** левый/правый/средний и двойной клик, нажатие и отпускание кнопок, прокрутка колеса, абсолютное, относительное, случайное и плавное перемещение, перетаскивание, чтение координат курсора.
+- **Клавиатура:** одиночные клавиши и сочетания (`Ctrl`/`Alt`/`Shift`/`Win`), раздельные нажатие/отпускание, скан-коды Windows, набор текста и вставка через буфер обмена.
+- **Запись и редактор траектории:** запись мыши и клавиатуры (`Alt+F1`, плавающая кнопка «Стоп»), воспроизведение в фиксированных и относительных координатах со скоростью `10–1000%`, оптимизация траектории, цветной табличный редактор событий, импорт/экспорт `.txt` (UTF-16 LE) и команда **«Развернуть запись в шаги»** для превращения `PlayRecord` в обычные шаги сценария.
+
+### Умный клик, компьютерное зрение и изображения
+- **Поиск по шаблону:** щелчок вырезает квадрат `32 × 32`, протягивание мыши — произвольную область (удерживайте `Ctrl` для лупы); до 9 дополнительных образцов со своими порогами, прозрачный цветовой ключ, круглая маска, HiDPI-масштабирование, область поиска (ROI) и AMK-совместимое попиксельное сопоставление.
+- **Расширенный поиск целей:** поиск с **поворотом на 360°** (шаг 1°), обязательная или запрещённая **соседняя метка** в заданном радиусе, отбор **только движущихся целей** и **сопровождение цели (`trackMs`)** перед кликом, а также поиск по цвету пикселя (`GetPixelColor`, `SearchPixelColor`, `IfPixelColor`).
+- **Графика в памяти и буфер обмена:** `LoadImage`, `CreateImage`, `CopyImage`, `GetSubImage`, `SaveImage`, `GetImageWidth`/`Height`, `GetClipboardImage`/`SetClipboardImage`, `CaptureWindow` и `SaveScreenshot`.
+
+### Логика, математика и сценарии
+- **Управление потоком:** `If` / `Else` / `EndIf` (переменные, строки/RegExp, файлы, окна, картинки, пиксели), циклы `For` (по количеству или длительности) и `While`, `Switch` / `Case` / `Default`, выход и продолжение цикла, метки и переходы (`Label`/`Goto`), подпрограммы (`CallScript`), случайный выбор сценария (`PlayRandomScript`), `StopScript`, `ExitScript`.
+- **Формулы и математика:** встроенные выражения `${= ... }` и `EvalExpression`: `abs`, `round`, `floor`, `ceil`, `sqrt`, `min`, `max`, `pow`, `clamp`, тригонометрия (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`), `exp`, `log`, `log10`, `mod` и системные токены (`${CURSOR_X}`, `${SCREEN_W}`, `${ITERATION}`, `${ACTIVE_WINDOW}`, `${TIMESTAMP_MS}`).
+- **Строки, даты и хеши:** регулярные выражения (`StringRegexMatch`), форматирование (`StringFormat`), обрезка/замена/поиск/разворот, `MD5`, операции с датами (`DateTime*`, `Tomorrow`, `Yesterday`, `DayOfWeek`, `TimeSpan*`).
+
+### Данные, сеть, диалоги и автоматизация
+- **Структуры и таблицы:** массивы (`Array_*`), словари (`NamedData_*`), нативный **JSON** (`JsonGet`, `JsonSet`, `NamedData_ToJSON`/`FromJSON`), **CSV** (`CsvReadCell`/`WriteCell`), **Excel `.xlsx`** (`XLS_*`) и базы данных **SQLite / ODBC** (`Database_*`).
+- **Сеть и система:** `HttpGet` (HTTP/HTTPS с тайм-аутом и лимитом 8 МиБ), запуск команд (`RunCommand`), воспроизведение WAV (`PlaySound`), завершение процессов (`TaskKill`), буфер обмена (текст/HTML + `WaitClipboardText`), файловые команды и `FindFiles`, **COM / OLE Automation** в Windows (`CreateObject`, `OleInvoke`, `OleGet/SetProperty`).
+- **Диалоги и конструктор форм:** `MessageBox`, `MessageBoxEx`, `ConfirmBox`, `InputBox`, `InputBoxMultiLine`, `InputNumber`, `SelectList`, `InputPara`, а также конструктор модальных окон (`CreateDialog`, `CreateEdit`, `CreateButton`, `CreateStatic`, `CreatePictureBox`, обработчики событий).
+- **Управление окнами:** активация, ожидание появления/исчезновения, закрытие, сворачивание/разворачивание, изменение размера и позиции, список окон и фоновый ввод в Windows (`PostMessage`).
+
+### Встроенные инструменты, совместимость и безопасность
+- **Симуляция (Dry Run):** безопасный режим с виртуальным вводом, экраном, окнами, файлами, буфером и HTTP. В консоли внешние сценарии по умолчанию запускаются в симуляции; ключ `--frame file.png` можно повторять для офлайн-проверки по кадрам.
+- **Инструменты:** глобальные горячие клавиши (`Auto Hotkey`), планировщик задач (`Scheduled Tasks`), кликер (`Mouse Clicker`), автонажатие клавиш (`Key Presser`), переименование переменных, групповая правка задержек, пошаговый отладчик с точками останова (`Ctrl+F5` / `F9` / `F10`) и сборка автономных EXE / `.app`.
+- **Совместимость с AMK 109:** открытие, запуск, конвертация и экспорт поддержанных сценариев `.amk` в редакторе или командой `OpenAMKRunner.exe --convert copy.oamk input.amk`.
+- **Обновления:** встроенная проверка новых релизов на GitHub (**Справка → Проверить обновления…**) и **самообновление портативного EXE в Windows** с проверкой `SHA-256`.
+
+---
 
 ## Первые шаги
 
-Откройте [пример с циклом](examples/demo_variables_and_loops.oamk). Редактор запускается в обычном режиме. Включите **Симуляцию** перед запуском. В обычном режиме используйте только доверенные сценарии. Они могут менять файлы, управлять окнами и вызывать COM в Windows.
+1. Откройте [пример с циклом](examples/demo_variables_and_loops.oamk).
+2. Перед тестовым запуском включите флажок **Симуляция** на панели инструментов.
+3. В обычном режиме запускайте только доверенные сценарии — они могут управлять окнами, менять файлы, отправлять HTTP-запросы и вызывать COM-объекты в Windows.
+4. В столбце «Шаг» используйте **−** / **+** (или стрелки влево/вправо), чтобы сворачивать вложенные блоки (`6.1`, `6.2`, …). Сворачивание не отключает команды.
 
-Меню открываются справа от кнопок. Номер `6.1` обозначает первый шаг внутри шестого. В столбце «Шаг» нажмите минус для сворачивания, плюс для раскрытия или используйте стрелки влево и вправо. Сворачивание не отключает команды.
+---
 
-В «Умном клике» щелчок вырезает квадрат 32 × 32, протягивание мыши задаёт произвольную область. Удерживайте Ctrl для лупы. Зелёный указатель и рамка остаются за пределами образца. Вращение, движение и соседнюю метку сохраняйте в `.oamk`. [Руководство](docs/smart-click-ru.md) · [Совместимость](docs/parity-ru.md) · [Спецификация](docs/clean-room-spec.md).
+## Сборка из исходников
 
-Для внешних сценариев консольная программа по умолчанию использует симуляцию. Ключ `--frame file.png` можно повторять для последовательных кадров. Команда `OpenAMKRunner.exe --convert copy.oamk input.amk` преобразует поддержанные шаги AMK 109 без запуска. Для экспорта поменяйте расширения местами. Укажите новый выходной файл.
-
-## Windows 10 и 11 x64
-
-Штатный ввод SendInput, снимки BitBlt, запись мыши и клавиатуры, горячие клавиши и фоновый ввод PostMessage. Для сборки нужны Visual Studio 2022 с компонентами C++, CMake 3.20+, Ninja и Qt 6.8.3 msvc2022_64. Укажите путь к Qt через CMAKE_PREFIX_PATH или -QtPrefix. Для XLSX нужны заголовки CorePrivate, для баз данных — плагины SQLite и ODBC.
+### Windows 10 и 11 (x64)
+Нужны **Visual Studio 2022** (разработка на C++), **CMake 3.20+**, **Ninja** и **Qt 6.8.3** (`msvc2022_64`, включая заголовки `CorePrivate` для XLSX, плагины SQLite и ODBC). Укажите путь к Qt через `CMAKE_PREFIX_PATH` или `-QtPrefix`.
 
 ```powershell
 .\scripts\build_windows.ps1 -Package
@@ -34,44 +75,36 @@ OpenAMK — независимый редактор и исполнитель с
 .\build\win-release\OpenAMK.exe --lang=ru
 .\build\win-release\OpenAMKRunner.exe --dry-run --verbose examples\demo_variables_and_loops.oamk
 ```
-## Linux x86_64 и aarch64
 
-Для ввода и записи используются X11, XTest, XKB и XCB. На Wayland с XWayland параметр `QT_QPA_PLATFORM=xcb` позволяет работать с окнами X11. Доступ ко всем нативным окнам Wayland не гарантирован.
-
-- **Ubuntu / Debian**
+### Linux (x86_64 и aarch64)
+- **Ubuntu / Debian:**
   ```bash
   sudo apt update && sudo apt install -y build-essential cmake ninja-build \
     qt6-base-dev libx11-dev libxtst-dev libxcb1-dev libqt6sql6-sqlite qt6-qpa-plugins
   ```
-- **Fedora**
+- **Fedora:**
   ```bash
   sudo dnf install -y gcc-c++ cmake ninja-build qt6-qtbase-devel \
     libX11-devel libXtst-devel libxcb-devel
   ```
-- **Arch Linux**
+- **Arch Linux:**
   ```bash
   sudo pacman -S --needed base-devel cmake ninja qt6-base libx11 libxtst libxcb
   ```
 
-
-Сборка, тесты и создание DEB и TAR.GZ
-
+Сборка, тесты и упаковка `.deb` и `.tar.gz`:
 ```bash
 bash scripts/build_linux.sh --package
-```
-```bash
 ./build/linux-release/open_amk --lang=ru
 ./build/linux-release/open_amk_runner --dry-run --verbose examples/demo_variables_and_loops.oamk
 ```
+> **Wayland:** для ввода и глобальных горячих клавиш используются X11/XTest/XCB. Под Wayland с XWayland запускайте с `QT_QPA_PLATFORM=xcb`; доступ к нативным окнам Wayland может быть ограничен.
 
-## macOS 12+ arm64 и x86_64
-
-Установите инструменты командой `brew install cmake ninja qt`. Для управления окнами и ввода разрешите универсальный доступ, для поиска изображений — запись экрана в системных настройках конфиденциальности. Программа использует CoreGraphics, AXUIElement и Carbon. Сценарии упаковываются в .app, программа распространяется в DMG.
-
+### macOS 12+ (arm64 и x86_64)
 ```bash
+brew install cmake ninja qt
 bash scripts/build_macos.sh --package
-```
-```bash
 open build/macos-release/OpenAMK.app --args --lang=ru
 ./build/macos-release/OpenAMKRunner --dry-run --verbose examples/demo_variables_and_loops.oamk
 ```
+> **Разрешения macOS:** выдайте права «Универсальный доступ» (управление вводом и окнами) и «Запись экрана» (поиск изображений) в «Системные настройки → Конфиденциальность и безопасность». Автономные сценарии собираются в нативные пакеты `.app`.

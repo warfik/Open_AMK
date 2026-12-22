@@ -1,31 +1,72 @@
 # OpenAMK
 
-[English](README.md) · [Deutsch](README.de.md) · [Русский](README.ru.md)
+[English](README.md) · [Русский](README.ru.md) · [Deutsch](README.de.md)
 
-OpenAMK ist ein unabhängig entwickelter Editor für Maus- und Tastaturautomatisierung mit C++20 und Qt 6. Die Oberfläche lässt sich im Menü „Sprache“ oder mit `--lang=de|en|ru` umstellen.
+**OpenAMK** ist ein unabhängig entwickelter (Clean-Room), plattformübergreifender Editor und Kommandozeilen-Runner für Maus- und Tastaturautomatisierung in **C++20** und **Qt 6** (`Core`, `Gui`, `Widgets`, `Network`, `Sql`, `Xml`).
+
+Sprachen der Oberfläche: **Deutsch** (`de`), **English** (`en`), **Русский** (`ru`) — im Menü „Sprache“ oder per `--lang=de|en|ru` umschaltbar.
+
+---
 
 ## Downloads
 
-Der [Release-Workflow](.github/workflows/build.yml) veröffentlicht die Pakete für Plattformen mit erfolgreichem Build und bestandenen Tests. Die Direktlinks funktionieren ab der ersten stabilen Veröffentlichung mit diesen Dateien.
+Fertige Pakete aus dem neuesten GitHub-Release ([alle Releases](https://github.com/warfik/Open_AMK/releases) · [SHA-256-Prüfsummen](https://github.com/warfik/Open_AMK/releases/latest/download/SHA256SUMS.txt)):
 
-[Windows x64 ZIP](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.zip) · [Windows x64 EXE](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.exe) · [Linux x86_64 DEB](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.deb) · [Linux x86_64 TAR.GZ](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.tar.gz) · [macOS arm64 DMG](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-arm64.dmg) · [macOS Intel DMG](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-x86_64.dmg) · [SHA-256](https://github.com/warfik/Open_AMK/releases/latest/download/SHA256SUMS.txt)
+| Plattform | Paket |
+|---|---|
+| **Windows 10 / 11 (x64)** | [Portable EXE (Einzeldatei)](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.exe) · [ZIP-Archiv](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.zip) |
+| **Linux (x86_64)** | [DEB-Paket](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.deb) · [TAR.GZ-Archiv](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.tar.gz) |
+| **macOS Apple Silicon (arm64)** | [DMG-Image](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-arm64.dmg) |
+| **macOS Intel (x86_64)** | [DMG-Image](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-x86_64.dmg) |
 
-[GitHub Releases](https://github.com/warfik/Open_AMK/releases) · [GitHub Actions](https://github.com/warfik/Open_AMK/actions) · [MIT](LICENSE)
+[GitHub Actions](https://github.com/warfik/Open_AMK/actions) · [Clean-Room-Spezifikation](docs/clean-room-spec.md) · [Kompatibilitätsmatrix (RU)](docs/parity-ru.md) · [Smart-Klick-Anleitung (RU)](docs/smart-click-ru.md) · [MIT-Lizenz](LICENSE)
 
+---
+
+## Funktionsumfang
+
+### Maus, Tastatur & Aufzeichnung
+- **Mausaktionen:** Links-/Rechts-/Mittelklick, Doppelklick, Taste drücken/loslassen, Scrollrad, absolute, relative, zufällige und weiche Bewegung, Drag & Drop, Cursorposition auslesen.
+- **Tastaturaktionen:** Tastendrücke mit `Strg`/`Alt`/`Umschalt`/`Win`, separates Drücken/Loslassen, Windows-Scancodes, Texteingabe und Einfügen über die Zwischenablage.
+- **Aufzeichnung & Ereigniseditor:** Maus- und Tastaturabläufe aufzeichnen (`Alt+F1`, schwebende Stopp-Schaltfläche), mit `10–1000 %` Geschwindigkeit im festen oder relativen Modus abspielen, Pfade optimieren, Ereignisse farbcodiert bearbeiten, UTF-16-LE-`.txt` importieren/exportieren und per **„Aufnahme in Schritte umwandeln“** direkt in Einzelschritte auflösen.
+
+### Smart-Klick, Bildsuche & Grafik
+- **Vorlagensuche:** Klick schneidet `32 × 32` px aus, Ziehen wählt einen beliebigen Bereich (`Strg` für Lupe); bis zu 9 Ersatzvorlagen, Farbschlüssel-Transparenz, Kreismaske, HiDPI-Skalierung, Suchbereich (ROI) und AMK-kompatible Pixel-Toleranzprüfung.
+- **Erweiterte Zielerkennung:** **360°-Drehung** (1°-Schritte), erforderliche oder ausgeschlossene **Nachbarmarkierungen** im Radius, **Filter für bewegte Ziele** und **Zielverfolgung (`trackMs`)** vor dem Klick sowie Pixelfarbsuche (`GetPixelColor`, `SearchPixelColor`, `IfPixelColor`).
+- **Bilder im Speicher & Zwischenablage:** `LoadImage`, `CreateImage`, `CopyImage`, `GetSubImage`, `SaveImage`, `GetImageWidth`/`Height`, `GetClipboardImage`/`SetClipboardImage`, `CaptureWindow` und `SaveScreenshot`.
+
+### Kontrollfluss, Mathematik & Skripting
+- **Ablaufsteuerung:** `If` / `Else` / `EndIf` (Variablen, Text/RegExp, Dateien, Fenster, Bilder, Pixelfarben), `For` (Anzahl oder Zeitdauer), `While`, `Switch` / `Case` / `Default`, `ExitLoop`, `ContinueLoop`, `Label` / `Goto`, `CallScript`, `PlayRandomScript`, `StopScript`, `ExitScript`.
+- **Formeln & Mathematik:** Inline-Ausdrücke `${= ... }` und `EvalExpression` mit `abs`, `round`, `floor`, `ceil`, `sqrt`, `min`, `max`, `pow`, `clamp`, Trigonometrie (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`), `exp`, `log`, `log10`, `mod` sowie Laufzeit-Tokens (`${CURSOR_X}`, `${SCREEN_W}`, `${ITERATION}`, `${ACTIVE_WINDOW}`, `${TIMESTAMP_MS}`).
+- **Texte, Datum & Hashes:** reguläre Ausdrücke (`StringRegexMatch`), `StringFormat`, Trimmen/Umkehren/Zuschneiden/Ersetzen, `MD5`, Datumsfunktionen (`DateTime*`, `Tomorrow`, `Yesterday`, `DayOfWeek`, `TimeSpan*`).
+
+### Daten, Netzwerk, Dialoge & Automatisierung
+- **Strukturierte Daten:** Arrays (`Array_*`), Wörterbücher (`NamedData_*`), natives **JSON** (`JsonGet`, `JsonSet`, `NamedData_ToJSON`/`FromJSON`), **CSV** (`CsvReadCell`/`WriteCell`), **Excel `.xlsx`** (`XLS_*`) sowie **SQLite- und ODBC**-Datenbanken (`Database_*`).
+- **Netzwerk & System:** `HttpGet` (HTTP/HTTPS mit Timeout und 8-MiB-Limit), `RunCommand`, `PlaySound` (WAV), `TaskKill`, Zwischenablage (Text/HTML + `WaitClipboardText`), Dateioperationen & `FindFiles`, Windows **COM / OLE Automation** (`CreateObject`, `OleInvoke`, `OleGet/SetProperty`).
+- **Dialoge & Formular-Builder:** `MessageBox`, `MessageBoxEx`, `ConfirmBox`, `InputBox`, `InputBoxMultiLine`, `InputNumber`, `SelectList`, `InputPara` sowie modale Fenster (`CreateDialog`, `CreateEdit`, `CreateButton`, `CreateStatic`, `CreatePictureBox`, Befehls-/Nachrichten-Handler).
+- **Fenstersteuerung:** Aktivieren, auf Erscheinen/Verschwinden warten, Schließen, Minimieren/Maximieren, Position/Größe ändern, Fensterliste und Hintergrundsteuerung unter Windows (`PostMessage`).
+
+### Werkzeuge, Kompatibilität & Sicherheit
+- **Simulation (Dry Run):** isoliertes In-Memory-Backend für Eingaben, Bildschirm, Fenster, Dateien, Zwischenablage und HTTP. Die CLI simuliert externe Skripte standardmäßig und unterstützt wiederholbares `--frame file.png` für Offline-Tests.
+- **Integrierte Tools:** Auto Hotkey, Aufgabenplaner (`Scheduled Tasks`), Mouse Clicker, Key Presser, Variable umbenennen, Verzögerungen stapelweise ändern, Schritt-Debugger mit Haltepunkten (`Strg+F5` / `F9` / `F10`) und Kompilierung zu eigenständigen EXE- / `.app`-Paketen.
+- **AMK-109-Interoperabilität:** unterstützte `.amk`-Skripte direkt öffnen, ausführen, konvertieren oder exportieren (`OpenAMKRunner.exe --convert copy.oamk input.amk`).
+- **Updates:** integrierte Update-Prüfung über GitHub Releases (**Hilfe → Nach Updates suchen…**) und **SHA-256-geprüftes Selbst-Update** für die portable Windows-EXE.
+
+---
 
 ## Erste Schritte
 
-Öffnen Sie das [Schleifenbeispiel](examples/demo_variables_and_loops.oamk). Der Editor startet im Live-Modus. Aktivieren Sie vor dem Test **Simulation**. Führen Sie nur vertrauenswürdige Skripte live aus. Sie können Dateien ändern, Fenster steuern und unter Windows COM-Objekte aufrufen.
+1. Öffnen Sie das [Schleifenbeispiel](examples/demo_variables_and_loops.oamk).
+2. Aktivieren Sie vor dem Testen **Simulation** in der Werkzeugleiste.
+3. Führen Sie im Live-Modus nur vertrauenswürdige Skripte aus — diese können Fenster steuern, Dateien ändern, HTTP-Anfragen senden und unter Windows COM-Objekte aufrufen.
+4. Klappen Sie verschachtelte Blöcke (`6.1`, `6.2`, …) über **−** / **+** in der ersten Spalte (oder Pfeil links/rechts) ein und aus.
 
-Die Menüs öffnen sich rechts neben der Werkzeugleiste. Die Nummer `6.1` bezeichnet den ersten Schritt innerhalb von Schritt 6. Mit Minus und Plus in der ersten Spalte oder den Pfeiltasten links und rechts können Sie Blöcke ein- und ausklappen. Die Ausführung bleibt unverändert.
+---
 
-Smart-Klick erfasst per Klick ein Quadrat mit 32 × 32 Pixeln. Ziehen Sie für eine freie Auswahl oder halten Sie Strg für die Lupe. Der grüne Zeiger und der Rahmen erscheinen nur in der Vorschau. Speichern Sie Drehung, Bewegung und benachbarte Markierungen in `.oamk`. [Anleitung auf Russisch](docs/smart-click-ru.md) · [Kompatibilität](docs/parity-ru.md) · [Spezifikation](docs/clean-room-spec.md).
+## Selbst kompilieren
 
-Die Kommandozeile simuliert externe Skripte standardmäßig. Für Bildfolgen wiederholen Sie `--frame file.png`. Mit `OpenAMKRunner.exe --convert copy.oamk input.amk` konvertieren Sie unterstützte AMK-109-Schritte ohne Ausführung. Tauschen Sie zum Export die Dateiendungen. Die Zieldatei darf noch nicht existieren.
-
-## Windows 10 und 11 x64
-
-SendInput, BitBlt, Maus- und Tastaturaufzeichnung, globale Tastenkürzel und Hintergrundsteuerung über PostMessage. Installieren Sie Visual Studio 2022 mit C++-Desktopentwicklung, CMake 3.20+, Ninja und Qt 6.8.3 msvc2022_64. Geben Sie den Qt-Pfad über CMAKE_PREFIX_PATH oder -QtPrefix an. XLSX benötigt CorePrivate-Header, Datenbanken die SQLite- und ODBC-Plug-ins.
+### Windows 10 und 11 (x64)
+Voraussetzungen: **Visual Studio 2022** (C++-Desktopentwicklung), **CMake 3.20+**, **Ninja**, **Qt 6.8.3** (`msvc2022_64`, inkl. `CorePrivate`-Header für XLSX sowie SQLite- und ODBC-Plug-ins). Qt-Pfad über `CMAKE_PREFIX_PATH` oder `-QtPrefix` angeben.
 
 ```powershell
 .\scripts\build_windows.ps1 -Package
@@ -34,44 +75,36 @@ SendInput, BitBlt, Maus- und Tastaturaufzeichnung, globale Tastenkürzel und Hin
 .\build\win-release\OpenAMK.exe --lang=de
 .\build\win-release\OpenAMKRunner.exe --dry-run --verbose examples\demo_variables_and_loops.oamk
 ```
-## Linux x86_64 und aarch64
 
-Eingaben und Aufzeichnung verwenden X11, XTest, XKB und XCB. Unter Wayland kann `QT_QPA_PLATFORM=xcb` mit XWayland auf X11-Fenster zugreifen. Native Wayland-Fenster können unerreichbar bleiben.
-
-- **Ubuntu / Debian**
+### Linux (x86_64 und aarch64)
+- **Ubuntu / Debian:**
   ```bash
   sudo apt update && sudo apt install -y build-essential cmake ninja-build \
     qt6-base-dev libx11-dev libxtst-dev libxcb1-dev libqt6sql6-sqlite qt6-qpa-plugins
   ```
-- **Fedora**
+- **Fedora:**
   ```bash
   sudo dnf install -y gcc-c++ cmake ninja-build qt6-qtbase-devel \
     libX11-devel libXtst-devel libxcb-devel
   ```
-- **Arch Linux**
+- **Arch Linux:**
   ```bash
   sudo pacman -S --needed base-devel cmake ninja qt6-base libx11 libxtst libxcb
   ```
 
-
-Bauen, testen und als DEB und TAR.GZ verpacken
-
+Bauen, testen und als `.deb` / `.tar.gz` verpacken:
 ```bash
 bash scripts/build_linux.sh --package
-```
-```bash
 ./build/linux-release/open_amk --lang=de
 ./build/linux-release/open_amk_runner --dry-run --verbose examples/demo_variables_and_loops.oamk
 ```
+> **Wayland-Hinweis:** Eingaben und globale Tastenkürzel nutzen X11/XTest/XCB. Unter Wayland kann `QT_QPA_PLATFORM=xcb` für XWayland-Fenster verwendet werden; native Wayland-Fenster bleiben ggf. eingeschränkt.
 
-## macOS 12+ arm64 und x86_64
-
-Installieren Sie die Werkzeuge mit `brew install cmake ninja qt`. Erlauben Sie in den Datenschutzeinstellungen Bedienungshilfen für die Fenstersteuerung und Bildschirmaufnahme für die Bildsuche. Die Anwendung verwendet CoreGraphics, AXUIElement und Carbon. Skripte werden als .app verpackt, die Anwendung als DMG.
-
+### macOS 12+ (arm64 und x86_64)
 ```bash
+brew install cmake ninja qt
 bash scripts/build_macos.sh --package
-```
-```bash
 open build/macos-release/OpenAMK.app --args --lang=de
 ./build/macos-release/OpenAMKRunner --dry-run --verbose examples/demo_variables_and_loops.oamk
 ```
+> **macOS-Berechtigungen:** Erlauben Sie in **Systemeinstellungen → Datenschutz & Sicherheit** sowohl **Bedienungshilfen** (Eingabe/Fenstersteuerung) als auch **Bildschirmaufnahme** (Bildsuche). Eigenständige Skripte werden als native `.app`-Bundles erzeugt.

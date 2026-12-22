@@ -1,100 +1,110 @@
 # OpenAMK
 
-[English](README.md) · [Deutsch](README.de.md) · [Русский](README.ru.md)
+[English](README.md) · [Русский](README.ru.md) · [Deutsch](README.de.md)
 
-Clean-room cross-platform mouse & keyboard automation suite built with **C++20** and **Qt 6** (`Core`, `Gui`, `Widgets`, `Sql`, `Xml`).
+**OpenAMK** is a clean-room, cross-platform mouse & keyboard automation editor and headless script runner written in **C++20** and **Qt 6** (`Core`, `Gui`, `Widgets`, `Network`, `Sql`, `Xml`).
 
-- **Supported Operating Systems**
-  - **Windows 10 / 11 (`x64`)** — Win32 `SendInput`, GDI `BitBlt`, `EnumWindows`, `WH_MOUSE_LL` + `WH_KEYBOARD_LL`, `RegisterHotKey`, `PostMessage` background input, self-extracting `.exe` compiler.
-  - **Linux (`x86_64` / `aarch64`)** — X11 / XTest + XKB layout-aware typing, XCB EWMH window control & global key grabs, `XGetImage` capture (with bit-mask channel shifting & Qt fallback), pointer + `XQueryKeymap` recorder, Wayland session detection, self-extracting ELF executable compiler, `.deb` / `.tar.gz` packages.
-  - **macOS 12+ (`arm64` Apple Silicon & `x86_64` Intel)** — CoreGraphics (`CGEventPost`), Retina-aware multi-display screen capture, Accessibility (`AXUIElement`) window control, Carbon `RegisterEventHotKey`, pointer + `CGEventSourceKeyState` recorder, permission prompt helper, signature-safe `.app` bundle script compiler, `.dmg` installer.
-  - **Simulation / Dry Run (all OSes)** — In-memory input, screen, window, clipboard, file and CSV backend. The editor starts in live mode. Select **Simulate** before running to use mock devices. The CLI defaults to simulation for external scripts. Pass one `--frame file.png` per capture to test motion offline.
-- **Interface Languages** English (`en`), Русский (`ru`), Deutsch (`de`) — live UI switching or `--lang=en|ru|de`.
-- **Specification** [docs/clean-room-spec.md](docs/clean-room-spec.md).
+Interface languages: **English** (`en`), **Русский** (`ru`), **Deutsch** (`de`) — switch live in the **Language** menu or pass `--lang=en|ru|de`.
+
+---
 
 ## Downloads
 
-The [release workflow](.github/workflows/build.yml) publishes these assets for platforms that pass the build and tests. Direct links work after the first stable release with these filenames.
+Pre-built packages from the latest GitHub Release ([all releases](https://github.com/warfik/Open_AMK/releases) · [SHA-256 checksums](https://github.com/warfik/Open_AMK/releases/latest/download/SHA256SUMS.txt)):
 
-[Windows x64 ZIP](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.zip) · [Windows x64 EXE](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.exe) · [Linux x86_64 DEB](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.deb) · [Linux x86_64 TAR.GZ](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.tar.gz) · [macOS arm64 DMG](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-arm64.dmg) · [macOS Intel DMG](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-x86_64.dmg) · [SHA-256](https://github.com/warfik/Open_AMK/releases/latest/download/SHA256SUMS.txt)
+| Platform | Package |
+|---|---|
+| **Windows 10 / 11 (x64)** | [Portable EXE (single file)](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.exe) · [ZIP archive](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Windows-x64.zip) |
+| **Linux (x86_64)** | [DEB package](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.deb) · [TAR.GZ archive](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-Linux-x86_64.tar.gz) |
+| **macOS Apple Silicon (arm64)** | [DMG installer](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-arm64.dmg) |
+| **macOS Intel (x86_64)** | [DMG installer](https://github.com/warfik/Open_AMK/releases/latest/download/OpenAMK-macOS-x86_64.dmg) |
 
-[GitHub Releases](https://github.com/warfik/Open_AMK/releases) · [GitHub Actions](https://github.com/warfik/Open_AMK/actions) · [MIT](LICENSE)
-
-## First steps
-
-Open [the loop example](examples/demo_variables_and_loops.oamk) and enable **Simulate** before pressing Play. The rail opens menus to the right. Numbers such as `6.1` identify child steps. Click **−** or **+** in the Step column or use the left and right arrow keys. Folding only changes the view.
-
-Smart Click takes a frozen screenshot. Click for a 32 × 32 sample or drag a rectangle. Hold Ctrl for magnification. The green pointer and border stay outside the saved pixels. Rotation, motion and nearby markers are available in `.oamk`. See [Smart Click](docs/smart-click-ru.md) and [compatibility notes](docs/parity-ru.md) in Russian.
-
-Only run trusted scripts in live mode. Scripts can interact with other windows, files and local COM objects. Convert supported AMK 109 commands without playback with `OpenAMKRunner.exe --convert copy.oamk input.amk`. Reverse the extensions to export. The output must be a new file.
+[GitHub Actions](https://github.com/warfik/Open_AMK/actions) · [Clean-Room Specification](docs/clean-room-spec.md) · [Compatibility Matrix (RU)](docs/parity-ru.md) · [Smart Click Guide (RU)](docs/smart-click-ru.md) · [MIT License](LICENSE)
 
 ---
 
-## 1. Windows — Build, Test & Run
+## Capabilities
 
-### Prerequisites
-- Visual Studio 2022 (Desktop development with C++)
-- CMake >= 3.20, Ninja, Qt 6.8.3 (`msvc2022_64`, including CorePrivate headers for XLSX, SQLite and ODBC plugins)
+### Mouse, Keyboard & Recording
+- **Mouse actions:** left/right/middle click, double-click, press/release, scroll, absolute/relative/random/smooth movement, drag, cursor position readout.
+- **Keyboard actions:** key presses with `Ctrl`/`Alt`/`Shift`/`Win` modifiers, key down/up, scan-code input on Windows, text typing and clipboard paste.
+- **Recording & Trajectory Editor:** record mouse and keyboard sequences (`Alt+F1` / floating Stop indicator), play back in fixed or relative mode at `10–1000%` speed, optimize paths, edit events in a color-coded table, import/export UTF-16 LE `.txt`, and **Expand Record to steps** directly into the script table.
 
-Set CMAKE_PREFIX_PATH to the Qt installation prefix or pass -QtPrefix to the script.
+### Smart Click, Computer Vision & Images
+- **Template matching:** click a 32×32 patch or drag a custom region (hold `Ctrl` for magnifier), up to 9 alternative template variants, transparent color-key, circular mask, HiDPI multi-scale search, ROI, and AMK-compatible pixel-tolerance matching.
+- **Advanced targeting:** **360° rotation** (1° step), required or excluded **neighbor markers** within a radius, **moving-target filter** and live cursor **tracking (`trackMs`)** before clicking, plus pixel color search (`GetPixelColor`, `SearchPixelColor`, `IfPixelColor`).
+- **In-memory images & clipboard:** `LoadImage`, `CreateImage`, `CopyImage`, `GetSubImage`, `SaveImage`, `GetImageWidth`/`Height`, `GetClipboardImage`/`SetClipboardImage`, `CaptureWindow`, and `SaveScreenshot`.
 
-### One-Command Build & Test
+### Control Flow, Math & Scripting
+- **Control flow:** `If` / `Else` / `EndIf` (variables, strings/regex, files, windows, images, pixel colors), `For` (by count or duration), `While`, `Switch` / `Case` / `Default`, `ExitLoop`, `ContinueLoop`, `Label` / `Goto`, `CallScript`, `PlayRandomScript`, `StopScript`, `ExitScript`.
+- **Expressions & math:** inline `${= ... }` formulas and `EvalExpression` with `abs`, `round`, `floor`, `ceil`, `sqrt`, `min`, `max`, `pow`, `clamp`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log10`, `mod`, plus runtime tokens (`${CURSOR_X}`, `${SCREEN_W}`, `${ITERATION}`, `${ACTIVE_WINDOW}`, `${TIMESTAMP_MS}`).
+- **Strings, dates & hashing:** regex capture (`StringRegexMatch`), `StringFormat`, trim/reverse/slice/replace/compare, `MD5`, `DateTime` helpers (`Tomorrow`, `Yesterday`, `DayOfWeek`, `TimeSpan*`).
+
+### Data, Networking, UI & Automation
+- **Structured data:** `Array_*` (push/pop/sort/slice/print), `NamedData_*` dictionaries, native **JSON** (`JsonGet`, `JsonSet`, `NamedData_ToJSON`/`FromJSON`), **CSV** (`CsvReadCell`/`WriteCell`), **Excel `.xlsx`** (`XLS_*`), and **SQLite / ODBC** databases (`Database_*`).
+- **Networking & system:** `HttpGet` (HTTP/HTTPS with timeout and 8 MiB safety cap), `RunCommand`, `PlaySound` (WAV), `TaskKill`, clipboard text/HTML + `WaitClipboardText`, file operations & `FindFiles`, Windows **COM / OLE Automation** (`CreateObject`, `OleInvoke`, `OleGet/SetProperty`).
+- **Interactive dialogs & custom forms:** `MessageBox`, `MessageBoxEx`, `ConfirmBox`, `InputBox`, `InputBoxMultiLine`, `InputNumber`, `SelectList`, `InputPara`, plus a modal GUI form builder (`CreateDialog`, `CreateEdit`, `CreateButton`, `CreateStatic`, `CreatePictureBox`, command/message handlers).
+- **Window control:** activate, wait for appear/disappear, close, minimize, maximize, move/resize, list windows, and Windows background input (`PostMessage`).
+
+### Built-in Tools, Compatibility & Safety
+- **Simulation (Dry Run):** safe in-memory mock backend for input, screen, windows, files, clipboard, and HTTP. CLI supports `--dry-run` (default for external scripts) and repeatable `--frame file.png` for offline vision testing.
+- **Built-in utilities:** Auto Hotkey launcher, Scheduled Tasks, Mouse Clicker, Key Presser, Rename Variable, Batch Edit Delays, Step Debugger with breakpoints (`Ctrl+F5` / `F9` / `F10`), and standalone **Compile to EXE / `.app`**.
+- **AMK 109 interoperability:** open, run, convert, and export supported `.amk` scripts via the editor or `OpenAMKRunner --convert out.oamk input.amk`.
+- **Updates:** built-in GitHub Releases update checker (**Help → Check for updates…**) and one-click **SHA-256 verified self-update** for the Windows portable EXE.
+
+---
+
+## First Steps
+
+1. Open [examples/demo_variables_and_loops.oamk](examples/demo_variables_and_loops.oamk).
+2. Enable **Simulate** on the toolbar before clicking **Play** to test safely with mock devices.
+3. Only run trusted scripts in live mode — live scripts can control windows, modify files, send HTTP requests, and call local COM objects.
+4. Click **−** / **+** in the **Step** column (or Left/Right arrows) to fold nested blocks (`6.1`, `6.2`, ...). Folding affects display only.
+
+---
+
+## Build from Source
+
+### Windows 10 / 11 (x64)
+Prerequisites: **Visual Studio 2022** (Desktop development with C++), **CMake 3.20+**, **Ninja**, **Qt 6.8.3** (`msvc2022_64`, including `CorePrivate` headers for XLSX, SQLite and ODBC plugins). Set `CMAKE_PREFIX_PATH` or pass `-QtPrefix`.
+
 ```powershell
 .\scripts\build_windows.ps1 -Package
 ```
-Run the editor or headless runner:
 ```powershell
-.\build\win-release\OpenAMK.exe --lang=ru
+.\build\win-release\OpenAMK.exe --lang=en
 .\build\win-release\OpenAMKRunner.exe --dry-run --verbose examples\demo_variables_and_loops.oamk
 ```
 
----
-
-## 2. Linux — Build, Test & Run
-
-### Prerequisites
-- **Ubuntu / Debian**:
+### Linux (x86_64 / aarch64)
+- **Ubuntu / Debian:**
   ```bash
   sudo apt update && sudo apt install -y build-essential cmake ninja-build \
     qt6-base-dev libx11-dev libxtst-dev libxcb1-dev libqt6sql6-sqlite qt6-qpa-plugins
   ```
-- **Fedora**:
+- **Fedora:**
   ```bash
   sudo dnf install -y gcc-c++ cmake ninja-build qt6-qtbase-devel \
     libX11-devel libXtst-devel libxcb-devel
   ```
-- **Arch Linux**:
+- **Arch Linux:**
   ```bash
   sudo pacman -S --needed base-devel cmake ninja qt6-base libx11 libxtst libxcb
   ```
 
-### One-Command Build, Test & `.deb` / `.tar.gz` Package
+Build, test, and package `.deb` & `.tar.gz`:
 ```bash
 bash scripts/build_linux.sh --package
-```
-Run:
-```bash
-./build/linux-release/open_amk --lang=ru
+./build/linux-release/open_amk --lang=en
 ./build/linux-release/open_amk_runner --dry-run --verbose examples/demo_variables_and_loops.oamk
 ```
-> **Wayland note** Global input injection and global hotkeys on Linux use X11/XTest/XCB. Under a Wayland compositor, run within an X11 session or with XWayland enabled (`QT_QPA_PLATFORM=xcb ./build/linux-release/open_amk`) for X11 applications. Native Wayland windows may remain inaccessible. Simulation works without X11 input.
+> **Wayland note:** Global input injection and hotkeys use X11/XTest/XCB. Under Wayland, use `QT_QPA_PLATFORM=xcb` for XWayland windows; native Wayland windows may remain restricted.
 
----
-
-## 3. macOS — Build, Test & Run
-
-### Prerequisites
+### macOS 12+ (arm64 / x86_64)
 ```bash
 brew install cmake ninja qt
-```
-
-### One-Command Build, Test & `.dmg` Package
-```bash
 bash scripts/build_macos.sh --package
-```
-Run:
-```bash
-open build/macos-release/OpenAMK.app --args --lang=ru
+open build/macos-release/OpenAMK.app --args --lang=en
 ./build/macos-release/OpenAMKRunner --dry-run --verbose examples/demo_variables_and_loops.oamk
 ```
-> **macOS Permissions** When disabling **Simulate** (`Dry Run`) for live automation, macOS prompts for **Accessibility** (mouse/keyboard control) and **Screen Recording** (Smart Click / template matching) under **System Settings → Privacy & Security**. Standalone scripts compiled on macOS produce a native `.app` bundle (`MyScript.app`) that leaves the Mach-O binary unmodified so Apple Silicon code signatures stay valid.
+> **macOS permissions:** Grant **Accessibility** (input/window control) and **Screen Recording** (Smart Click) in **System Settings → Privacy & Security**. Compiled standalone scripts are packaged as native `.app` bundles.
