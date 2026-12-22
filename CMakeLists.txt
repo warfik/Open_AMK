@@ -16,7 +16,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(OpenAMK
-    VERSION 1.3.0
+    VERSION 1.3.1
     DESCRIPTION "Clean-Room Cross-Platform Mouse & Keyboard Automation Suite"
     LANGUAGES CXX
 )
