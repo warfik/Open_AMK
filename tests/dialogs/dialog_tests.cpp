@@ -446,7 +446,7 @@ int main(int argc, char** argv) {
             auto* d = activeDialog();
             auto* browser = d ? d->findChild<QTextBrowser*>() : nullptr;
             const QString plain = browser ? browser->toPlainText() : QString();
-            ruHelpConcise = !plain.isEmpty() && !plain.contains(QStringLiteral("114802")) && !plain.contains(QStringLiteral("Amuse"));
+            ruHelpConcise = !plain.isEmpty() && plain.size() < 950 && plain.contains(QStringLiteral("Выбор цели"));
             if (d) d->reject();
         });
         showSmartClickHelp(&editor);

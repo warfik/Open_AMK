@@ -3,11 +3,11 @@
 ## Methodology & Boundaries
 This specification is derived strictly via **clean-room functional analysis** from:
 1. Public documentation (`robot-soft.com/help-automatic-mouse-keyboard.html`).
-2. User-recorded screen videos in `video/`:
-   - `Запись 2026-12-19 053517.mp4` (01:35) — Main window menus, left action rail, `Play Options`, empty-script check, `Insert` / `Edit` / `Tools` menus.
-   - `Запись 2026-12-19 054556.mp4` (02:16) — `Options` (General / Hotkeys / Record), `Mouse Clicker`, `Key Presser`, `Play Record` dialog, `File` menu & `Recent Files`.
-   - `Запись 2026-12-19 144700.mp4` (01:25) — Recording workflow (~15s / 600 mouse events), floating `Stop` pill, `Edit Record` color-coded table, and `Edit Record in Notepad` (`UTF-16 LE`, CRLF text interchange format).
-   - `Запись 2026-12-20 114802.mp4` (01:00) — example for testing a moving target and a nearby marker. A local sample project created from this recording is kept outside the distribution.
+2. Functional observations of UI workflows:
+   - Main window menus, left action rail, `Play Options`, empty-script check, `Insert` / `Edit` / `Tools` menus.
+   - `Options` (General / Hotkeys / Record), `Mouse Clicker`, `Key Presser`, `Play Record` dialog, `File` menu & `Recent Files`.
+   - Recording workflow, floating `Stop` pill, `Edit Record` color-coded table, and `Edit Record in Notepad` (`UTF-16 LE`, CRLF text interchange format).
+   - Moving-target tracking and nearby-marker filtering scenarios.
 3. Visible interface of the running reference application, including menus, snipping and search settings. No macros were played during observation.
 4. Top-level modular directory layout of the reference installation (companion executables: main editor, AutoHotkey launcher, Mouse Clicker, Key Presser, Scheduled Tasks; cross-platform runner stubs for Windows/Linux/macOS packaging).
 
@@ -29,7 +29,7 @@ No proprietary binaries, `.dat` archives, original AMaK scripts, or AMaK image a
 
 ---
 
-## 2. Main Window & Menus (Observed in Videos 1 & 2)
+## 2. Main Window & Menus
 
 - **Top Menu Bar**:
   - `File`: New (`Ctrl+N`), Open (`Ctrl+O`), Recent Files, Save (`Ctrl+S`), Save As, Import steps, Export selected steps, Import recording (`.txt`), Export recording (`.txt`), Compile to EXE..., Exit.
@@ -52,13 +52,13 @@ No proprietary binaries, `.dat` archives, original AMaK scripts, or AMaK image a
   10. Script (`Delay`, `Comment`, `Message Box`, `Beep`, `Set/Get Clipboard`, `Run Command`, `Stop Script`, `Play Record`)
 - **Action List Table**: 3 columns (`Step`, `Action Description`, `Delay`), visual block indentation for `IF`/`FOR`, breakpoint marker, dimmed disabled steps, active-step highlight during playback/debug.
 - **Collapsible Play Options Footer**: `Once` / `Repeat N times (0 = ∞)` / `Run for N min`, `Speed (%)`, `Stop on error`, `Restore editor after playback`, `Background mode` (Windows), `Execution Log` & `Variables` tabs.
-- **Empty Script Guard**: Matches Video 1/2 behavior — attempting to play or compile an empty script displays a warning dialog instead of silently running.
+- **Empty Script Guard**: Attempting to play or compile an empty script displays a warning dialog instead of silently running.
 
 ---
 
-## 3. Recording & Interchange Format (Observed in Video 3)
+## 3. Recording & Interchange Format
 
-In Video 3 (`14:47:00`), recording and editing a mouse/keyboard sequence exposes:
+Recording and editing a mouse/keyboard sequence exposes:
 - **Floating Stop Indicator**: Small always-on-top pill showing recording status & `Stop` button (a compact version is available in `Options → Record`).
 - **Play Record Properties**: Event summary (duration, mouse/keyboard count), `Fixed` vs `Relative` coordinate mode, `Play Speed (%)`, `Edit Record`, and post-step delay.
 - **Edit Record Window**:

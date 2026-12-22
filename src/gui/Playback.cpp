@@ -335,40 +335,7 @@ Script buildExampleScript() {
         a.comment = comment;
         return a;
     };
-    const QString summaryText = T(
-        "OpenAMK showcase completed!\n\n"
-        "Time: ${now}\n"
-        "Screen: ${screenSize}\n"
-        "Cursor: (${mouseX}, ${mouseY})\n"
-        "Loop sum (1..5): ${total}\n"
-        "Math formula: ${score}\n"
-        "Condition status: ${statusUpper}\n"
-        "Sorted array: ${sorted}\n"
-        "Equation (2x + 6 = 14): x = ${xVal}\n"
-        "JSON: ${json}\n"
-        "MD5: ${digest}",
-        "Демо-сценарий OpenAMK выполнен!\n\n"
-        "Время: ${now}\n"
-        "Экран: ${screenSize}\n"
-        "Курсор: (${mouseX}, ${mouseY})\n"
-        "Сумма цикла (1..5): ${total}\n"
-        "Формула: ${score}\n"
-        "Проверка условия: ${statusUpper}\n"
-        "Отсортированный массив: ${sorted}\n"
-        "Уравнение (2x + 6 = 14): x = ${xVal}\n"
-        "JSON: ${json}\n"
-        "MD5: ${digest}",
-        "OpenAMK-Demo abgeschlossen!\n\n"
-        "Zeit: ${now}\n"
-        "Bildschirm: ${screenSize}\n"
-        "Zeiger: (${mouseX}, ${mouseY})\n"
-        "Schleifensumme (1..5): ${total}\n"
-        "Formel: ${score}\n"
-        "Bedingung: ${statusUpper}\n"
-        "Sortiertes Array: ${sorted}\n"
-        "Gleichung (2x + 6 = 14): x = ${xVal}\n"
-        "JSON: ${json}\n"
-        "MD5: ${digest}");
+    const QString summaryText = L("example.summary");
     s.actions = {
         make(A::Comment, {}, 0, T(
             "Safe cross-platform showcase: system info, loop, math, conditions, arrays, JSON, solver & MD5",
