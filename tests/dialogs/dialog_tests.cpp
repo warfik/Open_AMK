@@ -4,6 +4,7 @@
 #include "core/ScriptIO.hpp"
 #include "core/Vision.hpp"
 #include "gui/Dialogs.hpp"
+#include "gui/Picture.hpp"
 #include "gui/ScriptForm.hpp"
 #include "gui/StepOutline.hpp"
 #include "gui/MainWindow.hpp"
@@ -14,9 +15,13 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDir>
+#include <QEventLoop>
 #include <QLineEdit>
+#include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScreen>
 #include <QSpinBox>
@@ -373,6 +378,79 @@ int main(int argc, char** argv) {
             dialog->reject();
         });
         editAction(&parent, a, s, dry, false);
+    }
+    {
+        Localization::instance().setLanguage(Language::Ru, false);
+        MainWindow editor(QString(), true);
+        editor.show();
+        app.processEvents();
+        QMenu* helpMenu = nullptr;
+        for (auto* m : editor.menuBar()->findChildren<QMenu*>()) {
+            if (m->title().contains(QStringLiteral("Справка")) || m->title().contains(QStringLiteral("Help"))) {
+                helpMenu = m;
+                break;
+            }
+        }
+        check(helpMenu != nullptr, "Help menu exists");
+        int updIdx = -1, donateIdx = -1, exampleIdx = -1;
+        QAction* exampleAct = nullptr;
+        QAction* donateAct = nullptr;
+        const auto acts = helpMenu->actions();
+        for (int i = 0; i < acts.size(); ++i) {
+            const QString txt = acts[i]->text();
+            if (txt.contains(QStringLiteral("обновлен")) || txt.contains(QStringLiteral("updates"))) updIdx = i;
+            if (txt == L("help.donate")) { donateIdx = i; donateAct = acts[i]; }
+            if (txt.contains(QStringLiteral("Пример сценария")) || txt.contains(QStringLiteral("Example script"))) { exampleIdx = i; exampleAct = acts[i]; }
+        }
+        check(updIdx >= 0 && donateIdx == updIdx + 1 && exampleIdx == donateIdx + 1, "Donate item sits between Updates and Example script");
+        // Verify Donate dialog opens and contains the wallet address.
+        bool sawDonate = false;
+        QTimer::singleShot(30, [&] {
+            auto* d = activeDialog();
+            auto* edit = d ? d->findChild<QLineEdit*>() : nullptr;
+            sawDonate = edit && edit->text() == QStringLiteral("TChzU6f9FNkpDJgtRAqEZcy39YeUADvPET");
+            if (d) d->reject();
+        });
+        donateAct->trigger();
+        check(sawDonate, "Donate dialog shows wallet address");
+        // Load showcase example script via menu action, save to temp file, and execute it.
+        exampleAct->trigger();
+        app.processEvents();
+        auto* steps = editor.findChild<QTableWidget*>("steps");
+        check(steps && steps->rowCount() >= 25, "Showcase example loaded into editor");
+        // Execute the showcase example script directly in dry-run mode and verify all computed outputs.
+        ScriptEngine showcaseEngine(createDryRunPlatform());
+        QString msgOut;
+        QObject::connect(&showcaseEngine, &ScriptEngine::logMessage, [&](const QString& line) {
+            if (line.contains(QStringLiteral("[MSG]"))) msgOut = line;
+        });
+        const Script showcase = buildExampleScript();
+        check(showcase.actions.size() >= 25, "Showcase example has rich multi-step coverage");
+        const auto run = showcaseEngine.executeSync(showcase);
+        if (!run.success) {
+            std::fprintf(stderr, "SHOWCASE ERROR: %s\n", qPrintable(run.errorMessage));
+        }
+        check(run.success, "Showcase example script executes cleanly");
+        check(run.finalVariables.value(QStringLiteral("total")) == QStringLiteral("15"), "Showcase loop sum == 15");
+        check(run.finalVariables.value(QStringLiteral("score")) == QStringLiteral("78"), "Showcase math score == 78");
+        check(run.finalVariables.value(QStringLiteral("statusUpper")) == QStringLiteral("OK"), "Showcase statusUpper == OK");
+        check(run.finalVariables.value(QStringLiteral("sorted")) == QStringLiteral("7, 19, 42"), "Showcase sorted array == 7, 19, 42");
+        check(run.finalVariables.value(QStringLiteral("xVal")) == QStringLiteral("4"), "Showcase equation x == 4");
+        check(run.finalVariables.value(QStringLiteral("json")).contains(QStringLiteral("\"status\":\"OK\"")), "Showcase JSON contains status OK");
+        check(run.finalVariables.value(QStringLiteral("digest")).size() == 32, "Showcase MD5 digest length == 32");
+        check(msgOut.contains(QStringLiteral("15")) && msgOut.contains(QStringLiteral("7, 19, 42")) && msgOut.contains(QStringLiteral("x = 4")),
+              "Showcase summary message contains computed values");
+        // Verify Russian Smart Click help text is concise and free of personal/local paths.
+        bool ruHelpConcise = false;
+        QTimer::singleShot(30, [&] {
+            auto* d = activeDialog();
+            auto* browser = d ? d->findChild<QTextBrowser*>() : nullptr;
+            const QString plain = browser ? browser->toPlainText() : QString();
+            ruHelpConcise = !plain.isEmpty() && !plain.contains(QStringLiteral("114802")) && !plain.contains(QStringLiteral("Amuse"));
+            if (d) d->reject();
+        });
+        showSmartClickHelp(&editor);
+        check(ruHelpConcise, "Russian Smart Click help is concise and clean");
     }
     std::puts("Action editors, cancellation, snipping and position check passed.");
 }

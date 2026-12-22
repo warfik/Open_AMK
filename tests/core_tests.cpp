@@ -1179,7 +1179,14 @@ int main(int argc, char** argv) {
                 CHECK(about.contains(QStringLiteral("Juri Warfolomejew")));
                 CHECK(about.contains(QStringLiteral("warfik")));
                 CHECK(about.contains(QStringLiteral("MIT")));
-                CHECK(about.contains(QStringLiteral("TChzU6f9FNkpDJgtRAqEZcy39YeUADvPET")));
+                CHECK(!about.contains(QStringLiteral("TChzU6f9FNkpDJgtRAqEZcy39YeUADvPET")));
+                CHECK(!L("help.donate").isEmpty());
+                CHECK(!L("help.donate_title").isEmpty());
+                const QString donate = L("help.donate_body");
+                CHECK(donate.contains(QStringLiteral("TChzU6f9FNkpDJgtRAqEZcy39YeUADvPET")));
+                CHECK(donate.contains(QStringLiteral("Tron")));
+                CHECK(!L("help.donate_copy").isEmpty());
+                CHECK(!L("help.donate_copied").isEmpty());
                 const QString inlineStr = T("Move mouse", "Переместить мышь", "Maus bewegen");
                 CHECK(!inlineStr.isEmpty());
                 if (lang != Language::En) CHECK(inlineStr != QStringLiteral("Move mouse"));

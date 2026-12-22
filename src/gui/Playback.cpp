@@ -322,10 +322,12 @@ QString deployRuntime(const QString& runner, const QString& output) {
 }
 #endif
 
+} // namespace
+
 Script buildExampleScript() {
     Script s;
     s.name = T("Example workflow", "Пример сценария", "Beispielablauf");
-    auto make = [](A type, QVariantMap params, int delayMs = 100, const QString& comment = {}) {
+    auto make = [](A type, QVariantMap params, int delayMs = 60, const QString& comment = {}) {
         Action a;
         a.type = type;
         a.params = std::move(params);
@@ -333,23 +335,82 @@ Script buildExampleScript() {
         a.comment = comment;
         return a;
     };
+    const QString summaryText = T(
+        "OpenAMK showcase completed!\n\n"
+        "Time: ${now}\n"
+        "Screen: ${screenSize}\n"
+        "Cursor: (${mouseX}, ${mouseY})\n"
+        "Loop sum (1..5): ${total}\n"
+        "Math formula: ${score}\n"
+        "Condition status: ${statusUpper}\n"
+        "Sorted array: ${sorted}\n"
+        "Equation (2x + 6 = 14): x = ${xVal}\n"
+        "JSON: ${json}\n"
+        "MD5: ${digest}",
+        "Демо-сценарий OpenAMK выполнен!\n\n"
+        "Время: ${now}\n"
+        "Экран: ${screenSize}\n"
+        "Курсор: (${mouseX}, ${mouseY})\n"
+        "Сумма цикла (1..5): ${total}\n"
+        "Формула: ${score}\n"
+        "Проверка условия: ${statusUpper}\n"
+        "Отсортированный массив: ${sorted}\n"
+        "Уравнение (2x + 6 = 14): x = ${xVal}\n"
+        "JSON: ${json}\n"
+        "MD5: ${digest}",
+        "OpenAMK-Demo abgeschlossen!\n\n"
+        "Zeit: ${now}\n"
+        "Bildschirm: ${screenSize}\n"
+        "Zeiger: (${mouseX}, ${mouseY})\n"
+        "Schleifensumme (1..5): ${total}\n"
+        "Formel: ${score}\n"
+        "Bedingung: ${statusUpper}\n"
+        "Sortiertes Array: ${sorted}\n"
+        "Gleichung (2x + 6 = 14): x = ${xVal}\n"
+        "JSON: ${json}\n"
+        "MD5: ${digest}");
     s.actions = {
-        make(A::Comment, {}, 0, T("Safe demo script using variables, loops and strings",
-                                  "Безопасный демо-сценарий: переменные, циклы и строки",
-                                  "Sicheres Demo-Skript: Variablen, Schleifen und Text")),
-        make(A::SetVariable, {{"var", "total"}, {"value", "0"}}, 50),
-        make(A::ForLoop, {{"var", "i"}, {"start", "1"}, {"end", "3"}, {"step", "1"}}, 50),
-        make(A::AddVariable, {{"var", "total"}, {"value", "${i}"}}, 50),
-        make(A::EndFor, {}, 50),
-        make(A::IfVariableEquals, {{"var", "total"}, {"value", "6"}}, 50),
-        make(A::StringUppercase, {{"var", "greeting"}, {"value", "openamk ready (${total})"}}, 50),
-        make(A::MessageBox, {{"text", "${greeting}"}}, 100),
-        make(A::EndIf, {}, 0),
+        make(A::Comment, {}, 0, T(
+            "Safe cross-platform showcase: system info, loop, math, conditions, arrays, JSON, solver & MD5",
+            "Безопасный демо-сценарий: экран, цикл, формулы, условия, массив, JSON, уравнение и MD5",
+            "Sichere Demo: Systemdaten, Schleife, Mathe, Bedingungen, Array, JSON, Gleichung & MD5")),
+        make(A::GetCurrentDateTime, {{"var", "now"}}, 30, T("Read current date and time", "Получить текущую дату и время", "Aktuelles Datum und Uhrzeit lesen")),
+        make(A::GetScreenWidth, {{"var", "screenW"}}, 20),
+        make(A::GetScreenHeight, {{"var", "screenH"}}, 20),
+        make(A::GetMousePositionX, {{"var", "mouseX"}}, 20),
+        make(A::GetMousePositionY, {{"var", "mouseY"}}, 20),
+        make(A::StringFormat, {{"format", "%1x%2"}, {"params", "[\"${screenW}\",\"${screenH}\"]"}, {"var", "screenSize"}}, 40,
+             T("Format screen resolution", "Форматирование разрешения экрана", "Bildschirmauflösung formatieren")),
+        make(A::SetVariable, {{"var", "total"}, {"value", "0"}}, 30, T("Compute sum 1..5 in a loop", "Подсчёт суммы 1..5 в цикле", "Summe 1..5 in Schleife berechnen")),
+        make(A::ForLoop, {{"var", "i"}, {"start", "1"}, {"end", "5"}, {"step", "1"}}, 30),
+        make(A::AddVariable, {{"var", "total"}, {"value", "${i}"}}, 25),
+        make(A::EndFor, {}, 30),
+        make(A::EvalExpression, {{"var", "score"}, {"expr", "round(sin(0.5) * 100) + ${total} * 2"}}, 40,
+             T("Evaluate trigonometric expression", "Вычисление формулы с тригонометрией", "Trigonometrischen Ausdruck berechnen")),
+        make(A::IfVariableEquals, {{"var", "total"}, {"value", "15"}}, 30, T("Branch on computed result", "Ветвление по результату", "Verzweigung nach Ergebnis")),
+        make(A::SetVariable, {{"var", "status"}, {"value", "ok"}}, 20),
+        make(A::Else, {}, 20),
+        make(A::SetVariable, {{"var", "status"}, {"value", "check"}}, 20),
+        make(A::EndIf, {}, 20),
+        make(A::StringUppercase, {{"var", "statusUpper"}, {"value", "${status}"}}, 30),
+        make(A::Array_Create, {{"name", "items"}}, 20, T("Create and sort numeric array", "Создание и сортировка числового массива", "Zahlen-Array erstellen und sortieren")),
+        make(A::Array_Push, {{"name", "items"}, {"value", "42"}}, 20),
+        make(A::Array_Push, {{"name", "items"}, {"value", "7"}}, 20),
+        make(A::Array_Push, {{"name", "items"}, {"value", "19"}}, 20),
+        make(A::Array_Sort, {{"name", "items"}, {"descending", false}, {"numeric", true}}, 30),
+        make(A::ArrayJoin, {{"name", "items"}, {"delimiter", ", "}, {"var", "sorted"}}, 30),
+        make(A::NamedData_Create, {{"name", "report"}}, 20, T("Build JSON summary object", "Сборка JSON-объекта с результатами", "JSON-Zusammenfassung erstellen")),
+        make(A::NamedData_Set, {{"name", "report"}, {"key", "screen"}, {"value", "${screenSize}"}}, 20),
+        make(A::NamedData_Set, {{"name", "report"}, {"key", "sum"}, {"value", "${total}"}}, 20),
+        make(A::NamedData_Set, {{"name", "report"}, {"key", "status"}, {"value", "${statusUpper}"}}, 20),
+        make(A::NamedData_ToJSON, {{"name", "report"}, {"var", "json"}}, 30),
+        make(A::CreateSolver, {{"name", "eq"}, {"equation", "2*x + 6 = 14"}}, 30, T("Solve linear equation", "Решение линейного уравнения", "Lineare Gleichung lösen")),
+        make(A::Solve, {{"name", "eq"}, {"var", "xVal"}}, 30),
+        make(A::MD5, {{"value", "${json}"}, {"var", "digest"}}, 30, T("Compute MD5 checksum of JSON", "Вычисление MD5-хэша для JSON", "MD5-Prüfsumme für JSON berechnen")),
+        make(A::MessageBox, {{"text", summaryText}}, 100, T("Show summary dialog", "Показать сводку результатов", "Zusammenfassung anzeigen")),
     };
     return s;
 }
-
-} // namespace
 
 void MainWindow::setupPlayback() {
     connect(&engine, &ScriptEngine::logMessage, this, [this](const QString& msg) {

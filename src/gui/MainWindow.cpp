@@ -51,6 +51,48 @@ QVector<Group> categories() {
 }
 
 const QString fileFilter = QStringLiteral("OpenAMK / AMaK (*.oamk *.amk)");
+
+void showDonateDialog(QWidget* parent) {
+    static const QString kWalletAddress = QStringLiteral("TChzU6f9FNkpDJgtRAqEZcy39YeUADvPET");
+    QDialog dialog(parent);
+    dialog.setWindowTitle(L("help.donate_title"));
+    dialog.setMinimumWidth(420);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setSpacing(12);
+
+    auto* message = new QLabel(L("help.donate_body"));
+    message->setWordWrap(true);
+    message->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(message);
+
+    auto* addressRow = new QHBoxLayout;
+    auto* addressEdit = new QLineEdit(kWalletAddress);
+    addressEdit->setReadOnly(true);
+    addressEdit->setStyleSheet(
+        "QLineEdit{background:#f4f7fb;color:#142538;border:1px solid #b8c7dc;"
+        "border-radius:4px;padding:6px 8px;font-family:monospace;}");
+    addressRow->addWidget(addressEdit, 1);
+
+    auto* copyBtn = new QPushButton(L("help.donate_copy"));
+    copyBtn->setAutoDefault(false);
+    QObject::connect(copyBtn, &QPushButton::clicked, &dialog, [copyBtn, addressEdit] {
+        if (auto* cb = QGuiApplication::clipboard()) cb->setText(kWalletAddress);
+        addressEdit->selectAll();
+        copyBtn->setText(L("help.donate_copied"));
+        QTimer::singleShot(1800, copyBtn, [copyBtn] { copyBtn->setText(L("help.donate_copy")); });
+    });
+    addressRow->addWidget(copyBtn);
+    layout->addLayout(addressRow);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    if (auto* closeBtn = buttons->button(QDialogButtonBox::Close)) {
+        closeBtn->setText(T("Close", "Закрыть", "Schließen"));
+    }
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+
+    dialog.exec();
+}
 } // namespace
 
 MainWindow::MainWindow(const QString& path, bool renderOnly)
@@ -336,6 +378,7 @@ void MainWindow::buildUi() {
 
     auto* aboutAct = add(help, L("help.about"), [this] { QMessageBox::about(this, "OpenAMK", L("help.about_body")); });
     add(help, T("Check for updates...", "Проверить обновления…", "Nach Updates suchen..."), [this] { checkForUpdates(true); });
+    add(help, L("help.donate"), [this] { showDonateDialog(this); });
     add(help, T("Example script", "Пример сценария", "Beispielskript"), [this] { example(); });
     add(help, T("Smart Click help","Как настроить умный клик","Hilfe zu Smart-Klick"),
         [this]{ showSmartClickHelp(this); },QKeySequence::HelpContents);

@@ -20,6 +20,7 @@ class QTabWidget;
 class QToolButton;
 
 namespace openamk {
+Script buildExampleScript();
 class MainWindow final : public QMainWindow {
 public:
     explicit MainWindow(const QString& path = {}, bool renderOnly = false);

@@ -56,11 +56,7 @@ void showSmartClickHelp(QWidget* parent) {
     auto font = page->font();
     if (font.pointSize()>0) font.setPointSize(font.pointSize()+1);
     page->setFont(font);
-    QString text = L("help.smart_click_body");
-    if (Localization::instance().currentLanguage()==Language::Ru) {
-        QFile file(QStringLiteral(":/docs/smart-click-ru.md"));
-        if (file.open(QIODevice::ReadOnly)) text=QString::fromUtf8(file.readAll());
-    }
+    const QString text = L("help.smart_click_body");
     page->setMarkdown(text);
     layout->addWidget(page);
     auto* close = new QDialogButtonBox(QDialogButtonBox::Close);
