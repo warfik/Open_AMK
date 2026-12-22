@@ -8,8 +8,15 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QTemporaryFile>
 #include <QtEndian>
 #include <cstring>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace openamk {
 
@@ -62,15 +69,82 @@ bool deserializeBundle(const QByteArray& raw, PackagedPayload& out, QString* err
     return true;
 }
 
+#if defined(_WIN32)
+bool embedWindowsIcon(const QString& pePath, const QString& icoPath, QString* errorOut) {
+    QFile icoFile(icoPath);
+    if (!icoFile.open(QIODevice::ReadOnly)) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot open icon file: %1").arg(icoFile.errorString());
+        return false;
+    }
+    const QByteArray ico = icoFile.readAll();
+    if (ico.size() < 22) {
+        if (errorOut) *errorOut = QStringLiteral("Invalid .ico file");
+        return false;
+    }
+    const uint16_t reserved = qFromLittleEndian<uint16_t>(ico.constData());
+    const uint16_t type = qFromLittleEndian<uint16_t>(ico.constData() + 2);
+    const uint16_t count = qFromLittleEndian<uint16_t>(ico.constData() + 4);
+    if (reserved != 0 || type != 1 || count == 0 || count > 64 ||
+        ico.size() < 6 + qint64(count) * 16) {
+        if (errorOut) *errorOut = QStringLiteral("Unsupported or corrupted .ico header");
+        return false;
+    }
+    const std::wstring wPath = QDir::toNativeSeparators(pePath).toStdWString();
+    HANDLE hUpdate = BeginUpdateResourceW(wPath.c_str(), FALSE);
+    if (!hUpdate) {
+        if (errorOut) *errorOut = QStringLiteral("BeginUpdateResource failed (error %1)").arg(GetLastError());
+        return false;
+    }
+    QByteArray grpDir;
+    grpDir.resize(6 + int(count) * 14);
+    std::memcpy(grpDir.data(), ico.constData(), 6);
+    bool ok = true;
+    for (uint16_t i = 0; i < count; ++i) {
+        const char* entry = ico.constData() + 6 + qint64(i) * 16;
+        const uint32_t bytesInRes = qFromLittleEndian<uint32_t>(entry + 8);
+        const uint32_t imgOffset = qFromLittleEndian<uint32_t>(entry + 12);
+        if (bytesInRes == 0 || quint64(imgOffset) + bytesInRes > quint64(ico.size())) {
+            ok = false;
+            if (errorOut) *errorOut = QStringLiteral("Invalid icon entry bounds");
+            break;
+        }
+        const uint16_t resId = static_cast<uint16_t>(i + 1);
+        if (!UpdateResourceW(hUpdate, RT_ICON, MAKEINTRESOURCEW(resId),
+                             MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL),
+                             const_cast<char*>(ico.constData() + imgOffset), bytesInRes)) {
+            ok = false;
+            if (errorOut) *errorOut = QStringLiteral("UpdateResource(RT_ICON) failed (error %1)").arg(GetLastError());
+            break;
+        }
+        char* grpEntry = grpDir.data() + 6 + qint64(i) * 14;
+        std::memcpy(grpEntry, entry, 12);
+        const uint16_t idLE = qToLittleEndian(resId);
+        std::memcpy(grpEntry + 12, &idLE, 2);
+    }
+    if (ok && !UpdateResourceW(hUpdate, RT_GROUP_ICON, MAKEINTRESOURCEW(1),
+                               MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL),
+                               grpDir.data(), static_cast<DWORD>(grpDir.size()))) {
+        ok = false;
+        if (errorOut) *errorOut = QStringLiteral("UpdateResource(RT_GROUP_ICON) failed (error %1)").arg(GetLastError());
+    }
+    if (!EndUpdateResourceW(hUpdate, ok ? FALSE : TRUE)) {
+        if (ok && errorOut) *errorOut = QStringLiteral("EndUpdateResource failed (error %1)").arg(GetLastError());
+        return false;
+    }
+    return ok;
+}
+#endif
+
 } // namespace
 
 bool Packager::compileToExe(const QString& runnerExePath,
                             const Script& script,
                             const PlayOptions& options,
                             const QString& outputExePath,
-                            QString* errorOut) {
+                            QString* errorOut,
+                            const CompileMetadata& metadata) {
     if (outputExePath.endsWith(QStringLiteral(".app"), Qt::CaseInsensitive)) {
-        return compileToMacAppBundle(runnerExePath, script, options, outputExePath, errorOut);
+        return compileToMacAppBundle(runnerExePath, script, options, outputExePath, errorOut, metadata);
     }
     if (script.actions.isEmpty()) {
         if (errorOut) *errorOut = QStringLiteral("Script is empty.");
@@ -114,12 +188,36 @@ bool Packager::compileToExe(const QString& runnerExePath,
     }
     const QByteArray compressed = qCompress(rawBundle, 9);
 
+    QByteArray finalStub(stubBytes.constData(), baseSize);
+#if defined(_WIN32)
+    if (!metadata.iconPath.trimmed().isEmpty()) {
+        QTemporaryFile tmpPe(QDir::tempPath() + QStringLiteral("/openamk_stub_XXXXXX.exe"));
+        if (!tmpPe.open() || tmpPe.write(finalStub) != finalStub.size()) {
+            if (errorOut) *errorOut = QStringLiteral("Cannot stage temporary executable for icon embedding.");
+            return false;
+        }
+        const QString tmpName = tmpPe.fileName();
+        tmpPe.close();
+        if (!embedWindowsIcon(tmpName, metadata.iconPath.trimmed(), errorOut)) {
+            return false;
+        }
+        QFile patched(tmpName);
+        if (!patched.open(QIODevice::ReadOnly)) {
+            if (errorOut) *errorOut = QStringLiteral("Cannot read patched executable.");
+            return false;
+        }
+        finalStub = patched.readAll();
+    }
+#else
+    Q_UNUSED(metadata);
+#endif
+
     quint64 compSizeLE = qToLittleEndian(static_cast<quint64>(compressed.size()));
     quint64 rawSizeLE = qToLittleEndian(static_cast<quint64>(rawBundle.size()));
 
     QSaveFile outFile(outputExePath);
     if (compressed.isEmpty() || !outFile.open(QIODevice::WriteOnly) ||
-        outFile.write(stubBytes.constData(), baseSize) != baseSize ||
+        outFile.write(finalStub) != finalStub.size() ||
         outFile.write(compressed) != compressed.size() ||
         outFile.write(reinterpret_cast<const char*>(&compSizeLE), 8) != 8 ||
         outFile.write(reinterpret_cast<const char*>(&rawSizeLE), 8) != 8 ||
@@ -145,7 +243,8 @@ bool Packager::compileToMacAppBundle(const QString& runnerExePath,
                                      const Script& script,
                                      const PlayOptions& options,
                                      const QString& outputAppPath,
-                                     QString* errorOut) {
+                                     QString* errorOut,
+                                     const CompileMetadata& metadata) {
     if (script.actions.isEmpty()) {
         if (errorOut) *errorOut = QStringLiteral("Script is empty.");
         return false;
@@ -224,6 +323,19 @@ bool Packager::compileToMacAppBundle(const QString& runnerExePath,
         return false;
     }
 
+    QString extraPlistKeys;
+    if (!metadata.iconPath.trimmed().isEmpty() && QFileInfo::exists(metadata.iconPath.trimmed())) {
+        const QString dstIcon = resDir + QStringLiteral("/AppIcon.icns");
+        QFile::remove(dstIcon);
+        if (QFile::copy(metadata.iconPath.trimmed(), dstIcon)) {
+            extraPlistKeys += QStringLiteral("  <key>CFBundleIconFile</key><string>AppIcon</string>\n");
+        }
+    }
+    if (!metadata.copyright.trimmed().isEmpty()) {
+        extraPlistKeys += QStringLiteral("  <key>NSHumanReadableCopyright</key><string>%1</string>\n")
+                              .arg(metadata.copyright.trimmed().toHtmlEscaped());
+    }
+
     // Write Info.plist with Accessibility & Screen Capture usage descriptions and Retina flag
     const QString plist = QStringLiteral(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -238,10 +350,11 @@ bool Packager::compileToMacAppBundle(const QString& runnerExePath,
         "  <key>CFBundlePackageType</key><string>APPL</string>\n"
         "  <key>CFBundleExecutable</key><string>%1</string>\n"
         "  <key>NSHighResolutionCapable</key><true/>\n"
+        "%2"
         "  <key>NSAppleEventsUsageDescription</key><string>OpenAMK needs Accessibility access to replay mouse and keyboard actions.</string>\n"
         "  <key>NSScreenCaptureUsageDescription</key><string>OpenAMK needs Screen Recording access to find template images on screen.</string>\n"
         "</dict>\n"
-        "</plist>\n").arg(bundleName.toHtmlEscaped());
+        "</plist>\n").arg(bundleName.toHtmlEscaped(), extraPlistKeys);
 
     QSaveFile plistOut(outputAppPath + QStringLiteral("/Contents/Info.plist"));
     const QByteArray plistUtf8 = plist.toUtf8();

@@ -5,6 +5,7 @@
 #include "core/TargetFinder.hpp"
 
 #include <QCheckBox>
+#include <QClipboard>
 #include <QColorDialog>
 #include <QComboBox>
 #include <QCursor>
@@ -1105,5 +1106,154 @@ PictureEditor::~PictureEditor() = default;
 void PictureEditor::startSnip() { d->start(Task::Snip); }
 
 bool PictureEditor::commit(Action& action, Script& script) { return d->commit(action, script); }
+
+namespace {
+class DistanceRuler final : public QDialog {
+    QImage frame;
+    QPoint originOffset;
+    QPoint p1, p2, cursor;
+    bool dragging = false;
+    bool hasMeasure = false;
+
+public:
+    QPoint globalStart, globalEnd;
+
+    DistanceRuler(QWidget* parent, QScreen* display, const QImage& image)
+        : QDialog(parent, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint),
+          frame(image), originOffset(display->geometry().topLeft()) {
+        setScreen(display);
+        setGeometry(display->geometry());
+        setCursor(Qt::CrossCursor);
+        setAttribute(Qt::WA_OpaquePaintEvent);
+        setMouseTracking(true);
+        cursor = mapFromGlobal(QCursor::pos());
+        if (!rect().contains(cursor)) cursor = rect().center();
+    }
+
+private:
+    QPoint toGlobalPx(QPoint local) const {
+        if (width() <= 0 || height() <= 0 || frame.isNull()) return originOffset + local;
+        return originOffset + QPoint(qRound(double(local.x()) * frame.width() / width()),
+                                     qRound(double(local.y()) * frame.height() / height()));
+    }
+
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.drawImage(rect(), frame);
+        p.fillRect(rect(), QColor(0, 0, 0, 55));
+        p.setPen(QPen(QColor(255, 255, 255, 160), 1, Qt::DashLine));
+        p.drawLine(cursor.x(), 0, cursor.x(), height());
+        p.drawLine(0, cursor.y(), width(), cursor.y());
+
+        QString hud;
+        if (dragging || hasMeasure) {
+            const QRect box = QRect(p1, p2).normalized();
+            p.setPen(QPen(QColor("#22c55e"), 2));
+            p.drawRect(box);
+            p.setPen(QPen(QColor("#38bdf8"), 2, Qt::DashLine));
+            p.drawLine(p1, p2);
+            const QPoint g1 = toGlobalPx(p1), g2 = toGlobalPx(p2);
+            const int dx = g2.x() - g1.x(), dy = g2.y() - g1.y();
+            const int w = std::abs(dx) + 1, h = std::abs(dy) + 1;
+            hud = QStringLiteral("Start: (%1, %2)  ·  End: (%3, %4)  ·  Δ=(%5, %6)  ·  %7×%8 px")
+                      .arg(g1.x()).arg(g1.y()).arg(g2.x()).arg(g2.y()).arg(dx).arg(dy).arg(w).arg(h);
+        } else {
+            const QPoint g = toGlobalPx(cursor);
+            QString hex;
+            if (!frame.isNull() && width() > 0 && height() > 0) {
+                const int fx = qBound(0, qRound(double(cursor.x()) * frame.width() / width()), frame.width() - 1);
+                const int fy = qBound(0, qRound(double(cursor.y()) * frame.height() / height()), frame.height() - 1);
+                hex = frame.pixelColor(fx, fy).name(QColor::HexRgb).toUpper();
+            }
+            hud = QStringLiteral("(%1, %2)  %3  ·  ")
+                      .arg(g.x()).arg(g.y()).arg(hex)
+                  + T("Drag to measure distance & rectangle · Esc cancel",
+                      "Протяните для замера расстояния и области · Esc отмена",
+                      "Ziehen zum Messen von Abstand & Bereich · Esc Abbruch");
+        }
+        QRect pill = p.fontMetrics().boundingRect(hud).adjusted(-14, -6, 14, 6);
+        pill.moveCenter(QPoint(width() / 2, cursor.y() < 80 ? height() - 36 : 36));
+        p.fillRect(pill, QColor(15, 23, 42, 230));
+        p.setPen(Qt::white);
+        p.drawText(pill, Qt::AlignCenter, hud);
+    }
+
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::RightButton) { reject(); return; }
+        if (e->button() != Qt::LeftButton) return;
+        p1 = p2 = cursor = e->position().toPoint();
+        dragging = true;
+        hasMeasure = true;
+        update();
+    }
+
+    void mouseMoveEvent(QMouseEvent* e) override {
+        cursor = e->position().toPoint();
+        if (dragging) p2 = cursor;
+        update();
+    }
+
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        if (!dragging || e->button() != Qt::LeftButton) return;
+        p2 = cursor = e->position().toPoint();
+        dragging = false;
+        globalStart = toGlobalPx(p1);
+        globalEnd = toGlobalPx(p2);
+        accept();
+    }
+};
+} // namespace
+
+void measureScreenDistance(QWidget* parent, PlatformBackend& platform) {
+    QScreen* display = QGuiApplication::screenAt(QCursor::pos());
+    if (!display) display = QGuiApplication::primaryScreen();
+    if (!display || !platform.screen) return;
+
+    QImage shot;
+    {
+        FadedWindows fade(parent);
+        QCoreApplication::processEvents();
+        QThread::msleep(60);
+        shot = platform.screen->capture(display->geometry());
+    }
+    if (shot.isNull()) return;
+
+    DistanceRuler ruler(parent, display, shot);
+    if (ruler.exec() != QDialog::Accepted) return;
+
+    const QPoint s = ruler.globalStart;
+    const QPoint e = ruler.globalEnd;
+    const int dx = e.x() - s.x(), dy = e.y() - s.y();
+    const int rx = std::min(s.x(), e.x()), ry = std::min(s.y(), e.y());
+    const int rw = std::abs(dx) + 1, rh = std::abs(dy) + 1;
+
+    QDialog res(parent);
+    res.setWindowTitle(T("Get Distance", "Линейка / Замер расстояния", "Abstand messen"));
+    auto* lay = new QVBoxLayout(&res);
+    auto* form = new QFormLayout;
+    auto addCopyRow = [&](const QString& label, const QString& text) {
+        auto* row = new QHBoxLayout;
+        auto* edit = new QLineEdit(text);
+        edit->setReadOnly(true);
+        auto* btn = new QPushButton(L("edit.copy").remove('&'));
+        QObject::connect(btn, &QPushButton::clicked, &res, [text] {
+            if (auto* cb = QGuiApplication::clipboard()) cb->setText(text);
+        });
+        row->addWidget(edit, 1);
+        row->addWidget(btn);
+        form->addRow(label, row);
+    };
+    addCopyRow(T("Start point", "Начальная точка", "Startpunkt"), QStringLiteral("%1, %2").arg(s.x()).arg(s.y()));
+    addCopyRow(T("End point", "Конечная точка", "Endpunkt"), QStringLiteral("%1, %2").arg(e.x()).arg(e.y()));
+    addCopyRow(T("Distance (dx, dy)", "Расстояние (dx, dy)", "Abstand (dx, dy)"), QStringLiteral("%1, %2").arg(dx).arg(dy));
+    addCopyRow(T("Rectangle (x, y, w, h)", "Прямоугольник (x, y, w, h)", "Rechteck (x, y, w, h)"),
+               QStringLiteral("%1, %2, %3, %4").arg(rx).arg(ry).arg(rw).arg(rh));
+    lay->addLayout(form);
+    auto* btns = new QDialogButtonBox(QDialogButtonBox::Close);
+    btns->button(QDialogButtonBox::Close)->setText(L("dlg.common.close"));
+    QObject::connect(btns, &QDialogButtonBox::rejected, &res, &QDialog::accept);
+    lay->addWidget(btns);
+    res.exec();
+}
 
 } // namespace openamk

@@ -7,6 +7,7 @@
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDir>
+#include <QDirIterator>
 #include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -311,6 +312,7 @@ void ScriptEngine::emitLog(const QString& msg) {
 void ScriptEngine::stop() {
     m_stopRequested.store(true);
     m_pauseRequested.store(false);
+    if (m_subEngine) m_subEngine->stop();
     setState(EngineState::Stopped);
 }
 
@@ -659,6 +661,10 @@ void ScriptEngine::prepare(const Script& script, const PlayOptions& options, boo
     m_breakpointPc = -1;
     m_script = script;
     m_options = options;
+    m_subEngine.reset();
+    m_subReturnVar.clear();
+    m_subScriptName.clear();
+    m_subCallPc = -1;
     m_debugMode = debugMode;
     m_pc = 0;
     m_iteration = 1;
@@ -1620,8 +1626,27 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
 
         // File & Web
         case ActionType::OpenFileOrProgram: {
-            if (m_platform.isDryRun) { outDetail = QStringLiteral("[dry] open %1").arg(sp("path")); return true; }
-            return QDesktopServices::openUrl(QUrl::fromLocalFile(sp("path")));
+            const QString target = sp("path").trimmed();
+            const bool waitClose = act.params.value("waitUntilClose", false).toBool();
+            if (m_platform.isDryRun) {
+                outDetail = QStringLiteral("[dry] open %1%2").arg(target, waitClose ? QStringLiteral(" (wait)") : QString());
+                return true;
+            }
+            if (waitClose) {
+                QProcess proc;
+                proc.start(target, QStringList{});
+                if (!proc.waitForStarted(5000)) {
+                    outDetail = QStringLiteral("Cannot start program: %1").arg(proc.errorString());
+                    return false;
+                }
+                while (proc.state() != QProcess::NotRunning) {
+                    if (!serviceEvents()) { proc.terminate(); return false; }
+                    if (proc.waitForFinished(50)) break;
+                }
+                outDetail = QStringLiteral("Exited with code %1").arg(proc.exitCode());
+                return true;
+            }
+            return QDesktopServices::openUrl(QUrl::fromLocalFile(target));
         }
         case ActionType::OpenWebsite: {
             if (m_platform.isDryRun) { outDetail = QStringLiteral("[dry] url %1").arg(sp("url")); return true; }
@@ -1694,13 +1719,15 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                 return false;
             }
             const auto folder = QDir::cleanPath(QDir::fromNativeSeparators(path));
+            const bool recursive = act.params.value("recursive", false).toBool();
             QStringList result;
             if (m_platform.isDryRun) {
                 // Compare paths lexically. Preserve the exact key for subsequent
                 // operations on this simulated file, including native separators.
                 for (auto it=m_mockFiles.cbegin(); it!=m_mockFiles.cend(); ++it) {
                     const QFileInfo info(QDir::cleanPath(QDir::fromNativeSeparators(it.key())));
-                    if (info.path() == folder && filter.match(info.fileName()).hasMatch())
+                    const bool inDir = (info.path() == folder) || (recursive && info.path().startsWith(folder + QLatin1Char('/')));
+                    if (inDir && filter.match(info.fileName()).hasMatch())
                         result.append(it.key());
                 }
             } else {
@@ -1709,9 +1736,17 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                     outDetail = QStringLiteral("Cannot read directory: %1").arg(path);
                     return false;
                 }
-                const auto files = directory.entryList(QDir::Files | QDir::Hidden | QDir::NoSymLinks, QDir::NoSort);
-                for (const auto& file : files)
-                    if (filter.match(file).hasMatch()) result.append(directory.filePath(file));
+                if (recursive) {
+                    QDirIterator it(folder, QDir::Files | QDir::Hidden | QDir::NoSymLinks, QDirIterator::Subdirectories);
+                    while (it.hasNext()) {
+                        const QString fp = it.next();
+                        if (filter.match(QFileInfo(fp).fileName()).hasMatch()) result.append(fp);
+                    }
+                } else {
+                    const auto files = directory.entryList(QDir::Files | QDir::Hidden | QDir::NoSymLinks, QDir::NoSort);
+                    for (const auto& file : files)
+                        if (filter.match(file).hasMatch()) result.append(directory.filePath(file));
+                }
             }
             result.sort(Qt::CaseSensitive);
             m_arrays.insert(name, result);
@@ -2218,6 +2253,40 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
             subOpts.repeatCount = 1;
             subOpts.repeatMinutes = 0;
             subOpts.repeatSeconds = 0; // serviceEvents checks the caller's deadline.
+            if (m_debugMode && m_stepIntoRequested) {
+                auto subPtr = std::make_unique<ScriptEngine>(m_platform);
+                subPtr->m_callDepth = m_callDepth + 1;
+                subPtr->m_caller = this;
+                subPtr->setScriptArgument(sp("argument"));
+                subPtr->m_preserveStateOnPrepare = true;
+                subPtr->m_vars = m_vars;
+                subPtr->m_arrays = m_arrays;
+                subPtr->m_mockFiles = m_mockFiles;
+                subPtr->m_mockClipboard = m_mockClipboard;
+                subPtr->m_formHandler = m_formHandler;
+                subPtr->m_inputHandler = m_inputHandler;
+                subPtr->m_data = m_data;
+                subPtr->m_lastBmpRegion = m_lastBmpRegion;
+                subPtr->m_baseDir = QFileInfo(path).absolutePath();
+                subPtr->setMessageHandler(m_messageHandler);
+                const QString subName = QFileInfo(path).fileName();
+                connect(subPtr.get(), &ScriptEngine::logMessage, this, [this, subName](const QString& msg) {
+                    emitLog(QStringLiteral("[%1] %2").arg(subName, msg));
+                });
+                connect(subPtr.get(), &ScriptEngine::beepRequested, this, &ScriptEngine::beepRequested);
+                subPtr->prepare(subScript, subOpts, true);
+                if (subPtr->state() == EngineState::Error) {
+                    outDetail = QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subPtr->lastError());
+                    return false;
+                }
+                m_subEngine = std::move(subPtr);
+                m_subReturnVar = act.params.value("var").toString().trimmed();
+                m_subScriptName = subName;
+                m_subCallPc = m_pc;
+                m_skipStepDelay = true;
+                outDetail = QStringLiteral("Stepping into %1").arg(subName);
+                return true;
+            }
             const ExecutionResult subRes = sub.executeSync(subScript, subOpts);
 
             m_vars = sub.m_vars;
@@ -2249,11 +2318,13 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
     return false;
 }
 
-bool ScriptEngine::stepOnce(bool manual) {
+bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
     if (m_busy || m_state == EngineState::Idle || m_state == EngineState::Error ||
         m_state == EngineState::Completed || m_state == EngineState::Stopped) return false;
     QScopedValueRollback guard(m_busy, true);
     if (m_stopRequested.load()) {
+        if (m_subEngine) m_subEngine->stop();
+        m_subEngine.reset();
         setState(EngineState::Stopped);
         return false;
     }
@@ -2263,6 +2334,45 @@ bool ScriptEngine::stepOnce(bool manual) {
     } else if (m_state == EngineState::Paused) {
         return true;
     }
+    if (m_subEngine) {
+        const bool subMore = m_subEngine->stepOnce(manual, stepInto);
+        m_vars = m_subEngine->m_vars;
+        m_arrays = m_subEngine->m_arrays;
+        m_mockFiles = m_subEngine->m_mockFiles;
+        m_mockClipboard = m_subEngine->m_mockClipboard;
+        m_data = m_subEngine->m_data;
+        m_lastBmpRegion = m_subEngine->m_lastBmpRegion;
+        emit variablesChanged(m_vars);
+        if (subMore) return true;
+        const bool subOk = (m_subEngine->state() != EngineState::Error);
+        const QString subErr = m_subEngine->lastError();
+        const QString subRet = m_subEngine->m_returnValue;
+        const int callPc = m_subCallPc;
+        const QString retVar = m_subReturnVar;
+        const QString subName = m_subScriptName;
+        m_subEngine.reset();
+        m_subCallPc = -1;
+        m_subReturnVar.clear();
+        m_subScriptName.clear();
+        if (!subOk) {
+            m_lastError = QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subErr);
+            if (m_options.stopOnError) {
+                setState(EngineState::Error);
+                emitLog(QStringLiteral("[ERROR] %1").arg(m_lastError));
+                return false;
+            }
+        } else if (!retVar.isEmpty()) {
+            setVariable(retVar, subRet);
+        }
+        m_pc = (callPc >= 0 ? callPc + 1 : m_pc + 1);
+        if (m_pc >= m_script.actions.size() && m_options.repeatCount != 0 && m_iteration >= m_options.repeatCount) {
+            setState(EngineState::Completed);
+            emitLog(QStringLiteral("[DONE] Completed %1 step(s).").arg(m_stepsExecuted));
+            return false;
+        }
+        return true;
+    }
+    m_stepIntoRequested = stepInto;
     if (playbackExpired()) {
         setState(EngineState::Completed);
         emitLog(QStringLiteral("[DONE] Max duration reached."));
@@ -2345,6 +2455,10 @@ bool ScriptEngine::stepOnce(bool manual) {
         m_loopStack.last().startIndex == curIdx && m_loopStack.last().durationMs)
         m_loopStack.last().startedMs = activeTimeMs();
 
+    if (m_subEngine) {
+        // Defer advancing caller PC until sub-script stepping finishes.
+        return true;
+    }
     return advance(nextPcOverride >= 0 ? nextPcOverride : curIdx + 1);
 }
 

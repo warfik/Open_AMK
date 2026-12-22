@@ -10,6 +10,7 @@ namespace openamk {
 // Captures a template region from the screen under the cursor while fading parent windows.
 // Returns true if the user confirmed a non-empty selection.
 bool captureScreenTemplate(QWidget* parent, PlatformBackend& platform, QImage& outImage);
+void measureScreenDistance(QWidget* parent, PlatformBackend& platform);
 void showSmartClickHelp(QWidget* parent);
 
 class PictureEditor : public QWidget {

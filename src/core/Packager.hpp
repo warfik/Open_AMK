@@ -6,6 +6,11 @@
 
 namespace openamk {
 
+struct CompileMetadata {
+    QString iconPath;
+    QString copyright;
+};
+
 struct PackagedPayload {
     Script script;
     PlayOptions playOptions;
@@ -24,13 +29,15 @@ public:
                              const Script& script,
                              const PlayOptions& options,
                              const QString& outputExePath,
-                             QString* errorOut = nullptr);
+                             QString* errorOut = nullptr,
+                             const CompileMetadata& metadata = {});
 
     static bool compileToMacAppBundle(const QString& runnerExePath,
                                       const Script& script,
                                       const PlayOptions& options,
                                       const QString& outputAppPath,
-                                      QString* errorOut = nullptr);
+                                      QString* errorOut = nullptr,
+                                      const CompileMetadata& metadata = {});
 
     static std::optional<PackagedPayload> extractFromFile(const QString& exeOrResourcePath,
                                                           QString* errorOut = nullptr);

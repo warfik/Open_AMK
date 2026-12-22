@@ -1199,6 +1199,140 @@ int main(int argc, char** argv) {
             CHECK(Localization::instance().usesSystemLanguage());
             CHECK(Localization::instance().currentLanguage() == Localization::detectSystemLanguage());
         }
+
+        // Phase 1-4 parity tests: string/data/log/power/form-rect/FindScreenImages/ScreenMonitor/Alias/SetScriptOptions/recursive FindFiles/StepInto-Over/Packager metadata
+        {
+            // Synthetic 160x100 screen with TWO identical 12x12 orange-and-blue targets at (20,20) and (100,50)
+            QImage mockScreen(160, 100, QImage::Format_ARGB32);
+            mockScreen.fill(QColor(25, 30, 40));
+            QImage tpl(12, 12, QImage::Format_ARGB32);
+            for (int y = 0; y < 12; ++y)
+                for (int x = 0; x < 12; ++x)
+                    tpl.setPixelColor(x, y, ((x + y) % 2 == 0) ? QColor(240, 140, 20) : QColor(40, 170, 245));
+            auto stamp = [&](int ox, int oy) {
+                for (int y = 0; y < 12; ++y)
+                    for (int x = 0; x < 12; ++x)
+                        mockScreen.setPixelColor(ox + x, oy + y, tpl.pixelColor(x, y));
+            };
+            stamp(20, 20);
+            stamp(100, 50);
+            const QString tplPath = tmp.path() + "/multi_tpl.png";
+            CHECK(tpl.save(tplPath));
+
+            // Create nested directory for recursive FindFiles + IsDir + CreateLog
+            const QString nestedDir = tmp.path() + "/scan_root/sub_a";
+            CHECK(QDir().mkpath(nestedDir));
+            {
+                QFile f1(tmp.path() + "/scan_root/a.txt"); CHECK(f1.open(QIODevice::WriteOnly)); f1.write("1");
+                QFile f2(nestedDir + "/b.txt"); CHECK(f2.open(QIODevice::WriteOnly)); f2.write("2");
+            }
+
+            ScriptEngine pe(createDryRunPlatform(mockScreen));
+            auto ps = script({
+                act(A::ReverseFindSubString, {{"value", "ab-cd-ab-ef"}, {"search", "ab"}, {"var", "rfind"}}),
+                act(A::StringGetChar, {{"value", "Привет"}, {"index", "1"}, {"var", "ch1"}}),
+                act(A::StringSetChar, {{"value", "Hello"}, {"index", "0"}, {"char", "J"}, {"var", "jello"}}),
+                act(A::StringToNumber, {{"value", "0x2A"}, {"fallback", "0"}, {"var", "numHex"}}),
+                act(A::StringToNumber, {{"value", "oops"}, {"fallback", "99"}, {"var", "numDef"}}),
+                act(A::NamedData_Create, {{"name", "nd"}}),
+                act(A::NamedData_Set, {{"name", "nd"}, {"key", "b"}, {"value", "2"}}),
+                act(A::NamedData_Set, {{"name", "nd"}, {"key", "a"}, {"value", "1"}}),
+                act(A::NamedData_Print, {{"name", "nd"}, {"var", "ndOut"}}),
+                act(A::CreateLog, {{"path", tmp.path() + "/logs/run.log"}, {"value", "hello log"}}),
+                act(A::IsDir, {{"path", tmp.path() + "/logs"}, {"var", "isDirMock"}}),
+                act(A::ShutdownComputer, {{"immediate", false}, {"timeoutSec", "10"}}),
+                act(A::RebootComputer, {{"immediate", true}, {"timeoutSec", "0"}}),
+                act(A::LogoffComputer, {{"immediate", false}, {"timeoutSec", "0"}}),
+                act(A::CreateDialog, {{"form", "dlg"}, {"title", "Test"}, {"width", "320"}, {"height", "240"}}),
+                act(A::CreateEdit, {{"form", "dlg"}, {"id", "ed1"}, {"value", ""}, {"x", "15"}, {"y", "25"}, {"width", "120"}, {"height", "24"}, {"var", "v"}}),
+                act(A::GetClientWidth, {{"form", "dlg"}, {"var", "cw"}}),
+                act(A::GetClientHeight, {{"form", "dlg"}, {"var", "ch"}}),
+                act(A::GetRectInParent, {{"form", "dlg"}, {"id", "ed1"}, {"name", "edRect"}}),
+                act(A::Rect_GetX, {{"name", "edRect"}, {"var", "rx"}}),
+                act(A::Rect_GetWidth, {{"name", "edRect"}, {"var", "rw"}}),
+                act(A::EndWindow, {{"form", "dlg"}}),
+                act(A::FindScreenImages, {{"name", tplPath}, {"arrayX", "xs"}, {"arrayY", "ys"}, {"similarity", "90"}, {"var", "matchCnt"}}),
+                act(A::EnableScreenMonitor, {{"x", "0"}, {"y", "0"}, {"width", "40"}, {"height", "40"}, {"timeoutMs", "100"}, {"threshold", "1.0"}, {"var", "monChanged"}}),
+                act(A::Alias, {{"name", "myAlias"}, {"value", "val_${numHex}"}}),
+                act(A::SetScriptOptions, {{"speedPercent", "150"}, {"stopOnError", "1"}, {"moveCursorTopLeft", "0"}}),
+                act(A::OpenFileOrProgram, {{"path", "notepad.exe"}, {"waitUntilClose", true}})
+            });
+            const auto pres = pe.executeSync(ps);
+            CHECK(pres.success);
+            CHECK(pres.finalVariables.value("rfind") == "6");
+            CHECK(pres.finalVariables.value("ch1") == QString::fromUtf8("р"));
+            CHECK(pres.finalVariables.value("jello") == "Jello");
+            CHECK(pres.finalVariables.value("numHex") == "42");
+            CHECK(pres.finalVariables.value("numDef") == "99");
+            CHECK(pres.finalVariables.value("ndOut") == "a=1\nb=2");
+            CHECK(pres.finalVariables.value("isDirMock") == "1");
+            CHECK(pres.finalVariables.value("cw") == "320");
+            CHECK(pres.finalVariables.value("ch") == "240");
+            CHECK(pres.finalVariables.value("rx") == "15");
+            CHECK(pres.finalVariables.value("rw") == "120");
+            CHECK(pres.finalVariables.value("matchCnt") == "2");
+            CHECK(pres.finalArrays.value("xs").size() == 2);
+            CHECK(pres.finalVariables.value("monChanged") == "0");
+            CHECK(pres.finalVariables.value("myAlias") == "val_42");
+
+            // Live filesystem recursive FindFiles + IsDir + CreateLog
+            auto liveFs = createDryRunPlatform();
+            liveFs.isDryRun = false;
+            ScriptEngine liveE(liveFs);
+            const auto fsRes = liveE.executeSync(script({
+                act(A::FindFiles, {{"path", tmp.path() + "/scan_root"}, {"mask", "*.txt"}, {"name", "flat"}, {"recursive", false}}),
+                act(A::FindFiles, {{"path", tmp.path() + "/scan_root"}, {"mask", "*.txt"}, {"name", "deep"}, {"recursive", true}}),
+                act(A::IsDir, {{"path", nestedDir}, {"var", "dirReal"}}),
+                act(A::CreateLog, {{"path", tmp.path() + "/real_log/out.log"}, {"value", "entry-1"}})
+            }));
+            CHECK(fsRes.success);
+            CHECK(fsRes.finalArrays.value("flat").size() == 1);
+            CHECK(fsRes.finalArrays.value("deep").size() == 2);
+            CHECK(fsRes.finalVariables.value("dirReal") == "1");
+            CHECK(QFileInfo::exists(tmp.path() + "/real_log/out.log"));
+
+            // Debugger Step Into vs Step Over on CallScript
+            const QString childPath = tmp.path() + "/dbg_child.oamk";
+            CHECK(ScriptIO::saveToFile(childPath, script({
+                act(A::SetVariable, {{"var", "c1"}, {"value", "10"}}),
+                act(A::ExitScript, {{"value", "77"}})
+            })));
+            const Script parentScr = script({
+                act(A::CallScript, {{"path", childPath}, {"var", "ret"}}),
+                act(A::SetVariable, {{"var", "after"}, {"value", "done"}})
+            });
+            ScriptEngine dbg(createDryRunPlatform());
+            dbg.prepare(parentScr, PlayOptions{}, true);
+            CHECK(dbg.stepOnce(true, true));  // Step Into CallScript -> enters child
+            CHECK(dbg.isInSubscript());
+            CHECK(dbg.stepOnce(true, true));  // Child step 1: c1=10
+            CHECK(dbg.variables().value("c1") == "10");
+            CHECK(dbg.stepOnce(true, true));  // Child step 2: ExitScript(77) -> returns to parent
+            CHECK(!dbg.isInSubscript());
+            CHECK(dbg.variables().value("ret") == "77");
+            CHECK(!dbg.stepOnce(true, true)); // Parent step 2: after=done -> completes
+            CHECK(dbg.variables().value("after") == "done");
+
+            // Step Over executes entire sub-script in one step
+            dbg.prepare(parentScr, PlayOptions{}, true);
+            CHECK(dbg.stepOnce(true, false));
+            CHECK(!dbg.isInSubscript());
+            CHECK(dbg.variables().value("ret") == "77");
+            CHECK(!dbg.stepOnce(true, false));
+            CHECK(dbg.variables().value("after") == "done");
+
+            // Packager macOS bundle metadata copyright check
+            const QString dummyStub = tmp.path() + "/dummy_stub";
+            { QFile sf(dummyStub); CHECK(sf.open(QIODevice::WriteOnly)); sf.write("STUBBIN"); }
+            const QString appOut = tmp.path() + "/MetaTest.app";
+            CompileMetadata meta;
+            meta.copyright = QStringLiteral("Copyright 2026 Juri Warfolomejew");
+            QString pkgErr;
+            CHECK(Packager::compileToMacAppBundle(dummyStub, parentScr, PlayOptions{}, appOut, &pkgErr, meta));
+            QFile plistF(appOut + "/Contents/Info.plist");
+            CHECK(plistF.open(QIODevice::ReadOnly));
+            CHECK(QString::fromUtf8(plistF.readAll()).contains(QStringLiteral("Juri Warfolomejew")));
+        }
     }
     std::cout << checks << " checks, " << failed << " failures." << std::endl;
     if (failed) return 1;

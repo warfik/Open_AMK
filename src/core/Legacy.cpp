@@ -139,7 +139,12 @@ const QMap<A,QStringList> resultSignatures={
     {A::NamedData_Get,{"name","key"}},{A::NamedData_GetSize,{"name"}},{A::NamedData_HasKey,{"name","key"}},{A::NamedData_ToJSON,{"name"}},
     {A::GetModuleBaseAddress,{"proc","module"}},{A::ReadProcessMemoryInt,{"proc","address"}},{A::ReadProcessMemoryByte,{"proc","address"}},
     {A::Solve,{"name"}},{A::BinData_GetSize,{"name"}},{A::BinData_GetByte,{"name","#index"}},{A::BinData_ToHex,{"name"}},
-    {A::GetCPUID,{}},{A::SendMessage,{"title","message","wParam","lParam"}},{A::WindowFromPoint,{"#x","#y"}}
+    {A::GetCPUID,{}},{A::SendMessage,{"title","message","wParam","lParam"}},{A::WindowFromPoint,{"#x","#y"}},
+    {A::ReverseFindSubString,{"value","search"}},{A::StringGetChar,{"value","#index"}},{A::StringSetChar,{"value","#index","char"}},
+    {A::StringToNumber,{"value","fallback"}},{A::NamedData_Print,{"name"}},{A::IsDir,{"path"}},
+    {A::GetClientWidth,{"form"}},{A::GetClientHeight,{"form"}},
+    {A::FindScreenImages,{"name","arrayX","arrayY","#similarity"}},
+    {A::EnableScreenMonitor,{"#x","#y","#width","#height","#timeoutMs","threshold"}}
 };
 const QMap<A,QStringList> statementSignatures={
     {A::CopyFile,{"src","dst"}},{A::DeleteFile,{"path"}},{A::SetClipboardHtml,{"value"}},
@@ -161,7 +166,12 @@ const QMap<A,QStringList> statementSignatures={
     {A::MoveWindowToCenter,{"title"}},
     {A::AlignLeft,{"title","reference","#value"}},{A::AlignRight,{"title","reference","#value"}},
     {A::AlignTop,{"title","reference","#value"}},{A::AlignBottom,{"title","reference","#value"}},
-    {A::AlignHMid,{"title","reference","#value"}},{A::AlignVMid,{"title","reference","#value"}}
+    {A::AlignHMid,{"title","reference","#value"}},{A::AlignVMid,{"title","reference","#value"}},
+    {A::CreateLog,{"path","value"}},
+    {A::ShutdownComputer,{"#immediate","#timeoutSec"}},{A::RebootComputer,{"#immediate","#timeoutSec"}},{A::LogoffComputer,{"#immediate","#timeoutSec"}},
+    {A::GetRectInParent,{"form","id","name"}},
+    {A::Alias,{"name","value"}},
+    {A::SetScriptOptions,{"speedPercent","stopOnError","moveCursorTopLeft"}}
 };
 void checkText(const QString& text,const QString& step){
     require(!text.contains(QChar::Null) && !text.contains('$') && text.count('%')<2 && text.size()<524288,step+" unsupported literal");

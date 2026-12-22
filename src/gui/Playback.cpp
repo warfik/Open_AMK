@@ -642,6 +642,17 @@ void MainWindow::compile() {
 #endif
     form->addRow(L("dlg.compile.runner"), makeBrowse(runnerEdit, false, exeFilter));
     form->addRow(L("dlg.compile.output"), makeBrowse(outEdit, true, exeFilter));
+    auto* iconEdit = new QLineEdit;
+    iconEdit->setPlaceholderText(T("Optional (.ico / .icns)", "Необязательно (.ico / .icns)", "Optional (.ico / .icns)"));
+#if defined(Q_OS_MACOS)
+    const QString iconFilter = QStringLiteral("macOS Icon (*.icns);;All files (*)");
+#else
+    const QString iconFilter = QStringLiteral("Icon (*.ico);;All files (*)");
+#endif
+    form->addRow(T("Icon", "Иконка", "Symbol"), makeBrowse(iconEdit, false, iconFilter));
+    auto* copyEdit = new QLineEdit;
+    copyEdit->setPlaceholderText(T("Optional copyright notice", "Необязательно: авторские права", "Optionaler Urheberrechtshinweis"));
+    form->addRow(T("Copyright", "Авторские права", "Urheberrecht"), copyEdit);
 #ifdef Q_OS_WIN
     auto* note = new QLabel(T("Use a separate folder. OpenAMK will copy the required Qt DLLs there.",
         "Выберите отдельную папку. OpenAMK скопирует туда необходимые библиотеки Qt.",
@@ -688,8 +699,11 @@ void MainWindow::compile() {
         return;
     }
 #endif
+    CompileMetadata meta;
+    meta.iconPath = iconEdit->text().trimmed();
+    meta.copyright = copyEdit->text().trimmed();
     QString err;
-    if (!Packager::compileToExe(runner, script, playOptions(), output, &err)) {
+    if (!Packager::compileToExe(runner, script, playOptions(), output, &err, meta)) {
         showError(err);
         return;
     }
@@ -927,12 +941,14 @@ void MainWindow::syncState() {
 
     for (auto* a : mutating) a->setEnabled(!isBusy);
     for (auto* a : selectionOnly) a->setEnabled(!isBusy && hasSel);
-    if (exportRecord || expandRecord) {
+    if (exportRecord || expandRecord || exportPicAct) {
         const auto rows = table->selectionModel()->selectedRows();
-        const bool isRecRow = !isBusy && rows.size()==1 && rows.first().row()<script.actions.size() &&
-                              script.actions.at(rows.first().row()).type==A::PlayRecord;
+        const bool single = !isBusy && rows.size() == 1 && rows.first().row() < script.actions.size();
+        const bool isRecRow = single && script.actions.at(rows.first().row()).type == A::PlayRecord;
+        const bool hasPic = single && !script.actions.at(rows.first().row()).params.value("imageId").toString().isEmpty();
         if (exportRecord) exportRecord->setEnabled(isRecRow);
         if (expandRecord) expandRecord->setEnabled(isRecRow);
+        if (exportPicAct) exportPicAct->setEnabled(hasPic);
     }
     if (undo) undo->setEnabled(!isBusy && history.canUndo());
     if (redo) redo->setEnabled(!isBusy && history.canRedo());
@@ -968,7 +984,9 @@ void MainWindow::syncState() {
     }
     statusBar()->setVisible(isBusy || native.isWayland);
     if (stopAction) stopAction->setEnabled(isPlaying || isRec);
-    if (stepAction) stepAction->setEnabled((isPlaying && !engine.isBusy()) || (!isBusy && !script.actions.isEmpty()));
+    const bool canStep = (isPlaying && !engine.isBusy()) || (!isBusy && !script.actions.isEmpty());
+    if (stepAction) stepAction->setEnabled(canStep);
+    if (stepIntoAction) stepIntoAction->setEnabled(canStep);
     if (rail) rail->setEnabled(!isBusy);
     if (empty) empty->setEnabled(!isBusy);
     if (playPanel) playPanel->setEnabled(!isBusy);
@@ -1151,6 +1169,216 @@ void MainWindow::batchDelay() {
         else a.delayMs=value;
     }
     commit(std::move(draft), table->currentRow());
+}
+
+void MainWindow::batchSteps() {
+    if (script.actions.isEmpty()) return;
+    QDialog d(this);
+    d.setWindowTitle(T("Batch Enable / Disable / Delete", "Пакетное управление шагами", "Stapel: Aktivieren / Deaktivieren / Löschen"));
+    auto* form = new QFormLayout(&d);
+    auto* opBox = new QComboBox;
+    opBox->addItems({T("Enable", "Включить", "Aktivieren"),
+                     T("Disable", "Отключить", "Deaktivieren"),
+                     T("Delete", "Удалить", "Löschen")});
+    auto* scopeBox = new QComboBox;
+    scopeBox->addItems({T("Selected steps", "Выделенные шаги", "Markierte Schritte"),
+                        T("Step range", "Диапазон шагов", "Schrittbereich"),
+                        T("Matching text", "По фильтру текста", "Nach Textfilter")});
+    if (selected().isEmpty()) scopeBox->setCurrentIndex(1);
+    auto* rangeRow = new QHBoxLayout;
+    auto* fromSpin = new QSpinBox;
+    fromSpin->setRange(1, int(script.actions.size()));
+    fromSpin->setValue(1);
+    auto* toSpin = new QSpinBox;
+    toSpin->setRange(1, int(script.actions.size()));
+    toSpin->setValue(int(script.actions.size()));
+    rangeRow->addWidget(fromSpin);
+    rangeRow->addWidget(new QLabel(QStringLiteral("—")));
+    rangeRow->addWidget(toSpin);
+    auto* filterEdit = new QLineEdit;
+    filterEdit->setPlaceholderText(T("Text in step description…", "Текст в описании шага…", "Text in Schrittbeschreibung…"));
+    form->addRow(L("dlg.batch.mode"), opBox);
+    form->addRow(T("Scope", "Область", "Bereich"), scopeBox);
+    form->addRow(T("Range", "Диапазон", "Bereich"), rangeRow);
+    form->addRow(T("Filter", "Фильтр", "Filter"), filterEdit);
+    auto syncScope = [=](int idx) {
+        fromSpin->setEnabled(idx == 1);
+        toSpin->setEnabled(idx == 1);
+        filterEdit->setEnabled(idx == 2);
+    };
+    connect(scopeBox, QOverload<int>::of(&QComboBox::currentIndexChanged), &d, syncScope);
+    syncScope(scopeBox->currentIndex());
+    auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    form->addRow(btns);
+    connect(btns, &QDialogButtonBox::accepted, &d, &QDialog::accept);
+    connect(btns, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+    if (d.exec() != QDialog::Accepted) return;
+
+    QList<int> targets;
+    const int scope = scopeBox->currentIndex();
+    if (scope == 0) {
+        targets = selected();
+    } else if (scope == 1) {
+        const int a = std::min(fromSpin->value(), toSpin->value()) - 1;
+        const int b = std::max(fromSpin->value(), toSpin->value()) - 1;
+        for (int i = a; i <= b && i < script.actions.size(); ++i) targets.append(i);
+    } else {
+        const QString needle = filterEdit->text().trimmed();
+        for (int i = 0; i < script.actions.size(); ++i) {
+            if (needle.isEmpty() || describeStep(script.actions.at(i)).contains(needle, Qt::CaseInsensitive))
+                targets.append(i);
+        }
+    }
+    if (targets.isEmpty()) return;
+
+    Script draft = script;
+    const int op = opBox->currentIndex();
+    if (op == 2) {
+        std::sort(targets.begin(), targets.end(), std::greater<int>());
+        for (int idx : targets) draft.actions.removeAt(idx);
+        const auto keep = referencedImages(draft.actions);
+        for (auto it = draft.embeddedImages.begin(); it != draft.embeddedImages.end();) {
+            if (!keep.contains(it.key())) it = draft.embeddedImages.erase(it);
+            else ++it;
+        }
+    } else {
+        for (int idx : targets) draft.actions[idx].enabled = (op == 0);
+    }
+    commit(std::move(draft), std::min(table->currentRow(), int(draft.actions.size()) - 1));
+}
+
+void MainWindow::dumpLog() {
+    if (!log || log->toPlainText().trimmed().isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("OpenAMK"),
+            T("Execution log is empty.", "Журнал выполнения пуст.", "Das Ausführungsprotokoll ist leer."));
+        return;
+    }
+    QString outPath = QFileDialog::getSaveFileName(
+        this, T("Dump Execution Log", "Сохранить журнал выполнения", "Ausführungsprotokoll speichern"),
+        QDir::homePath() + QStringLiteral("/openamk_log.txt"), QStringLiteral("Text (*.txt)"));
+    if (outPath.isEmpty()) return;
+    if (!outPath.endsWith(QStringLiteral(".txt"), Qt::CaseInsensitive)) outPath += QStringLiteral(".txt");
+    QSaveFile f(outPath);
+    const QByteArray bytes = log->toPlainText().toUtf8();
+    if (!f.open(QIODevice::WriteOnly) || f.write(bytes) != bytes.size() || !f.commit()) {
+        showError(f.errorString());
+        return;
+    }
+    status->setText(T("Log saved: %1", "Журнал сохранён: %1", "Protokoll gespeichert: %1").arg(QFileInfo(outPath).fileName()));
+}
+
+void MainWindow::exportPicture() {
+    const auto rows = selected();
+    if (rows.size() != 1) return;
+    const Action& a = script.actions.at(rows.first());
+    const QString imgId = a.params.value("imageId").toString();
+    if (imgId.isEmpty() || !script.embeddedImages.contains(imgId)) return;
+    QString outPath = QFileDialog::getSaveFileName(
+        this, T("Export Picture", "Экспорт картинки", "Bild exportieren"),
+        QDir::homePath() + QStringLiteral("/template.png"), QStringLiteral("PNG (*.png);;BMP (*.bmp)"));
+    if (outPath.isEmpty()) return;
+    const QImage img = VisionEngine::decodePng(script.embeddedImages.value(imgId));
+    if (img.isNull() || !img.save(outPath)) {
+        showError(T("Failed to export picture.", "Не удалось сохранить картинку.", "Bild konnte nicht exportiert werden."));
+    }
+}
+
+void MainWindow::batchImport() {
+    const QStringList files = QFileDialog::getOpenFileNames(
+        this, T("Batch Import", "Пакетный импорт", "Stapelimport"),
+        filename.isEmpty() ? QDir::homePath() : QFileInfo(filename).absolutePath(),
+        QStringLiteral("Scripts & Images (*.oamk *.amk *.png *.bmp)"));
+    if (files.isEmpty()) return;
+    Script draft = script;
+    const int startPos = int(draft.actions.size());
+    int added = 0;
+    for (const QString& fp : files) {
+        const QString lower = fp.toLower();
+        if (lower.endsWith(QStringLiteral(".png")) || lower.endsWith(QStringLiteral(".bmp"))) {
+            QImage img(fp);
+            if (img.isNull()) continue;
+            const QByteArray png = VisionEngine::encodePng(img);
+            if (png.isEmpty()) continue;
+            const QString id = QStringLiteral("img_") + QUuid::createUuid().toString(QUuid::Id128);
+            draft.embeddedImages.insert(id, png);
+            Action a;
+            a.type = A::SearchPicture;
+            a.comment = QFileInfo(fp).completeBaseName();
+            a.delayMs = options.defaultDelayMs;
+            a.params = {{"imageId", id}, {"similarity", 90}, {"timeoutMs", 5000}, {"clickOnFound", true}};
+            draft.actions.append(std::move(a));
+            ++added;
+        } else {
+            Script part;
+            QString err;
+            if (!ScriptIO::loadFromFile(fp, part, &err)) continue;
+            QHash<QString, QString> remap;
+            for (auto it = part.embeddedImages.cbegin(); it != part.embeddedImages.cend(); ++it) {
+                QString nid = it.key();
+                if (draft.embeddedImages.contains(nid))
+                    nid = QStringLiteral("img_") + QUuid::createUuid().toString(QUuid::Id128);
+                draft.embeddedImages.insert(nid, it.value());
+                remap.insert(it.key(), nid);
+            }
+            for (Action act : part.actions) {
+                act.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                for (const char* k : imageKeys) {
+                    const QString oldId = act.params.value(k).toString();
+                    if (remap.contains(oldId)) act.params.insert(k, remap.value(oldId));
+                }
+                draft.actions.append(std::move(act));
+                ++added;
+            }
+        }
+    }
+    if (added > 0) commit(std::move(draft), startPos);
+}
+
+void MainWindow::quickInput() {
+    QDialog d(this);
+    d.setWindowTitle(T("Quick Input", "Быстрый ввод команды", "Schnelleingabe"));
+    d.resize(460, 380);
+    auto* lay = new QVBoxLayout(&d);
+    auto* filter = new QLineEdit;
+    filter->setPlaceholderText(T("Type action name or function…", "Введите название действия или функции…", "Aktions- oder Funktionsnamen eingeben…"));
+    auto* list = new QListWidget;
+    lay->addWidget(filter);
+    lay->addWidget(list, 1);
+
+    struct Entry { A type; QString display; QString id; };
+    QVector<Entry> all;
+    for (int i = int(A::MouseMove); i <= int(A::PlayRecord); ++i) {
+        const auto t = static_cast<A>(i);
+        const QString id = actionTypeToString(t);
+        const QString lbl = actionLabel(t);
+        all.append({t, lbl == id ? id : QStringLiteral("%1  (%2)").arg(lbl, id), id});
+    }
+
+    auto populate = [&](const QString& q) {
+        list->clear();
+        const QString needle = q.trimmed();
+        for (const auto& e : all) {
+            if (needle.isEmpty() || e.display.contains(needle, Qt::CaseInsensitive) || e.id.contains(needle, Qt::CaseInsensitive)) {
+                auto* item = new QListWidgetItem(e.display);
+                item->setData(Qt::UserRole, int(e.type));
+                list->addItem(item);
+            }
+        }
+        if (list->count() > 0) list->setCurrentRow(0);
+    };
+    populate({});
+    connect(filter, &QLineEdit::textChanged, &d, populate);
+    connect(filter, &QLineEdit::returnPressed, &d, [&d, list] { if (list->currentItem()) d.accept(); });
+    connect(list, &QListWidget::itemDoubleClicked, &d, [&d](QListWidgetItem*) { d.accept(); });
+
+    auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    lay->addWidget(btns);
+    connect(btns, &QDialogButtonBox::accepted, &d, &QDialog::accept);
+    connect(btns, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+    filter->setFocus();
+    if (d.exec() != QDialog::Accepted || !list->currentItem()) return;
+    const auto chosen = static_cast<A>(list->currentItem()->data(Qt::UserRole).toInt());
+    insert(chosen, false);
 }
 
 void MainWindow::rename() {
@@ -1348,7 +1576,7 @@ void MainWindow::start(bool debug, const QString& externalFile) {
     }
     playing = true;
     bindShortcuts();
-    status->setText(debug ? T("F10 to step, F6 to run", "F10 — шаг, F6 — продолжить", "F10 für Schritt, F6 für Start")
+    status->setText(debug ? T("F7 Step Into · F8/F10 Step Over · F6 Run", "F7 шаг внутрь · F8/F10 шаг поверх · F6 старт", "F7 Hinein · F8/F10 Überspringen · F6 Start")
                           : L("msg.playing"));
     if (debug) table->selectRow(0);
 
@@ -1376,13 +1604,13 @@ void MainWindow::pause() {
     syncState();
 }
 
-void MainWindow::runStep(bool manual) {
+void MainWindow::runStep(bool manual, bool stepInto) {
     if (!active()) {
         start(true);
         if (!active()) return;
     }
     if (engine.isBusy()) return;
-    const bool more = engine.stepOnce(manual);
+    const bool more = engine.stepOnce(manual, stepInto);
     if (!more && playing) {
         playing = false;
         external = false;
@@ -1537,6 +1765,18 @@ void MainWindow::endRecording() {
     }
 
     insertRecording(std::move(events));
+    if (options.record.spyMode && options.record.spyAutoSave && !script.actions.isEmpty()) {
+        const QString dirPath = filename.isEmpty()
+            ? QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + QStringLiteral("/OpenAMK")
+            : QFileInfo(filename).absolutePath();
+        QDir().mkpath(dirPath);
+        const QString autoPath = QDir(dirPath).filePath(
+            QStringLiteral("SpyModeAutoSaved_%1.oamk").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd_HH-mm-ss"))));
+        QString saveErr;
+        if (ScriptIO::saveToFile(autoPath, script, &saveErr)) {
+            status->setText(T("Auto-saved: %1", "Автосохранено: %1", "Automatisch gespeichert: %1").arg(QFileInfo(autoPath).fileName()));
+        }
+    }
     syncState();
 }
 

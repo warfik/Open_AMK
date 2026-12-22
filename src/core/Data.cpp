@@ -1,6 +1,7 @@
 #include "core/Engine.hpp"
 #include "core/Automation.hpp"
 #include "core/Expression.hpp"
+#include "core/Vision.hpp"
 #include "core/WinExtras.hpp"
 #include <QMimeData>
 #include <QDir>
@@ -1281,6 +1282,221 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
             if(!waitInterval(30))return false;
         }
         return output(cb->text());
+    }
+    if(t==A::ReverseFindSubString)return count(value.lastIndexOf(val("search")));
+    if(t==A::StringGetChar || t==A::StringSetChar) {
+        auto u=value.toStdU32String();
+        bool ok=false;
+        const int idx=val("index","0").toInt(&ok);
+        if(!ok || idx<0 || size_t(idx)>=u.size())return fail("Character index out of range");
+        if(t==A::StringGetChar) {
+            const char32_t cp=u[size_t(idx)];
+            return output(QString::fromUcs4(&cp,1));
+        }
+        const auto rep=val("char").toStdU32String();
+        if(rep.empty())return fail("Replacement character is empty");
+        u[size_t(idx)]=rep[0];
+        return output(QString::fromStdU32String(u));
+    }
+    if(t==A::StringToNumber) {
+        const QString s=value.trimmed();
+        bool ok=false;
+        if(s.startsWith(QStringLiteral("0x"),Qt::CaseInsensitive)) {
+            const qint64 iv=s.toLongLong(&ok,16);
+            if(ok)return output(QString::number(iv));
+        } else {
+            const double dv=s.toDouble(&ok);
+            if(ok && std::isfinite(dv))return output(ExpressionEvaluator::formatNumber(dv));
+        }
+        return output(val("fallback","0"));
+    }
+    if(t==A::NamedData_Print) {
+        if(!context.maps.contains(name))return fail("Unknown NamedData: "+name);
+        const auto obj=context.maps.value(name);
+        QStringList keys=obj.keys();
+        keys.sort(Qt::CaseSensitive);
+        QStringList lines;
+        for(const auto& k:keys) lines<<QStringLiteral("%1=%2").arg(k,obj.value(k).toString());
+        return output(lines.join(QLatin1Char('\n')));
+    }
+    if(t==A::IsDir) {
+        const QString clean=QDir::cleanPath(QDir::fromNativeSeparators(path));
+        if(dry) {
+            bool found=false;
+            for(auto it=m_mockFiles.cbegin();it!=m_mockFiles.cend();++it) {
+                const QString k=QDir::cleanPath(QDir::fromNativeSeparators(it.key()));
+                if(k.startsWith(clean+QLatin1Char('/'))){ found=true; break; }
+            }
+            return count(found?1:0);
+        }
+        return count(QFileInfo(path).isDir()?1:0);
+    }
+    if(t==A::CreateLog) {
+        QString filePath=path.trimmed();
+        if(filePath.isEmpty())return fail("CreateLog requires a file path");
+        if(!m_baseDir.isEmpty() && QFileInfo(filePath).isRelative()) filePath=QDir(m_baseDir).filePath(filePath);
+        const QString line=QStringLiteral("[%1] %2\n").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")),value);
+        if(dry) {
+            m_mockFiles[filePath]+=line;
+            return true;
+        }
+        const QFileInfo fi(filePath);
+        if(!QDir().mkpath(fi.absolutePath()))return fail("Cannot create log directory");
+        QFile f(filePath);
+        const QByteArray bytes=line.toUtf8();
+        if(!f.open(QIODevice::WriteOnly|QIODevice::Append) || f.write(bytes)!=bytes.size() || !f.flush())
+            return fail(f.errorString());
+        return true;
+    }
+    if(t==A::ShutdownComputer || t==A::RebootComputer || t==A::LogoffComputer) {
+        const bool immediate=p.value("immediate").toBool() || val("immediate").trimmed()=="1" || val("immediate").trimmed().compare("true",Qt::CaseInsensitive)==0;
+        const int sec=std::clamp(val("timeoutSec","0").toInt(),0,86400);
+        if(dry) {
+            detail=QStringLiteral("[dry] %1 (immediate=%2, timeout=%3s)").arg(actionTypeToString(t),immediate?"1":"0",QString::number(sec));
+            return true;
+        }
+#if defined(Q_OS_WIN)
+        QStringList args;
+        if(t==A::LogoffComputer) args<<QStringLiteral("/l");
+        else {
+            args<<(t==A::ShutdownComputer?QStringLiteral("/s"):QStringLiteral("/r"));
+            args<<QStringLiteral("/t")<<QString::number(immediate?0:sec);
+            if(immediate) args<<QStringLiteral("/f");
+        }
+        return QProcess::startDetached(QStringLiteral("shutdown"),args) || fail("Failed to invoke shutdown command");
+#elif defined(Q_OS_MACOS)
+        const QString actCmd=(t==A::ShutdownComputer)?QStringLiteral("shut down"):(t==A::RebootComputer?QStringLiteral("restart"):QStringLiteral("log out"));
+        return QProcess::startDetached(QStringLiteral("osascript"),{QStringLiteral("-e"),QStringLiteral("tell application \"System Events\" to ")+actCmd})
+            || fail("Failed to invoke osascript power action");
+#else
+        if(t==A::LogoffComputer) {
+            const QString user=qEnvironmentVariable("USER");
+            return QProcess::startDetached(QStringLiteral("loginctl"),{QStringLiteral("terminate-user"),user}) || fail("Failed to log off");
+        }
+        const QString cmd=(t==A::ShutdownComputer)?QStringLiteral("poweroff"):QStringLiteral("reboot");
+        return QProcess::startDetached(QStringLiteral("systemctl"),{cmd}) || fail("Failed to invoke systemctl "+cmd);
+#endif
+    }
+    if(t==A::GetClientWidth || t==A::GetClientHeight) {
+        const QString target=val("form").trimmed();
+        if(context.forms.contains(target)) {
+            const auto& f=context.forms[target];
+            return count(f.value(t==A::GetClientWidth?"width":"height").toInt());
+        }
+        if(m_platform.windows) {
+            const uint64_t h=windowTarget(a,target);
+            if(h) {
+                for(const auto& w:m_platform.windows->listWindows()) {
+                    if(w.handle==h) return count(t==A::GetClientWidth?w.geometry.width():w.geometry.height());
+                }
+            }
+        }
+        return fail("Window or form not found: "+target);
+    }
+    if(t==A::GetRectInParent) {
+        const QString formName=val("form").trimmed(), ctrlId=val("id").trimmed(), rectName=name.trimmed();
+        if(rectName.isEmpty())return fail("Missing rectangle name");
+        if(!context.forms.contains(formName))return fail("Unknown form: "+formName);
+        const auto controls=context.forms[formName].value("controls").toList();
+        for(const auto& item:controls) {
+            const auto c=item.toMap();
+            if(c.value("id").toString()==ctrlId) {
+                context.rectangles[rectName]={{"x",c.value("x").toInt()},{"y",c.value("y").toInt()},
+                                              {"width",c.value("width").toInt()},{"height",c.value("height").toInt()}};
+                return true;
+            }
+        }
+        return fail("Control not found: "+ctrlId);
+    }
+    if(t==A::FindScreenImages) {
+        const QString srcName=name.trimmed();
+        const QString arrX=val("arrayX","foundX").trimmed(), arrY=val("arrayY","foundY").trimmed();
+        if(srcName.isEmpty() || arrX.isEmpty() || arrY.isEmpty())return fail("FindScreenImages requires image name and X/Y array names");
+        if(!m_platform.screen)return fail("Screen backend unavailable");
+        QImage tpl;
+        if(context.images.contains(srcName)) tpl=context.images.value(srcName);
+        else {
+            QString fp=srcName;
+            if(!m_baseDir.isEmpty() && QFileInfo(fp).isRelative()) {
+                const QString cand=QDir(m_baseDir).filePath(fp);
+                if(QFileInfo::exists(cand)) fp=cand;
+            }
+            tpl.load(fp);
+        }
+        if(tpl.isNull())return fail("Template image not found or invalid: "+srcName);
+        TemplateSearchParams sp;
+        sp.minSimilarity=std::clamp(val("similarity","90").toDouble(),1.0,100.0)/100.0;
+        const auto matches=VisionEngine::findAllOnScreen(m_platform,tpl,sp,m_options.moveCursorTopLeftOnSearch,false,64,
+                                                         [this]{ return !m_stopRequested.load(); });
+        QStringList xs, ys;
+        for(const auto& m:matches) {
+            xs<<QString::number(m.center.x());
+            ys<<QString::number(m.center.y());
+        }
+        if(!matches.isEmpty()) m_lastBmpRegion=QRect(matches.first().topLeft,matches.first().matchSize);
+        m_arrays.insert(arrX,xs);
+        m_arrays.insert(arrY,ys);
+        return count(matches.size());
+    }
+    if(t==A::EnableScreenMonitor) {
+        if(!m_platform.screen)return fail("Screen backend unavailable");
+        const int rx=val("x","0").toInt(), ry=val("y","0").toInt();
+        const int rw=val("width","0").toInt(), rh=val("height","0").toInt();
+        const int timeout=std::clamp(val("timeoutMs","5000").toInt(),0,86400000);
+        const double threshold=std::clamp(val("threshold","1.0").toDouble(),0.01,100.0);
+        const QRect region=(rw>0 && rh>0)?QRect(rx,ry,rw,rh):m_platform.screen->virtualScreenGeometry();
+        const QImage base=m_platform.screen->capture(region).convertToFormat(QImage::Format_ARGB32);
+        if(base.isNull())return fail("Failed to capture initial screen region");
+        auto diffPercent=[](const QImage& a,const QImage& b)->double {
+            if(a.size()!=b.size() || a.isNull())return 100.0;
+            const int w=a.width(), h=a.height();
+            const qint64 total=qint64(w)*h;
+            if(total<=0)return 0.0;
+            qint64 changed=0;
+            for(int y=0;y<h;++y) {
+                const auto* pa=reinterpret_cast<const QRgb*>(a.constScanLine(y));
+                const auto* pb=reinterpret_cast<const QRgb*>(b.constScanLine(y));
+                for(int x=0;x<w;++x) {
+                    const int dr=std::abs(qRed(pa[x])-qRed(pb[x]));
+                    const int dg=std::abs(qGreen(pa[x])-qGreen(pb[x]));
+                    const int db=std::abs(qBlue(pa[x])-qBlue(pb[x]));
+                    if(dr>15 || dg>15 || db>15) ++changed;
+                }
+            }
+            return (100.0*double(changed))/double(total);
+        };
+        const qint64 start=activeTimeMs();
+        while(true) {
+            if(dry) {
+                const QImage next=m_platform.screen->capture(region).convertToFormat(QImage::Format_ARGB32);
+                return output(diffPercent(base,next)>=threshold?QStringLiteral("1"):QStringLiteral("0"));
+            }
+            if(!waitInterval(80))return false;
+            const QImage cur=m_platform.screen->capture(region).convertToFormat(QImage::Format_ARGB32);
+            if(diffPercent(base,cur)>=threshold)return output(QStringLiteral("1"));
+            if(timeout>0 && activeTimeMs()-start>=timeout)return output(QStringLiteral("0"));
+        }
+    }
+    if(t==A::Alias) {
+        const QString aliasName=name.trimmed();
+        if(aliasName.isEmpty())return fail("Alias requires a variable name");
+        setVariable(aliasName,value);
+        return true;
+    }
+    if(t==A::SetScriptOptions) {
+        const QString spStr=val("speedPercent").trimmed();
+        if(!spStr.isEmpty()) {
+            bool ok=false; const int sp=spStr.toInt(&ok);
+            if(!ok || sp<10 || sp>1000)return fail("speedPercent must be 10..1000");
+            m_options.speedPercent=sp;
+        }
+        const QString seStr=val("stopOnError").trimmed().toLower();
+        if(seStr=="1" || seStr=="true") m_options.stopOnError=true;
+        else if(seStr=="0" || seStr=="false") m_options.stopOnError=false;
+        const QString mcStr=val("moveCursorTopLeft").trimmed().toLower();
+        if(mcStr=="1" || mcStr=="true") m_options.moveCursorTopLeftOnSearch=true;
+        else if(mcStr=="0" || mcStr=="false") m_options.moveCursorTopLeftOnSearch=false;
+        return true;
     }
     if(t==A::String_Trim)return output(value.trimmed());
     if(t==A::String_IndexOf)return count(value.indexOf(val("search")));

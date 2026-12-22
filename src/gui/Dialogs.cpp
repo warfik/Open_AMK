@@ -503,6 +503,8 @@ void ActionEditor::parameters() {
             {"height",parentForm?"240":(type==A::CreateImage||type==A::GetSubImage?"100":"28")},
             {"src","img1"},{"dest","img2"},{"proc","proc"},{"module",""},{"address","0x00400000"},
             {"equation","2*x - 10 = 0"},{"reference",""},
+            {"char","A"},{"fallback","0"},{"timeoutSec","30"},{"arrayX","foundX"},{"arrayY","foundY"},
+            {"similarity","90"},{"threshold","1.0"},{"speedPercent","100"},{"stopOnError","1"},{"moveCursorTopLeft","1"},
             {"format",type==A::StringFormat?"Hello {0}!":"yyyy-MM-dd HH:mm:ss"},{"name",type==A::TaskKill?"notepad.exe":"items"},{"db","db"},{"column","0"},{"sheet","Sheet1"},
             {"book","book"},{"index","0"},{"row","1"},{"col","1"},{"array","keys"},{"timeoutMs",type==A::HttpGet?"15000":"5000"},
             {"length","1"},{"sql","SELECT 1"},{"prompt","Input"},{"key","key"},
@@ -534,6 +536,16 @@ void ActionEditor::parameters() {
             {"equation",T("Equation in x","Уравнение относительно x","Gleichung in x")},
             {"reference",T("Reference window (blank = screen)","Опорное окно (пусто — экран)","Referenzfenster (leer = Bildschirm)")},
             {"argument",T("Argument","Аргумент","Argument")},
+            {"char",T("Character","Символ","Zeichen")},
+            {"fallback",T("Default value","Значение по умолчанию","Standardwert")},
+            {"timeoutSec",T("Timeout (sec)","Таймаут (сек)","Timeout (Sek.)")},
+            {"arrayX",T("X coordinates array","Массив координат X","Array X-Koordinaten")},
+            {"arrayY",T("Y coordinates array","Массив координат Y","Array Y-Koordinaten")},
+            {"similarity",L("dlg.search_pic.similarity")},
+            {"threshold",T("Change threshold (%)","Порог изменений (%)","Änderungsschwelle (%)")},
+            {"speedPercent",L("playopt.speed")},
+            {"stopOnError",L("playopt.stop_error")},
+            {"moveCursorTopLeft",L("playopt.cursor_zero")},
             {"timeoutMs",L("dlg.search_pic.timeout")}};
         for(auto k:schema.split(' ')) {
             if(k=="var")variable(type==A::CreateEdit?"input":"result");
@@ -577,11 +589,12 @@ void ActionEditor::parameters() {
             else if(k=="visible")choices(type==A::EnableControl?T("Enabled","Доступен","Aktiv"):T("Visible","Видимость","Sichtbar"),k,{"1","0"},"1");
             else if(k=="path" && (type==A::SetWindowCommandHandler || type==A::SetWindowMessageHandler))
                 file("path",T("Handler script","Сценарий обработчика","Handlerskript"));
-            else if(k=="path")file("path",path,type==A::XLS_Save || type==A::Database_ConnectSQLite || type==A::SaveImage);
+            else if(k=="path")file("path",path,type==A::XLS_Save || type==A::Database_ConnectSQLite || type==A::SaveImage || type==A::CreateLog);
+            else if(k=="immediate")check(k,T("Immediate (no delay)","Немедленно (без задержки)","Sofort (ohne Verzögerung)"));
             else if(k=="descending")check(k,T("Descending","По убыванию","Absteigend"));
             else if(k=="numeric")check(k,T("Numeric","Как числа","Numerisch"));
             else if(k=="overwrite")check(k,T("Overwrite file","Заменить существующий файл","Datei überschreiben"));
-            else form->addRow(captions.value(k,k),field(k,initial.value(k),k=="value" || k=="sheet" || k=="year" || k=="argument" || k=="module" || k=="reference" || (k=="title" && (type==A::MessageBoxEx || type==A::ConfirmBox || type==A::InputBox || type==A::InputBoxMultiLine || type==A::InputNumber || type==A::SelectList))?Input::Text:Input::Required));
+            else form->addRow(captions.value(k,k),field(k,initial.value(k),k=="value" || k=="sheet" || k=="year" || k=="argument" || k=="module" || k=="reference" || k=="fallback" || k=="speedPercent" || k=="stopOnError" || k=="moveCursorTopLeft" || (k=="title" && (type==A::MessageBoxEx || type==A::ConfirmBox || type==A::InputBox || type==A::InputBoxMultiLine || type==A::InputNumber || type==A::SelectList))?Input::Text:Input::Required));
         }
         if(type==A::XLS_Save)form->addRow(new QLabel(T("Values only. Save to a new .xlsx file.","Только значения. Сохраните в новый файл .xlsx.","Nur Werte. Neue .xlsx-Datei verwenden.")));
     };
@@ -799,6 +812,7 @@ void ActionEditor::parameters() {
         });
         form->addRow(T("Filename mask", "Маска имени файла", "Dateimaske"),field("mask","*",Input::Required));
         check("caseSensitive", T("Match case", "Учитывать регистр", "Groß-/Kleinschreibung beachten"));
+        check("recursive", T("Include subfolders", "Включая вложенные папки", "Unterordner einschließen"));
         form->addRow(T("Array of paths", "Массив путей", "Array der Pfade"),field("name","files",Input::Variable));
         auto* countName = field("varLen");
         countName->setPlaceholderText(T("Default: array_len", "По умолчанию имя_массива_len", "Standard: Arrayname_len"));
@@ -850,6 +864,9 @@ void ActionEditor::parameters() {
         }
         break;
     case A::OpenFileOrProgram:
+        file("path", path);
+        check("waitUntilClose", T("Wait until program closes", "Ждать закрытия программы", "Warten bis Programm beendet ist"));
+        break;
     case A::DeleteFile:
     case A::IfFileExists:
         file("path", path);

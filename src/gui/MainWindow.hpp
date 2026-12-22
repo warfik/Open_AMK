@@ -52,6 +52,11 @@ private:
     void move(int direction);
     void find(bool next);
     void batchDelay();
+    void batchSteps();
+    void dumpLog();
+    void exportPicture();
+    void batchImport();
+    void quickInput();
     void rename();
     void importText();
     void exportText();
@@ -65,7 +70,7 @@ private:
     PlayOptions playOptions() const;
     void start(bool debug = false, const QString& externalFile = {});
     void pause();
-    void runStep(bool manual = false);
+    void runStep(bool manual = false, bool stepInto = false);
     void updatePlayback();
     void stop();
     void record();
@@ -122,8 +127,8 @@ private:
     QCheckBox *dry = nullptr, *stopOnError = nullptr, *background = nullptr,
               *returnFocus = nullptr, *shutdownAfter = nullptr;
     QLabel *stats = nullptr, *status = nullptr;
-    QAction *exportRecord = nullptr, *expandRecord = nullptr, *undo = nullptr, *redo = nullptr, *pasteAction = nullptr, *playAction = nullptr,
-            *recAction = nullptr, *stopAction = nullptr, *pauseAction = nullptr, *stepAction = nullptr;
+    QAction *exportRecord = nullptr, *exportPicAct = nullptr, *expandRecord = nullptr, *undo = nullptr, *redo = nullptr, *pasteAction = nullptr, *playAction = nullptr,
+            *recAction = nullptr, *stopAction = nullptr, *pauseAction = nullptr, *stepAction = nullptr, *stepIntoAction = nullptr;
     QList<QAction*> mutating, selectionOnly, context;
 };
 }

@@ -53,6 +53,7 @@ AppOptions AppSettingsStore::load() {
     o.record.optimizeDistancePx = s.value(QStringLiteral("record/optimizeDistancePx"), 5).toInt();
     o.record.optimizeMinDelayMs = s.value(QStringLiteral("record/optimizeMinDelayMs"), 15).toInt();
     o.record.mergeConsecutiveMoves = s.value(QStringLiteral("record/mergeConsecutiveMoves"), true).toBool();
+    o.record.spyAutoSave = s.value(QStringLiteral("record/spyAutoSave"), false).toBool();
     return o;
 }
 
@@ -84,6 +85,7 @@ void AppSettingsStore::save(const AppOptions& o) {
     s.setValue(QStringLiteral("record/optimizeDistancePx"), o.record.optimizeDistancePx);
     s.setValue(QStringLiteral("record/optimizeMinDelayMs"), o.record.optimizeMinDelayMs);
     s.setValue(QStringLiteral("record/mergeConsecutiveMoves"), o.record.mergeConsecutiveMoves);
+    s.setValue(QStringLiteral("record/spyAutoSave"), o.record.spyAutoSave);
     s.sync();
 }
 

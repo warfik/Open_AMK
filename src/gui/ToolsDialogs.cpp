@@ -183,6 +183,8 @@ bool editOptions(QWidget* parent, AppOptions& options) {
     auto* record = page("dlg.options.tab_record");
     const auto& r = options.record;
     auto* minimize = check(L("dlg.options.spy_mode"), r.spyMode);
+    auto* spySave = check(T("Auto-save recording in compact mode", "Автосохранение записи в компактном режиме",
+                            "Aufnahme im Kompaktmodus automatisch speichern"), r.spyAutoSave);
     auto* move = check(L("dlg.options.rec_move"), r.recordMouseMove);
     auto* click = check(L("dlg.options.rec_click"), r.recordMouseClick);
     auto* keyboard = check(L("dlg.options.rec_key"), r.recordKeyboard);
@@ -192,6 +194,7 @@ bool editOptions(QWidget* parent, AppOptions& options) {
     auto* distance = number(r.optimizeDistancePx, 0, 10000);
     auto* duration = number(r.optimizeMinDelayMs, 0, 60000);
     record->addRow(minimize);
+    record->addRow(spySave);
     record->addRow(move);
     record->addRow(click);
     record->addRow(keyboard);
@@ -240,6 +243,7 @@ bool editOptions(QWidget* parent, AppOptions& options) {
         options.checkUpdatesOnStartup = updates->isChecked();
         options.defaultDelayMs = delay->value();
         options.record.spyMode = minimize->isChecked();
+        options.record.spyAutoSave = spySave->isChecked();
         options.record.recordMouseMove = move->isChecked();
         options.record.recordMouseClick = click->isChecked();
         options.record.recordKeyboard = keyboard->isChecked();

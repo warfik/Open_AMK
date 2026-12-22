@@ -171,10 +171,12 @@ void MainWindow::buildUi() {
         auto draft = script;
         if (importSteps(this, draft, pos)) commit(std::move(draft), pos);
     });
+    add(file, T("Batch Import…", "Пакетный импорт…", "Stapelimport…"), [this] { batchImport(); });
     selectionOnly << add(file, T("Export selected steps…", "Экспорт выделенных шагов…",
                                 "Ausgewählte Schritte exportieren…"), [this] {
         exportSteps(this, script, selected());
     });
+    exportPicAct = add(file, T("Export Picture…", "Экспорт картинки…", "Bild exportieren…"), [this] { exportPicture(); });
     add(file, T("Import recording (.txt)…", "Импорт записи (.txt)…", "Aufnahme importieren (.txt)…"), [this] { importText(); });
     exportRecord = add(file, T("Export recording (.txt)…", "Экспорт записи (.txt)…", "Aufnahme exportieren (.txt)…"), [this] { exportText(); });
 #if defined(Q_OS_WIN)
@@ -228,6 +230,8 @@ void MainWindow::buildUi() {
     add(change, L("edit.find"), [this] { find(false); }, QKeySequence::Find);
     add(change, T("Find next", "Найти далее", "Weitersuchen"), [this] { find(true); }, QKeySequence("F3"));
     add(change, L("edit.batch_delays"), [this] { batchDelay(); });
+    add(change, T("Batch Enable / Disable / Delete…", "Пакетное вкл./выкл./удаление…", "Stapel: Aktivieren / Deaktivieren / Löschen…"), [this] { batchSteps(); });
+    add(change, T("Quick Input…", "Быстрый ввод команды…", "Schnelleingabe…"), [this] { quickInput(); }, QKeySequence("Ctrl+K"));
 
     // --- Hero Toolbar Buttons: RECORD, SMART CLICK, PLAY ---
     bar->addSeparator();
@@ -264,6 +268,9 @@ void MainWindow::buildUi() {
                 [this](bool on) { options.record.recordKeyboard = on; });
         makeOpt(L("dlg.options.spy_mode"), options.record.spyMode,
                 [this](bool on) { options.record.spyMode = on; });
+        makeOpt(T("Auto-save recording in compact mode", "Автосохранение записи в компактном режиме",
+                  "Aufnahme im Kompaktmodus automatisch speichern"), options.record.spyAutoSave,
+                [this](bool on) { options.record.spyAutoSave = on; });
         recMenu->addSeparator();
         auto* openDlg = recMenu->addAction(L("dlg.record.title") + QStringLiteral("…"));
         openDlg->setEnabled(!busy());
@@ -314,8 +321,11 @@ void MainWindow::buildUi() {
     pauseAction->setIcon(iconFor(Icon::Pause));
     stopAction = add(tools, L("tools.stop"), [this] { stop(); }, QKeySequence("Esc"), false);
     stopAction->setIcon(iconFor(Icon::Stop));
-    stepAction = add(tools, L("tools.step"), [this] { runStep(true); }, QKeySequence("F10"), false);
+    stepAction = add(tools, T("Step Over", "Шаг с обходом (Step Over)", "Überspringen (Step Over)"), [this] { runStep(true, false); }, QKeySequence("F8"), false);
+    stepAction->setShortcuts({QKeySequence("F8"), QKeySequence("F10")});
     stepAction->setIcon(iconFor(Icon::Step));
+    stepIntoAction = add(tools, T("Step Into", "Шаг с заходом (Step Into)", "Einzelschritt hinein (Step Into)"), [this] { runStep(true, true); }, QKeySequence("F7"), false);
+    stepIntoAction->setIcon(iconFor(Icon::Step));
 
     bar->addSeparator();
     button(update, Icon::Edit);
@@ -362,6 +372,11 @@ void MainWindow::buildUi() {
     add(tools, L("tools.mouse_clicker"), [this] { tool(true); });
     add(tools, L("tools.key_presser"), [this] { tool(false); });
     add(tools, L("tools.rename_var"), [this] { rename(); });
+    add(tools, T("Get Distance…", "Линейка / Замер расстояния…", "Abstand messen…"), [this] {
+        PlatformBackend plat = dry->isChecked() ? createDryRunPlatform() : native;
+        measureScreenDistance(this, plat);
+    }, QKeySequence("Ctrl+F12"));
+    add(tools, T("Dump Execution Log…", "Сохранить журнал выполнения…", "Ausführungsprotokoll speichern…"), [this] { dumpLog(); });
     add(tools, T("Clipboard to Bin…", "Буфер обмена в Hex (Bin)…", "Zwischenablage zu Bin…"), [this] {
         QDialog d(this);
         d.setWindowTitle(T("Clipboard to Bin", "Буфер обмена в Hex (Bin)", "Zwischenablage zu Bin"));
@@ -383,7 +398,7 @@ void MainWindow::buildUi() {
         auto* refreshBtn = new QPushButton(T("Read clipboard", "Прочитать буфер", "Zwischenablage lesen"));
         auto* copyHexBtn = new QPushButton(T("Copy hex", "Копировать Hex", "Hex kopieren"));
         auto* toTextBtn = new QPushButton(T("Decode hex to clipboard", "Декодировать в буфер", "Hex in Zwischenablage"));
-        auto* closeBtn = new QPushButton(L("btn.close"));
+        auto* closeBtn = new QPushButton(L("dlg.common.close"));
         row->addWidget(refreshBtn); row->addWidget(copyHexBtn); row->addWidget(toTextBtn); row->addStretch(); row->addWidget(closeBtn);
         lay->addLayout(row);
         connect(refreshBtn, &QPushButton::clicked, &d, loadFromClip);

@@ -73,8 +73,10 @@ public:
     // Interactive step-by-step control (used by GUI debugger and live execution)
     void prepare(const Script& script, const PlayOptions& options = PlayOptions{}, bool debugMode = false);
     // Execute a single instruction. Manual step bypasses a paused breakpoint.
+    // stepInto=true steps line-by-line into CallScript sub-scripts during debug mode.
     // While busy, a nested event may stop or pause the engine but cannot replace the script.
-    bool stepOnce(bool manual = false);
+    bool stepOnce(bool manual = false, bool stepInto = false);
+    bool isInSubscript() const { return m_subEngine != nullptr; }
     bool isBusy() const { return m_busy; }
     void stop();
     void setPaused(bool paused);
@@ -133,9 +135,14 @@ private:
     QString m_scriptArgument;
     QString m_returnValue;
     bool m_debugMode = false;
+    bool m_stepIntoRequested = false;
     bool m_preserveStateOnPrepare = false;
     int m_callDepth = 0;
     ScriptEngine* m_caller = nullptr; // Caller outlives synchronous CallScript.
+    std::unique_ptr<ScriptEngine> m_subEngine;
+    QString m_subReturnVar;
+    QString m_subScriptName;
+    int m_subCallPc = -1;
 
     EngineState m_state = EngineState::Idle;
     int m_pc = 0;

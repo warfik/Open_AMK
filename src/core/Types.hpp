@@ -356,6 +356,7 @@ struct RecordOptions {
     int optimizeDistancePx = 5;
     int optimizeMinDelayMs = 15;
     bool mergeConsecutiveMoves = true;
+    bool spyAutoSave = false;
 };
 
 struct HotkeyOptions {
