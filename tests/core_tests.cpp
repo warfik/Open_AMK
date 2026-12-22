@@ -1023,6 +1023,48 @@ int main(int argc, char** argv) {
         // Reject unsafe TaskKill process name
         CHECK(!e.executeSync(script({act(A::TaskKill, {{"name", "bad;rm -rf /"}})})).success);
     }
+    // Group 3 clean-room tests: in-memory image manipulation, clipboard image, CaptureWindow, LoadImage/SaveImage
+    {
+        // Create a real PNG on disk to test LoadImage as well
+        const QString srcPng = tmp.path() + "/sample_img.png";
+        {
+            QImage diskImg(20, 10, QImage::Format_ARGB32);
+            diskImg.fill(QColor(10, 20, 30));
+            CHECK(diskImg.save(srcPng));
+        }
+        ScriptEngine e(createDryRunPlatform());
+        auto s = script({
+            act(A::LoadImage, {{"name", "loaded"}, {"path", srcPng}}),
+            act(A::GetImageWidth, {{"path", "loaded"}, {"var", "lw"}}),
+            act(A::GetImageHeight, {{"path", "loaded"}, {"var", "lh"}}),
+            act(A::CreateImage, {{"name", "canvas"}, {"width", "40"}, {"height", "30"}, {"background", "#ffffff"}}),
+            act(A::CopyImage, {{"src", "loaded"}, {"dest", "canvas"}, {"x", "5"}, {"y", "5"}}),
+            act(A::GetSubImage, {{"src", "canvas"}, {"dest", "crop"}, {"x", "5"}, {"y", "5"}, {"width", "12"}, {"height", "8"}}),
+            act(A::GetImageWidth, {{"path", "crop"}, {"var", "cw"}}),
+            act(A::GetImageHeight, {{"path", "crop"}, {"var", "ch"}}),
+            act(A::SetClipboardImage, {{"name", "crop"}}),
+            act(A::GetClipboardImage, {{"name", "fromCb"}}),
+            act(A::GetImageWidth, {{"path", "fromCb"}, {"var", "cbw"}}),
+            act(A::SaveImage, {{"name", "fromCb"}, {"path", tmp.path() + "/out_crop.png"}, {"overwrite", true}}),
+            act(A::CaptureWindow, {{"title", "DryRun Mock Window"}, {"name", "winCap"}}),
+            act(A::GetImageWidth, {{"path", "winCap"}, {"var", "ww"}}),
+            act(A::GetImageHeight, {{"path", "winCap"}, {"var", "wh"}})
+        });
+        const auto res = e.executeSync(s);
+        CHECK(res.success);
+        CHECK(res.finalVariables.value("lw") == "20");
+        CHECK(res.finalVariables.value("lh") == "10");
+        CHECK(res.finalVariables.value("cw") == "12");
+        CHECK(res.finalVariables.value("ch") == "8");
+        CHECK(res.finalVariables.value("cbw") == "12");
+        CHECK(res.finalVariables.value("ww") == "800");
+        CHECK(res.finalVariables.value("wh") == "600");
+        // Out-of-bounds crop fails cleanly
+        CHECK(!e.executeSync(script({
+            act(A::CreateImage, {{"name", "small"}, {"width", "10"}, {"height", "10"}, {"background", "#000000"}}),
+            act(A::GetSubImage, {{"src", "small"}, {"dest", "bad"}, {"x", "50"}, {"y", "50"}, {"width", "5"}, {"height", "5"}})
+        })).success);
+    }
     std::cout << checks << " checks, " << failed << " failures." << std::endl;
     if (failed) return 1;
     return 0;

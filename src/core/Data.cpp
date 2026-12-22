@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QImageReader>
 #include <QJsonArray>
+#include <QPainter>
 #include "core/Workbook.hpp"
 #include <QClipboard>
 #include <QCoreApplication>
@@ -57,6 +58,8 @@ struct DataContext {
     QMap<QString,QMap<QString,int>> rectangles;
     QMap<QString,Workbook> books;
     QMap<QString,QJsonObject> maps;
+    QMap<QString,QImage> images;
+    QImage mockClipboardImage;
     QMap<QString,std::shared_ptr<Connection>> connections;
 };
 bool ScriptEngine::executeData(const Action& a,QString& detail) {
@@ -202,6 +205,10 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         return date.isValid()?output(date.toString(Qt::ISODate)):fail("File timestamp unavailable");
     }
     if(t==A::GetImageWidth || t==A::GetImageHeight){
+        if(context.images.contains(path)){
+            const auto& im=context.images[path];
+            return count(t==A::GetImageWidth?im.width():im.height());
+        }
         if(dry)return count(0);
         auto size=QImageReader(path).size();
         if(!size.isValid())return fail("Invalid or missing image");
@@ -853,6 +860,135 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         const int code=QProcess::execute(QStringLiteral("pkill"),{QStringLiteral("-x"),proc});
         return code==0 || fail(QStringLiteral("pkill failed (exit %1)").arg(code));
 #endif
+    }
+    if(t==A::LoadImage) {
+        const QString imgName=name.trimmed();
+        if(imgName.isEmpty())return fail("Missing image name");
+        QString filePath=path.trimmed();
+        if(filePath.isEmpty())return fail("LoadImage requires a file path");
+        if(!m_baseDir.isEmpty() && QFileInfo(filePath).isRelative()) {
+            const QString cand=QDir(m_baseDir).filePath(filePath);
+            if(QFileInfo::exists(cand)) filePath=cand;
+        }
+        QImageReader reader(filePath);
+        const QSize sz=reader.size();
+        if(!sz.isValid() || sz.width()<=0 || sz.height()<=0 || qint64(sz.width())*sz.height()>64LL*1024*1024)
+            return fail("Invalid or oversized image file");
+        QImage img=reader.read();
+        if(img.isNull())return fail("Failed to load image: "+reader.errorString());
+        context.images.insert(imgName,img.convertToFormat(QImage::Format_ARGB32));
+        return true;
+    }
+    if(t==A::CreateImage) {
+        const QString imgName=name.trimmed();
+        if(imgName.isEmpty())return fail("Missing image name");
+        bool wOk=false,hOk=false;
+        const int w=val("width","100").toInt(&wOk), h=val("height","100").toInt(&hOk);
+        if(!wOk || !hOk || w<=0 || h<=0 || w>8192 || h>8192)return fail("Invalid image dimensions (1..8192)");
+        const QString bgStr=val("background","#ffffff").trimmed();
+        const QColor bg=bgStr.compare("transparent",Qt::CaseInsensitive)==0?QColor(Qt::transparent):QColor(bgStr);
+        if(!bg.isValid())return fail("Invalid background color");
+        QImage img(w,h,QImage::Format_ARGB32);
+        img.fill(bg);
+        context.images.insert(imgName,std::move(img));
+        return true;
+    }
+    if(t==A::CopyImage) {
+        const QString srcName=val("src").trimmed(), dstName=val("dest").trimmed();
+        if(!context.images.contains(srcName))return fail("Unknown source image: "+srcName);
+        if(dstName.isEmpty())return fail("Missing destination image name");
+        bool xOk=false,yOk=false;
+        const int dx=val("x","0").toInt(&xOk), dy=val("y","0").toInt(&yOk);
+        if(!xOk || !yOk)return fail("Invalid copy coordinates");
+        const QImage srcImg=context.images.value(srcName);
+        if(!context.images.contains(dstName)) {
+            if(dx==0 && dy==0) {
+                context.images.insert(dstName,srcImg.copy());
+                return true;
+            }
+            return fail("Unknown destination image: "+dstName);
+        }
+        QImage dstImg=context.images.value(dstName).convertToFormat(QImage::Format_ARGB32);
+        QPainter painter(&dstImg);
+        painter.drawImage(dx,dy,srcImg);
+        painter.end();
+        context.images.insert(dstName,std::move(dstImg));
+        return true;
+    }
+    if(t==A::GetSubImage) {
+        const QString srcName=val("src").trimmed(), dstName=val("dest").trimmed();
+        if(!context.images.contains(srcName))return fail("Unknown source image: "+srcName);
+        if(dstName.isEmpty())return fail("Missing destination image name");
+        bool xOk=false,yOk=false,wOk=false,hOk=false;
+        const int sx=val("x","0").toInt(&xOk), sy=val("y","0").toInt(&yOk);
+        const int sw=val("width","32").toInt(&wOk), sh=val("height","32").toInt(&hOk);
+        if(!xOk || !yOk || !wOk || !hOk || sw<=0 || sh<=0)return fail("Invalid sub-image rectangle");
+        const QImage& srcImg=context.images[srcName];
+        const QRect area=QRect(sx,sy,sw,sh).intersected(srcImg.rect());
+        if(area.isEmpty())return fail("Sub-image rectangle is outside source bounds");
+        context.images.insert(dstName,srcImg.copy(area));
+        return true;
+    }
+    if(t==A::SaveImage) {
+        const QString imgName=name.trimmed();
+        if(!context.images.contains(imgName))return fail("Unknown image: "+imgName);
+        QString filePath=path.trimmed();
+        if(filePath.isEmpty())return fail("SaveImage requires an output file path");
+        if(!m_baseDir.isEmpty() && QFileInfo(filePath).isRelative()) filePath=QDir(m_baseDir).filePath(filePath);
+        const bool overwrite=p.value("overwrite").toBool();
+        if(dry) {
+            if(!overwrite && m_mockFiles.contains(filePath))return fail("Image file already exists");
+            m_mockFiles.insert(filePath,QStringLiteral("<image:%1x%2>").arg(context.images[imgName].width()).arg(context.images[imgName].height()));
+            return true;
+        }
+        if(!overwrite && QFileInfo::exists(filePath))return fail("Image file already exists (enable overwrite to replace)");
+        const QFileInfo fi(filePath);
+        if(!QDir().mkpath(fi.absolutePath()))return fail("Cannot create output directory");
+        if(!context.images[imgName].save(filePath))return fail("Failed to save image to "+filePath);
+        return true;
+    }
+    if(t==A::GetClipboardImage) {
+        const QString imgName=name.trimmed();
+        if(imgName.isEmpty())return fail("Missing image name");
+        if(dry) {
+            if(context.mockClipboardImage.isNull())return fail("Clipboard does not contain an image");
+            context.images.insert(imgName,context.mockClipboardImage.copy());
+            return true;
+        }
+        auto* cb=QGuiApplication::clipboard();
+        if(!cb)return fail("Clipboard unavailable");
+        const QImage img=cb->image();
+        if(img.isNull())return fail("Clipboard does not contain an image");
+        context.images.insert(imgName,img.convertToFormat(QImage::Format_ARGB32));
+        return true;
+    }
+    if(t==A::SetClipboardImage) {
+        const QString imgName=name.trimmed();
+        if(!context.images.contains(imgName))return fail("Unknown image: "+imgName);
+        if(dry) {
+            context.mockClipboardImage=context.images.value(imgName).copy();
+            return true;
+        }
+        auto* cb=QGuiApplication::clipboard();
+        if(!cb)return fail("Clipboard unavailable");
+        cb->setImage(context.images.value(imgName));
+        return true;
+    }
+    if(t==A::CaptureWindow) {
+        const QString imgName=name.trimmed(), winTitle=val("title").trimmed();
+        if(imgName.isEmpty() || winTitle.isEmpty())return fail("CaptureWindow requires title and image name");
+        if(!m_platform.windows || !m_platform.screen)return fail("Window or screen backend unavailable");
+        const uint64_t handle=windowTarget(a,winTitle);
+        if(!handle)return fail("Window not found: "+winTitle);
+        QRect geom;
+        for(const auto& w:m_platform.windows->listWindows()) {
+            if(w.handle==handle){ geom=w.geometry; break; }
+        }
+        if(geom.isEmpty())return fail("Window geometry is empty");
+        const QImage cap=m_platform.screen->capture(geom);
+        if(cap.isNull())return fail("Failed to capture window");
+        context.images.insert(imgName,cap.convertToFormat(QImage::Format_ARGB32));
+        return true;
     }
     if(t==A::WaitClipboardText) {
         const int timeout=val("timeoutMs","5000").toInt();

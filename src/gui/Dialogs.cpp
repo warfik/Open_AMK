@@ -499,7 +499,9 @@ void ActionEditor::parameters() {
             {"month","1"},{"day","1"},{"hour","0"},{"minute","0"},{"second","0"},
             {"progId","Scripting.Dictionary"},{"object","dictionary"},{"member","Count"},{"params",type==A::OleSetProperty?"[0]":"[]"},
             {"foreground","#17283d"},{"background","#ffffff"},{"title","OpenAMK"},
-            {"x","12"},{"y","12"},{"width",parentForm?"400":"140"},{"height",parentForm?"240":"28"},
+            {"x","12"},{"y","12"},{"width",parentForm?"400":(type==A::CreateImage||type==A::GetSubImage?"100":"140")},
+            {"height",parentForm?"240":(type==A::CreateImage||type==A::GetSubImage?"100":"28")},
+            {"src","img1"},{"dest","img2"},
             {"format",type==A::StringFormat?"Hello {0}!":"yyyy-MM-dd HH:mm:ss"},{"name",type==A::TaskKill?"notepad.exe":"items"},{"db","db"},{"column","0"},{"sheet","Sheet1"},
             {"book","book"},{"index","0"},{"row","1"},{"col","1"},{"array","keys"},{"timeoutMs",type==A::HttpGet?"15000":"5000"},
             {"length","1"},{"sql","SELECT 1"},{"prompt","Input"},{"key","key"},
@@ -523,6 +525,8 @@ void ActionEditor::parameters() {
             {"prompt",T("Prompt","Вопрос","Frage")},{"length",length},{"search",T("Find","Найти","Suchen")},
             {"url","URL"},{"items",T("Items (A;B;C or JSON)","Элементы (A;B;C или JSON)","Einträge (A;B;C oder JSON)")},
             {"paths",T("Script paths (a.oamk;b.oamk)","Пути к сценариям (a.oamk;b.oamk)","Skriptpfade (a.oamk;b.oamk)")},
+            {"src",T("Source image","Исходное изображение","Quellbild")},
+            {"dest",T("Destination image","Целевое изображение","Zielbild")},
             {"argument",T("Argument","Аргумент","Argument")},
             {"timeoutMs",L("dlg.search_pic.timeout")}};
         for(auto k:schema.split(' ')) {
@@ -567,7 +571,7 @@ void ActionEditor::parameters() {
             else if(k=="visible")choices(type==A::EnableControl?T("Enabled","Доступен","Aktiv"):T("Visible","Видимость","Sichtbar"),k,{"1","0"},"1");
             else if(k=="path" && (type==A::SetWindowCommandHandler || type==A::SetWindowMessageHandler))
                 file("path",T("Handler script","Сценарий обработчика","Handlerskript"));
-            else if(k=="path")file("path",path,type==A::XLS_Save || type==A::Database_ConnectSQLite);
+            else if(k=="path")file("path",path,type==A::XLS_Save || type==A::Database_ConnectSQLite || type==A::SaveImage);
             else if(k=="descending")check(k,T("Descending","По убыванию","Absteigend"));
             else if(k=="numeric")check(k,T("Numeric","Как числа","Numerisch"));
             else if(k=="overwrite")check(k,T("Overwrite file","Заменить существующий файл","Datei überschreiben"));
