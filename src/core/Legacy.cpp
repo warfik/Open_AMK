@@ -119,14 +119,37 @@ const QMap<A,QStringList> resultSignatures={
     {A::DateTimeFromString,{"value"}},{A::DateTimeGetYear,{"value"}},{A::DateTimeGetMonth,{"value"}},
     {A::DateTimeGetDay,{"value"}},{A::DateTimeGetHour,{"value"}},{A::DateTimeGetMinute,{"value"}},
     {A::DateTimeGetSecond,{"value"}},{A::DayOfWeek,{"value"}},
+    {A::Tomorrow,{}},{A::Yesterday,{}},
+    {A::TimeSpanDays,{"value"}},{A::TimeSpanHours,{"value"}},{A::TimeSpanMinutes,{"value"}},{A::TimeSpanSeconds,{"value"}},
     {A::GetLastBmpRegionX,{}},{A::GetLastBmpRegionY,{}},{A::GetLastBmpRegionWidth,{}},{A::GetLastBmpRegionHeight,{}},
-    {A::GetScriptArgCount,{}},{A::GetScriptArg,{"#index"}},{A::IsFileExist,{"path"}},
+    {A::GetScriptArgCount,{}},{A::GetScriptArg,{"#index"}},{A::IsFileExist,{"path"}},{A::GetFileSize,{"path"}},
     {A::GetFileCreationTime,{"path"}},{A::GetFileLastModifyTime,{"path"}},
+    {A::GetImageWidth,{"path"}},{A::GetImageHeight,{"path"}},
+    {A::GetWindowTitle,{}},{A::GetScreenWidth,{}},{A::GetScreenHeight,{}},{A::ListWindows,{}},
     {A::MessageBoxEx,{"value","title","#timeoutMs","#style"}},
-    {A::NumberToChar,{"#value"}},{A::CharToNumber,{"value"}},{A::CompareString,{"value","search"}}
+    {A::ConfirmBox,{"prompt","title"}},{A::InputBox,{"prompt","value","title"}},
+    {A::InputBoxMultiLine,{"prompt","value","title"}},{A::InputNumber,{"prompt","value","title"}},
+    {A::SelectList,{"prompt","items","value","title"}},{A::InputPara,{"prompt","value"}},
+    {A::HttpGet,{"url","#timeoutMs"}},{A::MD5,{"value"}},
+    {A::WaitClipboardText,{"#timeoutMs"}},
+    {A::String_Trim,{"value"}},{A::String_Reverse,{"value"}},{A::String_IndexOf,{"value","search"}},
+    {A::String_Left,{"value","#length"}},{A::String_Right,{"value","#length"}},{A::StringFormat,{"format","params"}},
+    {A::NumberToChar,{"#value"}},{A::CharToNumber,{"value"}},{A::CompareString,{"value","search"}},
+    {A::Array_GetSize,{"name"}},{A::Array_Get,{"name","#index"}},{A::Array_Pop,{"name"}},{A::Array_Print,{"name"}},
+    {A::NamedData_Get,{"name","key"}},{A::NamedData_GetSize,{"name"}},{A::NamedData_HasKey,{"name","key"}},{A::NamedData_ToJSON,{"name"}}
 };
 const QMap<A,QStringList> statementSignatures={
-    {A::CopyFile,{"src","dst"}},{A::DeleteFile,{"path"}},{A::SetClipboardHtml,{"value"}}
+    {A::CopyFile,{"src","dst"}},{A::DeleteFile,{"path"}},{A::SetClipboardHtml,{"value"}},
+    {A::PlaySound,{"path"}},{A::TaskKill,{"name"}},{A::OpenWebsite,{"url"}},{A::OpenFileOrProgram,{"path"}},{A::Beep,{}},
+    {A::CallScript,{"path","argument"}},{A::PlayRandomScript,{"paths","argument"}},
+    {A::Array_Create,{"name"}},{A::Array_Push,{"name","value"}},{A::Array_Set,{"name","#index","value"}},
+    {A::Array_Insert,{"name","#index","value"}},{A::Array_Remove,{"name","#index"}},{A::Array_Clear,{"name"}},
+    {A::NamedData_Create,{"name"}},{A::NamedData_Set,{"name","key","value"}},{A::NamedData_Remove,{"name","key"}},
+    {A::NamedData_Clear,{"name"}},{A::NamedData_FromJSON,{"name","value"}},
+    {A::LoadImage,{"name","path"}},{A::CreateImage,{"name","#width","#height","background"}},
+    {A::CopyImage,{"src","dest","#x","#y"}},{A::GetSubImage,{"src","dest","#x","#y","#width","#height"}},
+    {A::SaveImage,{"name","path"}},{A::GetClipboardImage,{"name"}},{A::SetClipboardImage,{"name"}},
+    {A::CaptureWindow,{"title","name"}}
 };
 void checkText(const QString& text,const QString& step){
     require(!text.contains(QChar::Null) && !text.contains('$') && text.count('%')<2 && text.size()<524288,step+" unsupported literal");
@@ -428,19 +451,28 @@ void parse(Reader& reader, Script& script,int depth) {
             a.type=condition?A::IfPictureExists:A::SearchPicture;
             const auto unit=decode(f.value("TNUT")),onMiss=decode(f.value("ODT"));
             const auto action=decode(f.value("ODF"));
-            require((unit=="ms" || unit=="sec") && (onMiss=="continue" || onMiss=="stop tip")
-                && action=="move click" && number(f,"MTA")==1,step+" unsupported search mode");
-            const qint64 timeout=qint64(number(f,"TUOT"))*(unit=="sec"?1000:1);
-            require(timeout>=0 && timeout<=86400000);
+            const int mta=number(f,"MTA");
+            const int scale=unit=="sec"?1000:unit=="ms"?1:unit=="min"?60000:0;
+            const bool validAction=action=="move click" || (!condition && (action=="move" || action=="move rclick" || action=="move dclick"));
+            require(scale && (onMiss=="continue" || onMiss=="stop tip") && validAction && (mta==0 || mta==1),
+                step+" unsupported search mode");
+            const int rawTimeout=number(f,"TUOT");
+            require(rawTimeout>=-1 && (rawTimeout<0 || qint64(rawTimeout)*scale<=86400000));
+            const qint64 timeout=rawTimeout<0?0:qint64(rawTimeout)*scale;
             auto png=bitmap(f.value("NPMB"));
             auto id="amk_"+a.id;
             script.embeddedImages.insert(id,png);
             const int score=number(f,"LMS");
             require(score>0 && score<=100);
+            const bool clickFound=!condition && action!="move";
             a.params={{"imageId",id},{"similarity",score},{"timeoutMs",int(timeout)},
-                      {"onNotFound",onMiss=="continue"?"continue":"stop"},{"clickOnFound",!condition},
-                      {"conditionClick",condition},{"moveCursorTopLeft",true},{"legacyUnit",unit},
+                      {"onNotFound",onMiss=="continue"?"continue":"stop"},{"clickOnFound",clickFound},
+                      {"conditionClick",condition},{"moveCursorTopLeft",mta!=0},{"legacyUnit",unit},
                       {"legacyPixelMatch",true}};
+            if(rawTimeout<0) a.params["neverTimeout"]=true;
+            if(!condition && action=="move") a.params["moveOnFound"]=true;
+            if(!condition && action=="move rclick") a.params["button"]="right";
+            if(!condition && action=="move dclick") a.params["doubleClick"]=true;
             QVariantList variants;
             for(int i=1;i<=9;++i) {
                 auto suffix=QByteArray::number(i);
@@ -612,13 +644,20 @@ QByteArray encodeSteps(const Script& script,int& index,int depth) {
                 data+=field("TVE",event+(a.type==A::MouseUp))+field("LRCS",p.value("legacyScroll",100).toInt());
             }
         } else if(type==2) {
-            for(auto k:{"neverTimeout","moveOnFound","rotation360","circularMask","multiScaleHiDpi","onlyMoving","doubleClick","useTransparentColor"})
+            for(auto k:{"rotation360","circularMask","multiScaleHiDpi","onlyMoving","useTransparentColor"})
                 require(!p.value(k).toBool(),step+" unsupported "+k);
             for(auto k:{"trackMs","offsetX","offsetY","roiW","roiH"}) require(!p.value(k).toInt(),step+" unsupported "+k);
             for(auto k:{"varX","varY","varCount","varAngle"}) require(p.value(k).toString().isEmpty(),step+" unsupported "+k);
-            require(p.value("neighborMode","none")=="none" && p.value("matchIndex",1).toInt()==1 &&
-                    (condition ? p.value("conditionClick").toBool() : p.value("clickOnFound",true).toBool()) &&
-                    p.value("button","left")=="left" && p.value("moveCursorTopLeft",true).toBool(),step+" unsupported mode");
+            const auto btn=p.value("button","left").toString();
+            const bool dbl=p.value("doubleClick").toBool();
+            const bool moveOnly=!condition && !p.value("clickOnFound",true).toBool() && p.value("moveOnFound").toBool();
+            const bool validBtn=(btn=="left") || (!condition && btn=="right" && !dbl && !moveOnly);
+            require(p.value("neighborMode","none")=="none" && p.value("matchIndex",1).toInt()==1 && validBtn &&
+                    !(condition && dbl) &&
+                    (condition ? p.value("conditionClick").toBool() : (p.value("clickOnFound",true).toBool() || moveOnly)),
+                    step+" unsupported mode");
+            const QString foundAction=moveOnly?QStringLiteral("move"):dbl?QStringLiteral("move dclick"):
+                btn=="right"?QStringLiteral("move rclick"):QStringLiteral("move click");
             data+=block("NPMB",encodeBitmap(script.embeddedImages.value(p.value("imageId").toString())))
                 +field("LMS",p.value("similarity",90).toInt())+block("TMC",wide(""));
             int n=0;
@@ -629,11 +668,17 @@ QByteArray encodeSteps(const Script& script,int& index,int depth) {
                 data+=block("BMP"+suffix,encodeBitmap(QByteArray::fromBase64(v.value("png").toString().toLatin1())))
                     +field("SML"+suffix,v.value("similarity",95).toInt())+block("CMT"+suffix,wide(""));
             }
+            const bool never=p.value("neverTimeout").toBool();
             int ms=p.value("timeoutMs",3000).toInt();
-            bool seconds=ms%1000==0 && p.value("legacyUnit")!="ms";
-            data+=field("TUOT",seconds?ms/1000:ms)+block("ODF",wide("move click"))
+            auto unit=p.value("legacyUnit","sec").toString();
+            int multiplier=unit=="min"?60000:unit=="sec"?1000:1;
+            if(!never && (ms%multiplier || (multiplier==1 && unit!="ms"))){
+                if(ms%1000==0 && unit!="ms"){multiplier=1000;unit="sec";}
+                else{multiplier=1;unit="ms";}
+            }
+            data+=field("TUOT",never?-1:ms/multiplier)+block("ODF",wide(foundAction))
                 +block("ODT",wide(p.value("onNotFound")=="stop"?"stop tip":"continue"))
-                +field("FI",condition)+field("MTA",1)+block("TNUT",wide(seconds?"sec":"ms"));
+                +field("FI",condition)+field("MTA",p.value("moveCursorTopLeft",true).toBool()?1:0)+block("TNUT",wide(unit));
         } else if(type==19) {
             QByteArray events;
             for(const auto& ev:a.recordedEvents) {

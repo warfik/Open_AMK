@@ -105,10 +105,39 @@ int main(int argc,char** argv){
     function(ActionType::GetLastBmpRegionWidth,{{"var","lastWidth"}});
     function(ActionType::GetLastBmpRegionX,{{"var","lastX"}});
     function(ActionType::MessageBoxEx,{{"title","Test"},{"value","%yy%"},{"style","262208"},{"timeoutMs","30"},{"var","button"}});
+    function(ActionType::HttpGet,{{"url","https://example.com"},{"timeoutMs","5000"},{"var","body"}});
+    function(ActionType::MD5,{{"value","abc"},{"var","digest"}});
+    function(ActionType::ConfirmBox,{{"prompt","Proceed?"},{"title","OpenAMK"},{"var","ok"}});
+    function(ActionType::SelectList,{{"prompt","Pick"},{"items","A;B;C"},{"value","B"},{"title","List"},{"var","sel"}});
+    function(ActionType::PlaySound,{{"path","ding.wav"}});
+    function(ActionType::TaskKill,{{"name","demo.exe"}});
+    function(ActionType::CreateImage,{{"name","img"},{"width","64"},{"height","32"},{"background","#ffffff"}});
+    function(ActionType::CaptureWindow,{{"title","Main"},{"name","shot"}});
+    function(ActionType::PlayRandomScript,{{"paths","a.oamk;b.oamk"},{"argument","arg1"}});
     if(!ScriptIO::writeLegacy(path,functions,&error) || !ScriptIO::loadFromFile(path,copy,&error)
        || copy.actions.size()!=functions.actions.size()){std::cerr<<error.toStdString();return 19;}
     for(int i=0;i<functions.actions.size();++i)
         if(copy.actions[i].type!=functions.actions[i].type || copy.actions[i].params!=functions.actions[i].params)return 20;
+    // Extended SearchPicture modes: move-only, double-click, right-click, neverTimeout, moveCursorTopLeft=false
+    {
+        Script picModes;
+        picModes.embeddedImages["test"]=VisionEngine::encodePng(red);
+        Action m1; m1.type=ActionType::SearchPicture;
+        m1.params={{"imageId","test"},{"similarity",90},{"timeoutMs",0},{"neverTimeout",true},
+                   {"clickOnFound",false},{"moveOnFound",true},{"moveCursorTopLeft",false}};
+        Action m2; m2.type=ActionType::SearchPicture;
+        m2.params={{"imageId","test"},{"similarity",85},{"timeoutMs",120000},{"legacyUnit","min"},
+                   {"clickOnFound",true},{"button","right"},{"moveCursorTopLeft",true}};
+        Action m3; m3.type=ActionType::SearchPicture;
+        m3.params={{"imageId","test"},{"similarity",80},{"timeoutMs",500},{"legacyUnit","ms"},
+                   {"clickOnFound",true},{"doubleClick",true},{"moveCursorTopLeft",true}};
+        picModes.actions={m1,m2,m3};
+        if(!ScriptIO::writeLegacy(path,picModes,&error) || !ScriptIO::loadFromFile(path,copy,&error) || copy.actions.size()!=3)return 23;
+        if(!copy.actions[0].params.value("neverTimeout").toBool() || !copy.actions[0].params.value("moveOnFound").toBool()
+           || copy.actions[0].params.value("moveCursorTopLeft").toBool())return 24;
+        if(copy.actions[1].params.value("button")!="right" || copy.actions[1].params.value("timeoutMs").toInt()!=120000)return 25;
+        if(!copy.actions[2].params.value("doubleClick").toBool() || copy.actions[2].params.value("timeoutMs").toInt()!=500)return 26;
+    }
     for(const auto& src:app.arguments().mid(1)) {
         if(!ScriptIO::loadFromFile(src,copy,&error) || !ScriptIO::writeLegacy(path,copy,&error)){
             std::cerr<<error.toStdString();return 6;
