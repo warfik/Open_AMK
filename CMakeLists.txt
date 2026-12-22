@@ -111,7 +111,7 @@ endif()
 
 # Platform-specific linking
 if(WIN32)
-    target_link_libraries(openamk_core PUBLIC user32 gdi32 shell32 psapi ole32 oleaut32 uuid)
+    target_link_libraries(openamk_core PUBLIC user32 gdi32 shell32 psapi ole32 oleaut32 uuid winmm)
     target_compile_definitions(openamk_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     if(MSVC)
         target_compile_options(openamk_core PUBLIC /W4 /utf-8 /permissive-)

@@ -7,16 +7,22 @@
 #include "core/Workbook.hpp"
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QEventLoop>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QProcess>
 #include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
+#if defined(Q_OS_WIN)
+extern "C" __declspec(dllimport) int __stdcall PlaySoundW(const wchar_t*, void*, unsigned long);
+#endif
 #include <QGuiApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -169,7 +175,8 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         return true;
     }
     if(t==A::GetCurrentDirectory)return output(m_baseDir.isEmpty()?QDir::currentPath():m_baseDir);
-    if(t==A::GetCurrentDateTime || t==A::Tomorrow)return output(QDateTime::currentDateTime().addDays(t==A::Tomorrow?1:0).toString(Qt::ISODate));
+    if(t==A::GetCurrentDateTime || t==A::Tomorrow || t==A::Yesterday)
+        return output(QDateTime::currentDateTime().addDays(t==A::Tomorrow?1:(t==A::Yesterday?-1:0)).toString(Qt::ISODate));
     if(t==A::GetCurrentRepeat)return count(m_iteration);
     if(t==A::GetCurrentLoopIndex){
         if(m_loopStack.isEmpty())return count(0);
@@ -740,6 +747,112 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         if(!outVar.isEmpty()) call.params["var"]=outVar;
         int unusedPc=-1;
         return executeAction(call,detail,unusedPc);
+    }
+    if(t==A::MD5) {
+        return output(QString::fromLatin1(QCryptographicHash::hash(value.toUtf8(),QCryptographicHash::Md5).toHex()));
+    }
+    if(t==A::StringFormat) {
+        const QString fmt=val("format");
+        const QString rawParams=val("params","[]").trimmed();
+        QStringList args;
+        const auto doc=QJsonDocument::fromJson(rawParams.toUtf8());
+        if(doc.isArray()) {
+            for(const auto item:doc.array()) {
+                if(item.isString()) args.append(item.toString());
+                else if(item.isDouble()) args.append(QString::number(item.toDouble(),'g',15));
+                else if(item.isBool()) args.append(item.toBool()?"true":"false");
+                else if(item.isNull()) args.append(QString());
+                else args.append(QString::fromUtf8(QJsonDocument(item.isObject()?item.toObject():QJsonObject{}).toJson(QJsonDocument::Compact)));
+            }
+        } else if(!rawParams.isEmpty()) {
+            args.append(rawParams);
+        }
+        QString result;
+        result.reserve(fmt.size()+32);
+        int seqIdx=0;
+        for(qsizetype i=0;i<fmt.size();++i) {
+            const QChar ch=fmt.at(i);
+            if(ch=='{' && i+2<fmt.size()) {
+                const qsizetype close=fmt.indexOf('}',i+1);
+                if(close>i+1) {
+                    bool ok=false;
+                    const int idx=fmt.mid(i+1,close-i-1).toInt(&ok);
+                    if(ok && idx>=0 && idx<args.size()) {
+                        result.append(args.at(idx));
+                        i=close;
+                        continue;
+                    }
+                }
+            }
+            if(ch=='%' && i+1<fmt.size()) {
+                const QChar nxt=fmt.at(i+1);
+                if(nxt=='%') { result.append('%'); ++i; continue; }
+                if(nxt.isDigit() && nxt>'0') {
+                    qsizetype end=i+1;
+                    while(end<fmt.size() && fmt.at(end).isDigit()) ++end;
+                    const int idx=fmt.mid(i+1,end-i-1).toInt()-1;
+                    if(idx>=0 && idx<args.size()) {
+                        result.append(args.at(idx));
+                        i=end-1;
+                        continue;
+                    }
+                }
+                static const QRegularExpression pf(QStringLiteral("^%(?:\\.(\\d+))?([sdif])"));
+                const auto m=pf.match(fmt.mid(i));
+                if(m.hasMatch() && seqIdx<args.size()) {
+                    const QString aVal=args.at(seqIdx++);
+                    const QString spec=m.captured(2);
+                    if(spec=="s") result.append(aVal);
+                    else if(spec=="d" || spec=="i") result.append(QString::number(qRound64(aVal.toDouble())));
+                    else {
+                        const int prec=m.captured(1).isEmpty()?6:std::clamp(m.captured(1).toInt(),0,12);
+                        result.append(QString::number(aVal.toDouble(),'f',prec));
+                    }
+                    i+=m.capturedLength()-1;
+                    continue;
+                }
+            }
+            result.append(ch);
+        }
+        return output(result);
+    }
+    if(t==A::PlaySound) {
+        QString soundPath=path.trimmed();
+        if(soundPath.isEmpty())return fail("PlaySound requires a file path");
+        if(!m_baseDir.isEmpty() && QFileInfo(soundPath).isRelative()) {
+            const QString cand=QDir(m_baseDir).filePath(soundPath);
+            if(QFileInfo::exists(cand) || (dry && m_mockFiles.contains(cand))) soundPath=cand;
+        }
+        if(dry) return true;
+        if(!QFileInfo::exists(soundPath))return fail("Sound file not found: "+soundPath);
+#if defined(Q_OS_WIN)
+        const std::wstring w=QDir::toNativeSeparators(soundPath).toStdWString();
+        constexpr unsigned long kFlags=0x00020000UL|0x0001UL|0x0002UL; // SND_FILENAME | SND_ASYNC | SND_NODEFAULT
+        if(!PlaySoundW(w.c_str(),nullptr,kFlags))
+            return fail("Failed to play sound file");
+        return true;
+#elif defined(Q_OS_MACOS)
+        return QProcess::startDetached(QStringLiteral("afplay"),{soundPath}) || fail("Failed to start afplay");
+#else
+        QString player=QStandardPaths::findExecutable(QStringLiteral("paplay"));
+        if(player.isEmpty()) player=QStandardPaths::findExecutable(QStringLiteral("aplay"));
+        if(player.isEmpty()) return fail("No audio player (paplay/aplay) found");
+        return QProcess::startDetached(player,{soundPath}) || fail("Failed to start audio player");
+#endif
+    }
+    if(t==A::TaskKill) {
+        const QString proc=name.trimmed();
+        static const QRegularExpression safeProc(QStringLiteral("^[A-Za-z0-9._ -]{1,128}$"));
+        if(!safeProc.match(proc).hasMatch() || proc=="." || proc=="..")
+            return fail("Invalid process name");
+        if(dry) return true;
+#if defined(Q_OS_WIN)
+        const int code=QProcess::execute(QStringLiteral("taskkill"),{QStringLiteral("/IM"),proc,QStringLiteral("/F")});
+        return code==0 || fail(QStringLiteral("taskkill failed (exit %1)").arg(code));
+#else
+        const int code=QProcess::execute(QStringLiteral("pkill"),{QStringLiteral("-x"),proc});
+        return code==0 || fail(QStringLiteral("pkill failed (exit %1)").arg(code));
+#endif
     }
     if(t==A::WaitClipboardText) {
         const int timeout=val("timeoutMs","5000").toInt();

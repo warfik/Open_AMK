@@ -500,7 +500,7 @@ void ActionEditor::parameters() {
             {"progId","Scripting.Dictionary"},{"object","dictionary"},{"member","Count"},{"params",type==A::OleSetProperty?"[0]":"[]"},
             {"foreground","#17283d"},{"background","#ffffff"},{"title","OpenAMK"},
             {"x","12"},{"y","12"},{"width",parentForm?"400":"140"},{"height",parentForm?"240":"28"},
-            {"format","yyyy-MM-dd HH:mm:ss"},{"name","items"},{"db","db"},{"column","0"},{"sheet","Sheet1"},
+            {"format",type==A::StringFormat?"Hello {0}!":"yyyy-MM-dd HH:mm:ss"},{"name",type==A::TaskKill?"notepad.exe":"items"},{"db","db"},{"column","0"},{"sheet","Sheet1"},
             {"book","book"},{"index","0"},{"row","1"},{"col","1"},{"array","keys"},{"timeoutMs",type==A::HttpGet?"15000":"5000"},
             {"length","1"},{"sql","SELECT 1"},{"prompt","Input"},{"key","key"},
             {"url","https://example.com"},{"items","Option 1;Option 2;Option 3"},{"paths","script1.oamk;script2.oamk"}};

@@ -979,6 +979,50 @@ int main(int argc, char** argv) {
         CHECK(expanded.last().type == A::KeyDown && expanded.last().params.value("key").toString() == "A");
         CHECK(expanded.last().delayMs == 250);
     }
+    // Group 2 clean-room tests: trig/exp/log/mod math, MD5, Yesterday, StringFormat, PlaySound, TaskKill
+    {
+        auto approx = [](const QString& expr, double expected, double eps = 1e-6) {
+            const auto v = ExpressionEvaluator::evaluate(expr);
+            return v.has_value() && std::abs(*v - expected) <= eps;
+        };
+        CHECK(approx("sin(0)", 0.0));
+        CHECK(approx("cos(0)", 1.0));
+        CHECK(approx("tan(0)", 0.0));
+        CHECK(approx("asin(1)", std::acos(0.0)));
+        CHECK(approx("acos(1)", 0.0));
+        CHECK(approx("atan(1)", std::acos(0.0) / 2.0));
+        CHECK(approx("atan2(0, 1)", 0.0));
+        CHECK(approx("sinh(0)", 0.0));
+        CHECK(approx("cosh(0)", 1.0));
+        CHECK(approx("tanh(0)", 0.0));
+        CHECK(approx("exp(1)", std::exp(1.0)));
+        CHECK(approx("log(exp(2))", 2.0));
+        CHECK(approx("log10(1000)", 3.0));
+        CHECK(approx("mod(10, 3)", 1.0));
+        CHECK(!ExpressionEvaluator::evaluate("asin(2)").has_value());
+        CHECK(!ExpressionEvaluator::evaluate("log(0)").has_value());
+        CHECK(!ExpressionEvaluator::evaluate("mod(5, 0)").has_value());
+
+        ScriptEngine e(createDryRunPlatform());
+        auto s = script({
+            act(A::MD5, {{"value", ""}, {"var", "md5Empty"}}),
+            act(A::MD5, {{"value", "abc"}, {"var", "md5Abc"}}),
+            act(A::Yesterday, {{"var", "yday"}}),
+            act(A::StringFormat, {{"format", "User {0} (%2%%)"}, {"params", "[\"Alice\", 12.5]"}, {"var", "fmt1"}}),
+            act(A::StringFormat, {{"format", "%s=%d (%.2f)"}, {"params", "[\"count\", 7, 12.5]"}, {"var", "fmt2"}}),
+            act(A::PlaySound, {{"path", "alert.wav"}}),
+            act(A::TaskKill, {{"name", "notepad.exe"}})
+        });
+        const auto res = e.executeSync(s);
+        CHECK(res.success);
+        CHECK(res.finalVariables.value("md5Empty") == "d41d8cd98f00b204e9800998ecf8427e");
+        CHECK(res.finalVariables.value("md5Abc") == "900150983cd24fb0d6963f7d28e17f72");
+        CHECK(QDateTime::fromString(res.finalVariables.value("yday"), Qt::ISODate).isValid());
+        CHECK(res.finalVariables.value("fmt1") == "User Alice (12.5%)");
+        CHECK(res.finalVariables.value("fmt2") == "count=7 (12.50)");
+        // Reject unsafe TaskKill process name
+        CHECK(!e.executeSync(script({act(A::TaskKill, {{"name", "bad;rm -rf /"}})})).success);
+    }
     std::cout << checks << " checks, " << failed << " failures." << std::endl;
     if (failed) return 1;
     return 0;

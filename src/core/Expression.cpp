@@ -245,6 +245,60 @@ private:
             out = std::clamp(args[0], lo, hi);
             return true;
         }
+        if (fn == QStringLiteral("sin")) { if (!need(1)) return false; out = std::sin(args[0]); return true; }
+        if (fn == QStringLiteral("cos")) { if (!need(1)) return false; out = std::cos(args[0]); return true; }
+        if (fn == QStringLiteral("tan")) { if (!need(1)) return false; out = std::tan(args[0]); return std::isfinite(out); }
+        if (fn == QStringLiteral("asin")) {
+            if (!need(1)) return false;
+            if (args[0] < -1.0 || args[0] > 1.0) { err = QStringLiteral("asin() domain error"); return false; }
+            out = std::asin(args[0]);
+            return true;
+        }
+        if (fn == QStringLiteral("acos")) {
+            if (!need(1)) return false;
+            if (args[0] < -1.0 || args[0] > 1.0) { err = QStringLiteral("acos() domain error"); return false; }
+            out = std::acos(args[0]);
+            return true;
+        }
+        if (fn == QStringLiteral("atan")) { if (!need(1)) return false; out = std::atan(args[0]); return true; }
+        if (fn == QStringLiteral("atan2")) { if (!need(2)) return false; out = std::atan2(args[0], args[1]); return true; }
+        if (fn == QStringLiteral("sinh")) {
+            if (!need(1)) return false;
+            out = std::sinh(args[0]);
+            if (!std::isfinite(out)) { err = QStringLiteral("sinh() overflow"); return false; }
+            return true;
+        }
+        if (fn == QStringLiteral("cosh")) {
+            if (!need(1)) return false;
+            out = std::cosh(args[0]);
+            if (!std::isfinite(out)) { err = QStringLiteral("cosh() overflow"); return false; }
+            return true;
+        }
+        if (fn == QStringLiteral("tanh")) { if (!need(1)) return false; out = std::tanh(args[0]); return true; }
+        if (fn == QStringLiteral("exp")) {
+            if (!need(1)) return false;
+            out = std::exp(args[0]);
+            if (!std::isfinite(out)) { err = QStringLiteral("exp() overflow"); return false; }
+            return true;
+        }
+        if (fn == QStringLiteral("log")) {
+            if (!need(1)) return false;
+            if (args[0] <= 0.0) { err = QStringLiteral("log() requires positive input"); return false; }
+            out = std::log(args[0]);
+            return true;
+        }
+        if (fn == QStringLiteral("log10")) {
+            if (!need(1)) return false;
+            if (args[0] <= 0.0) { err = QStringLiteral("log10() requires positive input"); return false; }
+            out = std::log10(args[0]);
+            return true;
+        }
+        if (fn == QStringLiteral("mod")) {
+            if (!need(2)) return false;
+            if (args[1] == 0.0) { err = QStringLiteral("mod() division by zero"); return false; }
+            out = std::fmod(args[0], args[1]);
+            return true;
+        }
         err = QStringLiteral("Unknown function '%1'").arg(fn);
         return false;
     }
