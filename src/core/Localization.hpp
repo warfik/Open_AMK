@@ -16,6 +16,7 @@ class Localization : public QObject {
 public:
     static Localization& instance();
     static Language detectSystemLanguage();
+    static Language resolveSystemLanguage(const QStringList& uiLanguages, const QString& localeName);
 
     Language currentLanguage() const { return m_lang; }
     bool usesSystemLanguage() const { return m_followSystem; }

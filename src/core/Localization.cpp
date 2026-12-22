@@ -75,9 +75,9 @@ constexpr Entry kTable[] = {
     // Help menu
     {"help.about", "About OpenAMK...", "О программе OpenAMK...", "Über OpenAMK..."},
     {"help.about_body",
-     "OpenAMK " OPENAMK_VERSION "\n\nClean-room cross-platform mouse & keyboard automation suite (C++20 / Qt 6).\n\nSupports Windows (Win32), Linux (X11/XTest), and macOS (CoreGraphics).\nFormats: .oamk JSON scripts with embedded Base64 PNG templates.",
-     "OpenAMK " OPENAMK_VERSION "\n\nКроссплатформенный RPA-инструмент автоматизации мыши и клавиатуры (C++20 / Qt 6, clean-room).\n\nПоддерживает Windows (Win32), Linux (X11/XTest) и macOS (CoreGraphics).\nФормат: сценарии .oamk (JSON со встроенными PNG-шаблонами в Base64).",
-     "OpenAMK " OPENAMK_VERSION "\n\nPlattformübergreifende Maus- & Tastatur-Automatisierung (C++20 / Qt 6, Clean-Room).\n\nUnterstützt Windows (Win32), Linux (X11/XTest) und macOS (CoreGraphics).\nFormat: .oamk JSON-Skripte mit eingebetteten Base64-PNG-Vorlagen."},
+     "OpenAMK " OPENAMK_VERSION "\n\nClean-room cross-platform mouse & keyboard automation suite (C++20 / Qt 6).\n\nSupports Windows (Win32), Linux (X11/XTest), and macOS (CoreGraphics).\nFormats: .oamk JSON scripts with embedded Base64 PNG templates.\n\nAuthor: Juri Warfolomejew (GitHub: @warfik)\nRepository: https://github.com/warfik/Open_AMK\nLicense: MIT License",
+     "OpenAMK " OPENAMK_VERSION "\n\nКроссплатформенный RPA-инструмент автоматизации мыши и клавиатуры (C++20 / Qt 6, clean-room).\n\nПоддерживает Windows (Win32), Linux (X11/XTest) и macOS (CoreGraphics).\nФормат: сценарии .oamk (JSON со встроенными PNG-шаблонами в Base64).\n\nАвтор: Juri Warfolomejew (GitHub: @warfik)\nРепозиторий: https://github.com/warfik/Open_AMK\nЛицензия: MIT License",
+     "OpenAMK " OPENAMK_VERSION "\n\nPlattformübergreifende Maus- & Tastatur-Automatisierung (C++20 / Qt 6, Clean-Room).\n\nUnterstützt Windows (Win32), Linux (X11/XTest) und macOS (CoreGraphics).\nFormat: .oamk JSON-Skripte mit eingebetteten Base64-PNG-Vorlagen.\n\nAutor: Juri Warfolomejew (GitHub: @warfik)\nRepository: https://github.com/warfik/Open_AMK\nLizenz: MIT-Lizenz"},
     {"help.smart_click_body",
      "## Choose a target\n\nCapture the first image closely and select an area with room for movement. Check the position without moving the pointer. To follow the object without clicking, choose **Move cursor without clicking**.\n\n## Rotation\n\nUse the 360° option for objects that turn. A circular mask removes the corners of the template. The search tests 1° steps. Symmetric shapes may match more than one angle. The pointer offset stays in screen coordinates.\n\n## Marker and motion\n\nChoose whether a second image must be present or absent within the radius, measured between centres. Both images must fit in the search area. Only moving targets compares two frames at acquisition. Follow updates the pointer until the duration expires. A pending click is cancelled if the target or its required condition is lost.",
      "Умный клик",
@@ -245,15 +245,25 @@ Localization::Localization(QObject* parent) : QObject(parent) {
     loadFromSettings();
 }
 
+Language Localization::resolveSystemLanguage(const QStringList& uiLanguages, const QString& localeName) {
+    // Check the OS primary UI language first; if it is not in the supported list, default to English.
+    for (const QString& entry : uiLanguages) {
+        const QString primary = entry.trimmed();
+        if (primary.isEmpty()) continue;
+        return tryLanguageFromCode(primary).value_or(Language::En);
+    }
+    const QString name = localeName.trimmed();
+    if (!name.isEmpty()) {
+        return tryLanguageFromCode(name).value_or(Language::En);
+    }
+    return Language::En;
+}
+
 Language Localization::detectSystemLanguage() {
     const QLocale sys = QLocale::system();
-    for (const QString& uiLang : sys.uiLanguages()) {
-        if (const auto parsed = tryLanguageFromCode(uiLang)) {
-            return *parsed;
-        }
-    }
-    if (const auto parsed = tryLanguageFromCode(sys.name())) {
-        return *parsed;
+    const QStringList uiLangs = sys.uiLanguages();
+    if (!uiLangs.isEmpty() || !sys.name().trimmed().isEmpty()) {
+        return resolveSystemLanguage(uiLangs, sys.name());
     }
     switch (sys.language()) {
         case QLocale::Russian:  return Language::Ru;

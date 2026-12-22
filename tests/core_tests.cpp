@@ -1175,6 +1175,10 @@ int main(int argc, char** argv) {
                 CHECK(!L("menu.file").isEmpty());
                 CHECK(!L("lang.system_default").isEmpty());
                 CHECK(!L("help.smart_click_body").isEmpty());
+                const QString about = L("help.about_body");
+                CHECK(about.contains(QStringLiteral("Juri Warfolomejew")));
+                CHECK(about.contains(QStringLiteral("warfik")));
+                CHECK(about.contains(QStringLiteral("MIT")));
                 const QString inlineStr = T("Move mouse", "Переместить мышь", "Maus bewegen");
                 CHECK(!inlineStr.isEmpty());
                 if (lang != Language::En) CHECK(inlineStr != QStringLiteral("Move mouse"));
@@ -1185,6 +1189,12 @@ int main(int argc, char** argv) {
             CHECK(languageFromCode(QStringLiteral("hi_IN")) == Language::Hi);
             CHECK(languageFromCode(QStringLiteral("ja_JP")) == Language::Ja);
             CHECK(languageFromCode(QStringLiteral("zh-Hans-CN")) == Language::Zh);
+            // Unsupported primary system languages must default to English (even with supported secondary languages)
+            CHECK(Localization::resolveSystemLanguage({QStringLiteral("pl-PL"), QStringLiteral("ru-RU")}, QStringLiteral("pl_PL")) == Language::En);
+            CHECK(Localization::resolveSystemLanguage({QStringLiteral("pt-BR")}, QStringLiteral("pt_BR")) == Language::En);
+            CHECK(Localization::resolveSystemLanguage({QStringLiteral("ko-KR")}, QStringLiteral("ko_KR")) == Language::En);
+            CHECK(Localization::resolveSystemLanguage({}, QStringLiteral("ar_SA")) == Language::En);
+            CHECK(Localization::resolveSystemLanguage({QStringLiteral("fr-FR")}, QStringLiteral("en_US")) == Language::Fr);
             Localization::instance().setFollowSystemLanguage(false);
             CHECK(Localization::instance().usesSystemLanguage());
             CHECK(Localization::instance().currentLanguage() == Localization::detectSystemLanguage());
