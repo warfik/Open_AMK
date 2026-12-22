@@ -603,7 +603,7 @@ std::optional<uint64_t> getModuleBaseAddress(uint64_t handle, const QString& mod
             const QString mapPath = QString::fromUtf8(vms[i].kve_path).trimmed();
             const QString baseName = mapPath.isEmpty() ? QString() : QFileInfo(mapPath).fileName();
             if (target.isEmpty()) {
-                if (!mapPath.isEmpty() || (vms[i].kve_protection & KVME_PROTECTION_EXECUTE)) {
+                if (!mapPath.isEmpty() || (vms[i].kve_protection & KVME_PROT_EXEC)) {
                     found = static_cast<uint64_t>(vms[i].kve_start);
                     break;
                 }
