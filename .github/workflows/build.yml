@@ -135,7 +135,7 @@ jobs:
           release: '14.3'
           usesh: true
           prepare: |
-            pkg install -y cmake ninja pkgconf qt6-base libX11 libXtst libxcb libXfixes mesa-libs
+            pkg install -y cmake ninja pkgconf qt6-base qt6-base_sqldriver-sqlite libX11 libXtst libxcb libXfixes mesa-libs
           run: |
             sh scripts/build_bsd.sh --package
             mkdir -p release

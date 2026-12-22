@@ -17,7 +17,7 @@ done
 
 if ! command -v cmake >/dev/null 2>&1; then
   echo "Error: cmake not found."
-  echo "  FreeBSD: sudo pkg install -y cmake ninja pkgconf qt6-base libX11 libXtst libxcb libXfixes mesa-libs"
+  echo "  FreeBSD: sudo pkg install -y cmake ninja pkgconf qt6-base qt6-base_sqldriver-sqlite libX11 libXtst libxcb libXfixes mesa-libs"
   echo "  OpenBSD: doas pkg_add cmake ninja qt6-qtbase"
   exit 1
 fi
