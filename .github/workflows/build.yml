@@ -124,7 +124,6 @@ jobs:
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6
         with:
@@ -152,24 +151,70 @@ jobs:
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Install host tools
+      - uses: actions/cache/restore@v5
+        id: sdk
+        with:
+          path: ~/e2k-cache
+          key: mcst-1.31.05-alt-p11-qt6.11-${{ hashFiles('scripts/ci_setup_elbrus_sysroot.py') }}
+      - name: Fetch compiler and ALT headers
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build rpm2cpio cpio file dpkg-dev python3
-          sudo mkdir -p /opt/mcst && sudo chown -R "$USER" /opt/mcst /usr/local/bin
-      - name: Install MCST lcc cross-compiler and qemu-e2k
-        uses: mrognor/lcc-env-action@0.1.1
-      - name: Build e2kv5 sysroot (ALT Linux p11 Qt6 + X11)
-        run: python3 scripts/ci_setup_elbrus_sysroot.py "$RUNNER_TEMP/e2k-sysroot"
-      - name: Cross-compile OpenAMK for Elbrus (e2k)
+          mkdir -p ~/e2k-cache
+          cd ~/e2k-cache
+          if [[ ! -s sdk.tgz ]]; then
+            openssl x509 -in "$GITHUB_WORKSPACE/scripts/mcst-root.crt" -outform DER | sha256sum | grep '^0a3c804acf2e70223e222d6599eb788dcca3eeccf7f2667cb371c178ad07db51 '
+            curl -fsS --retry 3 --cacert "$GITHUB_WORKSPACE/scripts/mcst-root.crt" -o sdk.tgz https://dev.mcst.ru/downloads/2026-09-09/cross/cross-sp-public-osl-1.31.05.e2k-v5.8c2.linux-6.1_64.tgz
+          fi
+          echo '774074fcde9d1b17f5daf22c349914389584e7c4626b9a2a93ff310ee98de9b7f7bffcb35d04e6d95cab91b4cce637979b3a7fea63de54ee9b8193ae8151f2d3  sdk.tgz' | sha512sum -c -
+          if [[ ! -s host.7z ]]; then
+            curl -fsSL --proto-redir =https --retry 3 -o host.7z 'https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6110/qt6_6110/qt.qt6.6110.linux_gcc_64/6.11.0-0-202603180534qtbase-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z'
+          fi
+          echo '52ca8fd5071315d6ce2a20fddf016f70c5bee3fd6aeb894340dd600d55129371  host.7z' | sha256sum -c -
+          if [[ ! -s icu.7z ]]; then
+            curl -fsSL --proto-redir =https --retry 3 -o icu.7z 'https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6110/qt6_6110/qt.qt6.6110.linux_gcc_64/6.11.0-0-202603180534icu-linux-Rhel8.6-x86_64.7z'
+          fi
+          echo 'ef78576bc53dbce5b7ab69cfd41b4d3902fc368fe858e071292ea86a6dd075e3  icu.7z' | sha256sum -c -
+          if [[ ! -f deps.ok ]]; then
+            python3 "$GITHUB_WORKSPACE/scripts/ci_setup_elbrus_sysroot.py" --download "$PWD"
+            touch deps.ok
+          fi
+      - uses: actions/cache/save@v5
+        if: steps.sdk.outputs.cache-hit != 'true'
+        with:
+          path: ~/e2k-cache
+          key: mcst-1.31.05-alt-p11-qt6.11-${{ hashFiles('scripts/ci_setup_elbrus_sysroot.py') }}
+      - name: Build and verify both e2kv5 packages
         run: |
-          set -o pipefail
+          sudo apt-get update -qq > /dev/null
+          sudo apt-get install -y rpm2cpio cpio ninja-build p7zip-full dpkg-dev
+          sudo tar xzf ~/e2k-cache/sdk.tgz -C / opt/mcst/lcc-1.31.05.e2k-v5.8c2.linux-6.1
+          export PATH="$(dirname "$(find /opt/mcst/ -name l++ -print -quit)"):$PATH"
+          l++ --version
+          python3 scripts/ci_setup_elbrus_sysroot.py "$RUNNER_TEMP/e2k-sysroot"
+          7z x -o"$RUNNER_TEMP/qt" ~/e2k-cache/host.7z >/dev/null
+          7z x -o"$RUNNER_TEMP/qt/lib" ~/e2k-cache/icu.7z >/dev/null
+          "$RUNNER_TEMP/qt/libexec/moc" -v
+          "$RUNNER_TEMP/qt/libexec/rcc" -v
+          for tool in moc rcc; do
+            ln -sf "$RUNNER_TEMP/qt/libexec/$tool" "$RUNNER_TEMP/e2k-sysroot/usr/lib64/qt6/libexec/$tool"
+          done
           bash scripts/build_elbrus.sh --sysroot="$RUNNER_TEMP/e2k-sysroot" --cc=lcc --cxx=l++ --skip-tests --package
+          test "$(dpkg-deb -f dist/*.deb Architecture)" = e2k
+          dpkg-deb -x dist/*.deb "$RUNNER_TEMP/deb"
+          mkdir "$RUNNER_TEMP/tgz"
+          tar xzf dist/*.tar.gz -C "$RUNNER_TEMP/tgz"
+          for exe in open_amk open_amk_runner; do
+            deb=$(find "$RUNNER_TEMP/deb" -type f -name "$exe")
+            tgz=$(find "$RUNNER_TEMP/tgz" -type f -name "$exe")
+            test -x "$deb"
+            cmp "$deb" "$tgz"
+            file "$deb"
+            readelf -h "$deb"
+            python3 -c 'import struct,sys; h=open(sys.argv[1],"rb").read(20); assert h[:6]==b"\x7fELF\x02\x01" and struct.unpack_from("<H",h,18)[0]==175' "$deb"
+          done
           mkdir release
           cp dist/*.deb release/OpenAMK-Linux-e2k.deb
           cp dist/*.tar.gz release/OpenAMK-Linux-e2k.tar.gz
@@ -181,7 +226,7 @@ jobs:
 
   publish:
     needs: [package, freebsd, elbrus]
-    if: always() && needs.package.result != 'skipped' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -198,8 +243,19 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          packages=(
+            OpenAMK-Windows-x64.{exe,zip}
+            OpenAMK-Linux-{x86_64,arm64,e2k}.{deb,tar.gz}
+            OpenAMK-macOS-{arm64,x86_64}.dmg
+            OpenAMK-FreeBSD-x86_64.tar.gz
+          )
+          for pkg in "${packages[@]}"; do
+            test -s "$pkg" || { echo "::error::Missing $pkg"; exit 1; }
+          done
           sha256sum OpenAMK-* > SHA256SUMS.txt
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "OpenAMK $TAG" --generate-notes
+            gh release create "$TAG" --verify-tag --title "OpenAMK $TAG" --generate-notes OpenAMK-* SHA256SUMS.txt
+          else
+            gh release upload "$TAG" OpenAMK-* SHA256SUMS.txt --clobber
           fi
-          gh release upload "$TAG" OpenAMK-* SHA256SUMS.txt --clobber
