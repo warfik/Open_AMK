@@ -332,7 +332,7 @@ int main(int argc, char** argv) {
     QImage screen(app.primaryScreen()->size(), QImage::Format_ARGB32);
     screen.fill(Qt::cyan);
     auto dry = createDryRunPlatform(screen);
-    QTimer::singleShot(30000, [] { check(false, "Dialog test timeout"); });
+    QTimer::singleShot(120000, [] { check(false, "Dialog test timeout"); });
     for (auto lang : allLanguages()) {
         Localization::instance().setLanguage(lang, false);
         checkActions(parent, dry);

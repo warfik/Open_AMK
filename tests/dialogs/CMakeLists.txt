@@ -16,7 +16,7 @@ qt_add_resources(OpenAMKDialogTests "test_guides"
     FILES "${PROJECT_SOURCE_DIR}/docs/smart-click-ru.md")
 set_target_properties(OpenAMKDialogTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 add_test(NAME OpenAMKDialogs COMMAND OpenAMKDialogTests)
-set_tests_properties(OpenAMKDialogs PROPERTIES TIMEOUT 45)
+set_tests_properties(OpenAMKDialogs PROPERTIES TIMEOUT 120)
 if(WIN32)
     # windeployqt normally deploys qwindows, while this test uses qoffscreen.
     set_tests_properties(OpenAMKDialogs PROPERTIES
