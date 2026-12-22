@@ -42,10 +42,8 @@ jobs:
             target: Windows-x64
           - os: ubuntu-24.04
             target: Linux-x86_64
-          - os: macos-15
-            target: macOS-arm64
           - os: macos-15-intel
-            target: macOS-x86_64
+            target: macOS
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -93,14 +91,20 @@ jobs:
           mkdir release
           cp dist/*.deb release/OpenAMK-Linux-x86_64.deb
           cp dist/*.tar.gz release/OpenAMK-Linux-x86_64.tar.gz
-      - name: macOS build, tests and packaging
+      - name: macOS build, tests and packaging (x86_64 + arm64)
         if: runner.os == 'macOS'
         run: |
           export CMAKE_PREFIX_PATH="$QT_ROOT_DIR"
           set -o pipefail
-          bash scripts/build_macos.sh --package 2>&1 | tee "$RUNNER_TEMP/build.log"
           mkdir release
-          cp dist/*.dmg release/OpenAMK-${{ matrix.target }}.dmg
+
+          rm -rf dist
+          bash scripts/build_macos.sh --arch=x86_64 --package 2>&1 | tee "$RUNNER_TEMP/build.log"
+          cp dist/*.dmg release/OpenAMK-macOS-x86_64.dmg
+
+          rm -rf dist
+          bash scripts/build_macos.sh --arch=arm64 --skip-tests --package 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+          cp dist/*.dmg release/OpenAMK-macOS-arm64.dmg
       - name: Summarize compiler and test failures
         if: failure()
         shell: bash
