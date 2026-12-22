@@ -25,6 +25,8 @@
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#include <fstream>
+#include <string>
 #include <sys/uio.h>
 #include <unistd.h>
 // Include X11 headers last so Xlib macros (None, Bool, Status, KeyPress) do not collide with Qt.
@@ -416,9 +418,10 @@ uint64_t openProcessByNameOrPid(const QString& nameOrPid, QString* errorOut) {
             bool ok = false;
             const qint64 cand = entry.toLongLong(&ok);
             if (!ok || cand <= 0) continue;
-            QFile commFile(QStringLiteral("/proc/%1/comm").arg(entry));
-            if (commFile.open(QIODevice::ReadOnly)) {
-                const QString comm = QString::fromUtf8(commFile.readAll()).trimmed();
+            std::ifstream commFile(QStringLiteral("/proc/%1/comm").arg(entry).toStdString());
+            std::string commLine;
+            if (commFile && std::getline(commFile, commLine)) {
+                const QString comm = QString::fromUtf8(commLine.c_str(), static_cast<qsizetype>(commLine.size())).trimmed();
                 if (comm.compare(target, Qt::CaseInsensitive) == 0) {
                     pid = static_cast<pid_t>(cand);
                     break;
@@ -449,14 +452,15 @@ std::optional<uint64_t> getModuleBaseAddress(uint64_t handle, const QString& mod
         if (errorOut) *errorOut = QStringLiteral("Invalid process handle");
         return std::nullopt;
     }
-    QFile maps(QStringLiteral("/proc/%1/maps").arg(handle));
-    if (!maps.open(QIODevice::ReadOnly | QIODevice::Text)) {
+    std::ifstream maps(QStringLiteral("/proc/%1/maps").arg(handle).toStdString());
+    if (!maps.is_open()) {
         if (errorOut) *errorOut = QStringLiteral("Cannot open /proc/%1/maps").arg(handle);
         return std::nullopt;
     }
     const QString target = moduleName.trimmed();
-    while (!maps.atEnd()) {
-        const QString line = QString::fromUtf8(maps.readLine()).trimmed();
+    std::string rawLine;
+    while (std::getline(maps, rawLine)) {
+        const QString line = QString::fromUtf8(rawLine.c_str(), static_cast<qsizetype>(rawLine.size())).trimmed();
         const QStringList parts = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
         if (parts.size() < 6) continue;
         const qsizetype dash = parts.at(0).indexOf(QLatin1Char('-'));
