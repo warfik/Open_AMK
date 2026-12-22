@@ -9,7 +9,7 @@ namespace openamk::winextras {
 // Cross-platform CPUID vendor + signature string
 QString getCpuId();
 
-// Windows process memory & direct window messaging helpers (safe no-op errors on non-Windows)
+// Cross-platform process memory & direct window messaging helpers (Windows / Linux / macOS)
 uint64_t openProcessByNameOrPid(const QString& nameOrPid, QString* errorOut = nullptr);
 void closeProcessHandle(uint64_t handle);
 std::optional<uint64_t> getModuleBaseAddress(uint64_t handle, const QString& moduleName, QString* errorOut = nullptr);

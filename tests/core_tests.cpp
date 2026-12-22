@@ -6,6 +6,7 @@
 #include "core/Vision.hpp"
 #include "core/Packager.hpp"
 #include "core/Updater.hpp"
+#include "core/WinExtras.hpp"
 #include <QCoreApplication>
 #include <iostream>
 
@@ -1134,6 +1135,30 @@ int main(int argc, char** argv) {
             act(A::CreateSolver, {{"name", "nosol"}, {"equation", "x*x + 1 = 0"}}),
             act(A::Solve, {{"name", "nosol"}, {"var", "r"}})
         })).success);
+
+        // Live cross-platform self-process memory & CPUID verification (Windows / Linux / macOS)
+        CHECK(!winextras::getCpuId().isEmpty());
+        QString procErr;
+        const uint64_t selfProc = winextras::openProcessByNameOrPid(
+            QString::number(QCoreApplication::applicationPid()), &procErr);
+        CHECK(selfProc != 0);
+        if (selfProc != 0) {
+            const auto selfBase = winextras::getModuleBaseAddress(selfProc, QString(), &procErr);
+            CHECK(selfBase.has_value() && *selfBase != 0);
+            volatile int32_t memIntTarget = 0x13572468;
+            volatile uint8_t memByteTarget = 0x5A;
+            const auto intAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(const_cast<int32_t*>(&memIntTarget)));
+            const auto byteAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(const_cast<uint8_t*>(&memByteTarget)));
+            const auto rInt = winextras::readProcessInt(selfProc, intAddr, &procErr);
+            CHECK(rInt.has_value() && *rInt == 0x13572468);
+            CHECK(winextras::writeProcessInt(selfProc, intAddr, 0x24681357, &procErr));
+            CHECK(memIntTarget == 0x24681357);
+            const auto rByte = winextras::readProcessByte(selfProc, byteAddr, &procErr);
+            CHECK(rByte.has_value() && *rByte == 0x5A);
+            CHECK(winextras::writeProcessByte(selfProc, byteAddr, 0xA5, &procErr));
+            CHECK(memByteTarget == 0xA5);
+            winextras::closeProcessHandle(selfProc);
+        }
     }
     std::cout << checks << " checks, " << failed << " failures." << std::endl;
     if (failed) return 1;
