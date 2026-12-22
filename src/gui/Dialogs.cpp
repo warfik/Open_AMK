@@ -386,8 +386,16 @@ void ActionEditor::recording() {
         }
         QDialog stopDlg(nullptr, Qt::Tool | Qt::WindowStaysOnTopHint | Qt::FramelessWindowHint);
         stopDlg.setStyleSheet(
-            "QDialog{background:#ffffff;border:1px solid #2563eb;border-radius:4px;}"
-            "QLabel{color:#17283d;font-weight:600;padding:0 4px;}");
+            "QDialog{background:#ffffff;color:#17283d;border:1px solid #1f57bc;border-radius:4px;}"
+            "QLabel{background:transparent;color:#a61b1b;font-weight:700;padding:0 4px;}"
+            "QPushButton{background:#f5f8fd;color:#142538;border:1px solid #9eb2cc;border-radius:3px;padding:2px 8px;font-weight:600;}"
+            "QPushButton:hover{background:#fee2e2;border-color:#dc2626;color:#991b1b;}"
+            "QPushButton:pressed{background:#fecaca;border-color:#a61b1b;color:#7f1d1d;}"
+            "QPushButton:disabled{background:#e8eef6;color:#4d5f75;border-color:#b8c7dc;}"
+            "QToolButton{background:transparent;color:#142538;border:1px solid transparent;border-radius:3px;padding:2px 5px;font-weight:600;}"
+            "QToolButton:hover{background:#e5f0ff;border-color:#9eb2cc;color:#0f2847;}"
+            "QToolButton:pressed{background:#cfe2ff;border-color:#1f57bc;color:#0d2340;}"
+            "QToolButton:disabled{background:#e8eef6;color:#4d5f75;}");
         auto* hl = new QHBoxLayout(&stopDlg);
         hl->setContentsMargins(6, 4, 6, 4);
         hl->setSpacing(4);
@@ -553,7 +561,7 @@ void ActionEditor::parameters() {
                 auto* row=new QHBoxLayout;
                 auto* line=field(k,"0x40040",Input::Required);
                 row->addWidget(line);
-                auto* button=new QPushButton(T("Style…","Стиль…","Stil…"));
+                auto* button=push(T("Style…","Стиль…","Stil…"));
                 row->addWidget(button);
                 form->addRow(T("Type","Тип","Typ"),row);
                 QObject::connect(button,&QPushButton::clicked,line,[line]{
@@ -596,7 +604,12 @@ void ActionEditor::parameters() {
             else if(k=="overwrite")check(k,T("Overwrite file","Заменить существующий файл","Datei überschreiben"));
             else form->addRow(captions.value(k,k),field(k,initial.value(k),k=="value" || k=="sheet" || k=="year" || k=="argument" || k=="module" || k=="reference" || k=="fallback" || k=="speedPercent" || k=="stopOnError" || k=="moveCursorTopLeft" || (k=="title" && (type==A::MessageBoxEx || type==A::ConfirmBox || type==A::InputBox || type==A::InputBoxMultiLine || type==A::InputNumber || type==A::SelectList))?Input::Text:Input::Required));
         }
-        if(type==A::XLS_Save)form->addRow(new QLabel(T("Values only. Save to a new .xlsx file.","Только значения. Сохраните в новый файл .xlsx.","Nur Werte. Neue .xlsx-Datei verwenden.")));
+        if(type==A::XLS_Save){
+            auto* note=new QLabel(T("Values only. Save to a new .xlsx file.","Только значения. Сохраните в новый файл .xlsx.","Nur Werte. Neue .xlsx-Datei verwenden."));
+            note->setWordWrap(true);
+            note->setObjectName("caption");
+            form->addRow(note);
+        }
     };
     switch (type) {
 #define AMK_ACTION(id,schema) case A::id: dataFields(QStringLiteral(schema));break;
@@ -731,8 +744,13 @@ void ActionEditor::parameters() {
                      field("group", "0", Input::Integer));
         check("caseSensitive", T("Match case", "Учитывать регистр", "Groß-/Kleinschreibung beachten"));
         variable("match");
-        form->addRow(new QLabel(T("No match clears the variable.", "Если совпадений нет, переменная очищается.",
-                                  "Ohne Treffer wird die Variable geleert.")));
+        {
+            auto* note = new QLabel(T("No match clears the variable.", "Если совпадений нет, переменная очищается.",
+                                      "Ohne Treffer wird die Variable geleert."));
+            note->setWordWrap(true);
+            note->setObjectName("caption");
+            form->addRow(note);
+        }
         break;
     case A::ForLoop: {
         auto* mode = new QComboBox;
@@ -818,9 +836,14 @@ void ActionEditor::parameters() {
         countName->setPlaceholderText(T("Default: array_len", "По умолчанию имя_массива_len", "Standard: Arrayname_len"));
         countName->setValidator(new QRegularExpressionValidator(QRegularExpression("[A-Za-z0-9_]*"), countName));
         form->addRow(T("Count variable", "Переменная количества", "Variable für Anzahl"),countName);
-        form->addRow(new QLabel(T("Use *.png for PNG files. Subfolders are skipped.",
-            "Пример маски — *.png. Вложенные папки пропускаются.",
-            "Beispiel: *.png. Unterordner werden übersprungen.")));
+        {
+            auto* note = new QLabel(T("Use *.png for PNG files. Subfolders are skipped.",
+                "Пример маски — *.png. Вложенные папки пропускаются.",
+                "Beispiel: *.png. Unterordner werden übersprungen."));
+            note->setWordWrap(true);
+            note->setObjectName("caption");
+            form->addRow(note);
+        }
         break;
     }
     case A::ReadFileToVar:
@@ -1108,7 +1131,8 @@ ActionEditor::ActionEditor(QWidget* parent, const Action& act, Script& owner, Pl
         auto* hint = new QLabel(T("Use ${name} for variables or ${= a + b} for math expressions.",
                                   "Используйте ${name} для переменных или ${= a + b} для формул.",
                                   "Mit ${name} Variablen oder mit ${= a + b} Ausdrücke einsetzen."));
-        hint->setForegroundRole(QPalette::PlaceholderText);
+        hint->setWordWrap(true);
+        hint->setObjectName("caption");
         form->addRow(hint);
     }
     if (act.type != ActionType::Delay) {

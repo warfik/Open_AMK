@@ -112,7 +112,7 @@ public:
     template<class Validate>
     bool run(Validate validate) {
         auto* error = note({});
-        error->setForegroundRole(QPalette::Link);
+        error->setStyleSheet("color:#a61b1b;font-weight:600;");
         error->hide();
         layoutBox->addWidget(error);
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -148,7 +148,6 @@ bool editOptions(QWidget* parent, AppOptions& options) {
         return form;
     };
 
-    tabs->setStyleSheet("QTabBar::tab{min-width:76px;padding:5px;border:1px solid #6298b7;border-top-left-radius:9px;border-top-right-radius:9px;background:white;} QTabBar::tab:selected{background:#086a9f;color:white;}");
     auto* general = page("dlg.options.tab_general");
     auto* status = check(L("dlg.options.show_status"), options.showStatusWindow);
     auto* log = check(L("dlg.options.enable_log"), options.enableLog);
@@ -173,6 +172,7 @@ bool editOptions(QWidget* parent, AppOptions& options) {
         fields.append(field);
     }
     auto* reset = new QPushButton(T("Restore defaults", "Вернуть стандартные сочетания", "Standard wiederherstellen"));
+    reset->setAutoDefault(false);
     hotkeys->addRow(reset);
     QObject::connect(reset, &QPushButton::clicked, &dialog, [fields] {
         const HotkeyOptions defaults;
@@ -262,6 +262,7 @@ QLineEdit* addScriptField(QFormLayout* form, const QString& initial) {
     path->setPlaceholderText(T("Select a trusted .oamk file", "Выберите доверенный файл .oamk",
                                "Vertrauenswürdige .oamk-Datei auswählen"));
     auto* browse = new QPushButton(L("dlg.compile.browse"));
+    browse->setAutoDefault(false);
     auto* row = new QHBoxLayout;
     row->addWidget(path, 1);
     row->addWidget(browse);
@@ -634,6 +635,7 @@ void showClicker(QWidget* parent, PlatformBackend platform, const HotkeyOptions&
     auto* x = number(0, -100000, 100000);
     auto* y = number(0, -100000, 100000);
     auto* capture = new QPushButton(L("dlg.clicker.capture_pos"));
+    capture->setAutoDefault(false);
     row->addWidget(new QLabel("X"));
     row->addWidget(x);
     row->addWidget(new QLabel("Y"));

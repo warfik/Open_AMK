@@ -44,6 +44,14 @@ void showSmartClickHelp(QWidget* parent) {
     auto* layout = new QVBoxLayout(&guide);
     auto* page = new QTextBrowser;
     page->setOpenLinks(false);
+    page->setStyleSheet(
+        "QTextBrowser{background:#ffffff;color:#17283d;border:1px solid #b8c7dc;border-radius:4px;"
+        "selection-background-color:#2463cc;selection-color:#ffffff;}");
+    page->document()->setDefaultStyleSheet(
+        "body{color:#17283d;}"
+        "h1,h2,h3{color:#142538;}"
+        "code,pre{background:#eef3fa;color:#142538;}"
+        "a{color:#17499e;}");
     page->document()->setDocumentMargin(16);
     auto font = page->font();
     if (font.pointSize()>0) font.setPointSize(font.pointSize()+1);
@@ -98,11 +106,11 @@ private:
 
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
-        p.fillRect(rect(), palette().base());
-        p.setPen(QColor("#b9c7da"));
+        p.fillRect(rect(), QColor("#ffffff"));
+        p.setPen(QColor("#b8c7dc"));
         p.drawRect(rect().adjusted(0, 0, -1, -1));
         if (original.isNull()) {
-            p.setPen(QColor("#5d718a"));
+            p.setPen(QColor("#4a5d75"));
             p.drawText(rect().adjusted(8, 8, -8, -8), Qt::AlignCenter | Qt::TextWordWrap,
                        T("Cut region from screen\nor load image",
                          "Вырежьте область с экрана\nили загрузите картинку",
@@ -127,8 +135,10 @@ private:
             const QPointF center(dst.left() + (original.width() / 2.0 + clickOffset.x()) * sx,
                                  dst.top() + (original.height() / 2.0 + clickOffset.y()) * sy);
             p.setRenderHint(QPainter::Antialiasing);
-            p.setPen(QPen(Qt::white, 2.6));
+            p.setPen(QPen(Qt::white, 2.8));
             p.drawEllipse(center, 4.5, 4.5);
+            p.drawLine(QPointF(center.x() - 7, center.y()), QPointF(center.x() + 7, center.y()));
+            p.drawLine(QPointF(center.x(), center.y() - 7), QPointF(center.x(), center.y() + 7));
             p.setPen(QPen(QColor("#dc2626"), 1.6));
             p.drawEllipse(center, 4.5, 4.5);
             p.drawLine(QPointF(center.x() - 7, center.y()), QPointF(center.x() + 7, center.y()));
@@ -240,7 +250,7 @@ private:
         ly = qBound(6, ly, qMax(6, height() - kCardH - 6));
 
         const QRect card(lx, ly, kCardW, kCardH);
-        p.fillRect(card, QColor(13, 25, 43, 235));
+        p.fillRect(card, QColor(13, 25, 43, 240));
         p.setPen(QPen(QColor(56, 189, 248), 1.2));
         p.drawRect(card);
 
@@ -265,14 +275,17 @@ private:
 
         const QColor pxColor = frame.pixelColor(fx, fy);
         const QSize selSz = mapped(frame.size()).size();
-        p.fillRect(QRect(lx + 6, ly + kView + 10, 12, 12), pxColor);
+        const QRect swatchRect(lx + 6, ly + kView + 10, 12, 12);
+        p.fillRect(swatchRect, pxColor);
+        p.setPen(QPen(QColor(255, 255, 255, 190), 1));
+        p.drawRect(swatchRect);
         p.setPen(Qt::white);
         QFont f = p.font();
         f.setPointSize(8);
         p.setFont(f);
         p.drawText(QRect(lx + 22, ly + kView + 8, kCardW - 26, 16), Qt::AlignLeft | Qt::AlignVCenter,
                    QStringLiteral("(%1, %2)  %3").arg(fx).arg(fy).arg(pxColor.name().toUpper()));
-        p.setPen(QColor(148, 197, 255));
+        p.setPen(QColor(186, 230, 253));
         p.drawText(QRect(lx + 6, ly + kView + 24, kCardW - 12, 16), Qt::AlignLeft | Qt::AlignVCenter,
                    QStringLiteral("%1 × %2 px").arg(selSz.width()).arg(selSz.height()));
     }
@@ -307,7 +320,9 @@ private:
         QRect box = p.fontMetrics().boundingRect(text).adjusted(-14, -6, 14, 6);
         box.moveCenter(QPoint(width() / 2, selection.contains(QPoint(width() / 2, 34)) ? height() - 34 : 34));
         p.setClipRegion(QRegion(rect()).subtracted(selection.adjusted(-3,-3,3,3)));
-        p.fillRect(box, QColor(13, 30, 53, 225));
+        p.fillRect(box, QColor(13, 30, 53, 238));
+        p.setPen(QPen(QColor(56, 189, 248, 200), 1));
+        p.drawRect(box);
         p.setPen(Qt::white);
         p.drawText(box, Qt::AlignCenter, text);
         if(QGuiApplication::keyboardModifiers()&Qt::ControlModifier)drawLoupe(p);
@@ -635,7 +650,7 @@ struct PictureEditor::Impl {
         loadMarker->setObjectName("loadNeighbor");
         badge->setAlignment(Qt::AlignCenter);
         badge->setFixedSize(72,46);
-        badge->setStyleSheet("background:white;border:1px solid #b9c7da;border-radius:4px;");
+        badge->setStyleSheet("background:#ffffff;color:#4a5d75;border:1px solid #b8c7dc;border-radius:4px;");
         auto* markerRow = new QHBoxLayout;
         markerRow->setSpacing(4);
         markerRow->addWidget(badge);
@@ -730,10 +745,13 @@ struct PictureEditor::Impl {
         auto* score=new QSpinBox;
         score->setRange(1,100);
         score->setSuffix("%");
-        auto* add=new QPushButton(T("Add picture…","Добавить картинку…","Bild hinzufügen…"));
-        auto* remove=new QPushButton(T("Remove picture","Удалить картинку","Bild entfernen"));
-        alternatives->addRow(new QLabel(T("Try these if the first picture is missing.",
-            "Искать по очереди, если основная картинка не найдена.","Bei fehlendem Hauptbild der Reihe nach prüfen.")));
+        auto* add=button(T("Add picture…","Добавить картинку…","Bild hinzufügen…"));
+        auto* remove=button(T("Remove picture","Удалить картинку","Bild entfernen"));
+        auto* variantsNote=new QLabel(T("Try these if the first picture is missing.",
+            "Искать по очереди, если основная картинка не найдена.","Bei fehlendem Hauptbild der Reihe nach prüfen."));
+        variantsNote->setWordWrap(true);
+        variantsNote->setObjectName("caption");
+        alternatives->addRow(variantsNote);
         alternatives->addRow(list);
         alternatives->addRow(L("dlg.search_pic.similarity"),score);
         alternatives->addRow(add,remove);
@@ -822,6 +840,11 @@ struct PictureEditor::Impl {
         }
         QPixmap swatch(14, 14);
         swatch.fill(key);
+        {
+            QPainter sp(&swatch);
+            sp.setPen(QColor("#47586e"));
+            sp.drawRect(0, 0, swatch.width() - 1, swatch.height() - 1);
+        }
         color->setIcon(QIcon(swatch));
         color->setText(key.name().toUpper());
         tolerance->setEnabled(transparent->isChecked());
@@ -1141,15 +1164,22 @@ private:
         QPainter p(this);
         p.drawImage(rect(), frame);
         p.fillRect(rect(), QColor(0, 0, 0, 55));
-        p.setPen(QPen(QColor(255, 255, 255, 160), 1, Qt::DashLine));
+        p.setPen(QPen(QColor(0, 0, 0, 140), 2));
+        p.drawLine(cursor.x(), 0, cursor.x(), height());
+        p.drawLine(0, cursor.y(), width(), cursor.y());
+        p.setPen(QPen(QColor(255, 255, 255, 210), 1, Qt::DashLine));
         p.drawLine(cursor.x(), 0, cursor.x(), height());
         p.drawLine(0, cursor.y(), width(), cursor.y());
 
         QString hud;
         if (dragging || hasMeasure) {
             const QRect box = QRect(p1, p2).normalized();
+            p.setPen(QPen(QColor(0, 0, 0, 190), 4));
+            p.drawRect(box);
             p.setPen(QPen(QColor("#22c55e"), 2));
             p.drawRect(box);
+            p.setPen(QPen(QColor(0, 0, 0, 190), 4));
+            p.drawLine(p1, p2);
             p.setPen(QPen(QColor("#38bdf8"), 2, Qt::DashLine));
             p.drawLine(p1, p2);
             const QPoint g1 = toGlobalPx(p1), g2 = toGlobalPx(p2);
@@ -1173,7 +1203,9 @@ private:
         }
         QRect pill = p.fontMetrics().boundingRect(hud).adjusted(-14, -6, 14, 6);
         pill.moveCenter(QPoint(width() / 2, cursor.y() < 80 ? height() - 36 : 36));
-        p.fillRect(pill, QColor(15, 23, 42, 230));
+        p.fillRect(pill, QColor(15, 23, 42, 238));
+        p.setPen(QPen(QColor(56, 189, 248, 200), 1));
+        p.drawRect(pill);
         p.setPen(Qt::white);
         p.drawText(pill, Qt::AlignCenter, hud);
     }
@@ -1235,7 +1267,7 @@ void measureScreenDistance(QWidget* parent, PlatformBackend& platform) {
         auto* row = new QHBoxLayout;
         auto* edit = new QLineEdit(text);
         edit->setReadOnly(true);
-        auto* btn = new QPushButton(L("edit.copy").remove('&'));
+        auto* btn = button(L("edit.copy").remove('&'));
         QObject::connect(btn, &QPushButton::clicked, &res, [text] {
             if (auto* cb = QGuiApplication::clipboard()) cb->setText(text);
         });

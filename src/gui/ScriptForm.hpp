@@ -1,5 +1,6 @@
 #pragma once
 #include <QCloseEvent>
+#include <QColor>
 #include "core/Types.hpp"
 #include <QDialog>
 #include <QInputDialog>
@@ -142,8 +143,15 @@ inline std::optional<QVariantMap> showScriptForm(QWidget* parent,const QVariantM
             else if(c["type"]=="CreateStatic")static_cast<QLabel*>(widget)->setText(text);
             widget->setEnabled(c.value("enabled",true).toBool());
             widget->setVisible(c.value("visible",true).toBool());
-            if(c.contains("foreground")){
-                widget->setStyleSheet(QString("color:%1;background:%2").arg(c["foreground"].toString(),c["background"].toString()));
+            if(c.contains("foreground") || c.contains("background")){
+                QColor fg(c.value("foreground").toString());
+                QColor bg(c.value("background").toString());
+                if(!bg.isValid()) bg = qobject_cast<QPushButton*>(widget) ? QColor("#f5f8fd") : QColor("#ffffff");
+                if(!fg.isValid()){
+                    const double lum = 0.2126 * bg.redF() + 0.7152 * bg.greenF() + 0.0722 * bg.blueF();
+                    fg = lum > 0.5 ? QColor("#17283d") : QColor("#ffffff");
+                }
+                widget->setStyleSheet(QString("QWidget{color:%1;background:%2;}QWidget:disabled{color:#4d5f75;background:#e8eef6;}").arg(fg.name(), bg.name()));
             }
             size=size.expandedTo(QSize(widget->x()+widget->width(),widget->y()+widget->height()));
         }
