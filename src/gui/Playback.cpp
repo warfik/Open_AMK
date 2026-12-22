@@ -643,20 +643,30 @@ void MainWindow::compile() {
     form->addRow(L("dlg.compile.runner"), makeBrowse(runnerEdit, false, exeFilter));
     form->addRow(L("dlg.compile.output"), makeBrowse(outEdit, true, exeFilter));
     auto* iconEdit = new QLineEdit;
-    iconEdit->setPlaceholderText(T("Optional (.ico / .icns)", "Необязательно (.ico / .icns)", "Optional (.ico / .icns)"));
-#if defined(Q_OS_MACOS)
+#if defined(Q_OS_WIN)
+    iconEdit->setPlaceholderText(T("Optional (.ico)", "Необязательно (.ico)", "Optional (.ico)"));
+    const QString iconFilter = QStringLiteral("Icon (*.ico);;All files (*)");
+#elif defined(Q_OS_MACOS)
+    iconEdit->setPlaceholderText(T("Optional (.icns)", "Необязательно (.icns)", "Optional (.icns)"));
     const QString iconFilter = QStringLiteral("macOS Icon (*.icns);;All files (*)");
 #else
-    const QString iconFilter = QStringLiteral("Icon (*.ico);;All files (*)");
+    iconEdit->setPlaceholderText(T("Optional (.png / .svg — creates .desktop)", "Необязательно (.png / .svg — создаст .desktop)", "Optional (.png / .svg — erstellt .desktop)"));
+    const QString iconFilter = QStringLiteral("Icon (*.png *.svg);;All files (*)");
 #endif
     form->addRow(T("Icon", "Иконка", "Symbol"), makeBrowse(iconEdit, false, iconFilter));
     auto* copyEdit = new QLineEdit;
     copyEdit->setPlaceholderText(T("Optional copyright notice", "Необязательно: авторские права", "Optionaler Urheberrechtshinweis"));
     form->addRow(T("Copyright", "Авторские права", "Urheberrecht"), copyEdit);
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN)
     auto* note = new QLabel(T("Use a separate folder. OpenAMK will copy the required Qt DLLs there.",
         "Выберите отдельную папку. OpenAMK скопирует туда необходимые библиотеки Qt.",
         "Verwenden Sie einen eigenen Ordner für die Anwendung und die benötigten Qt-Bibliotheken."));
+    note->setWordWrap(true);
+    form->addRow(note);
+#elif !defined(Q_OS_MACOS)
+    auto* note = new QLabel(T("Creates a native Linux executable (ELF, chmod +x). Adding an icon also creates a clickable .desktop launcher.",
+        "Создаётся нативный исполняемый файл Linux (ELF, chmod +x). Если указать иконку, рядом создастся ярлык .desktop.",
+        "Erstellt eine native Linux-Datei (ELF, chmod +x). Mit Symbol wird zusätzlich eine .desktop-Verknüpfung erstellt."));
     note->setWordWrap(true);
     form->addRow(note);
 #endif

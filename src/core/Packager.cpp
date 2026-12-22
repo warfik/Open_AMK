@@ -208,8 +208,6 @@ bool Packager::compileToExe(const QString& runnerExePath,
         }
         finalStub = patched.readAll();
     }
-#else
-    Q_UNUSED(metadata);
 #endif
 
     quint64 compSizeLE = qToLittleEndian(static_cast<quint64>(compressed.size()));
@@ -236,6 +234,39 @@ bool Packager::compileToExe(const QString& runnerExePath,
         if (errorOut) *errorOut = outFile.errorString();
         return false;
     }
+#if !defined(_WIN32) && !defined(__APPLE__)
+    // Native Linux ELF: if icon or metadata provided, also generate a companion .desktop launcher.
+    if (!metadata.iconPath.trimmed().isEmpty() || !metadata.copyright.trimmed().isEmpty()) {
+        const QFileInfo exeInfo(outputExePath);
+        const QString absExe = exeInfo.absoluteFilePath();
+        QString iconEntry;
+        if (!metadata.iconPath.trimmed().isEmpty() && QFileInfo::exists(metadata.iconPath.trimmed())) {
+            const QFileInfo iconSrc(metadata.iconPath.trimmed());
+            const QString dstIcon = exeInfo.absolutePath() + QLatin1Char('/') + exeInfo.completeBaseName() +
+                                    QLatin1Char('.') + iconSrc.suffix().toLower();
+            QFile::remove(dstIcon);
+            iconEntry = QFile::copy(iconSrc.absoluteFilePath(), dstIcon) ? dstIcon : iconSrc.absoluteFilePath();
+        }
+        QString desktop = QStringLiteral(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=%1\n"
+            "Exec=\"%2\"\n"
+            "Terminal=false\n"
+            "Categories=Utility;\n").arg(exeInfo.completeBaseName(), absExe);
+        if (!iconEntry.isEmpty()) desktop += QStringLiteral("Icon=%1\n").arg(iconEntry);
+        if (!metadata.copyright.trimmed().isEmpty()) desktop += QStringLiteral("Comment=%1\n").arg(metadata.copyright.trimmed());
+        QSaveFile deskFile(absExe + QStringLiteral(".desktop"));
+        const QByteArray utf8 = desktop.toUtf8();
+        if (deskFile.open(QIODevice::WriteOnly) && deskFile.write(utf8) == utf8.size()) {
+            deskFile.setPermissions(deskFile.permissions() |
+                                    QFileDevice::ExeOwner | QFileDevice::ExeGroup | QFileDevice::ExeOther);
+            deskFile.commit();
+        }
+    }
+#elif defined(__APPLE__)
+    Q_UNUSED(metadata);
+#endif
     return true;
 }
 

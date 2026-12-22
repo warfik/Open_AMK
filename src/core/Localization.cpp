@@ -172,7 +172,7 @@ constexpr Entry kTable[] = {
     {"dlg.options.opt_delay", "Optimize min delay (ms):", "Оптимизация: мин. задержка (мс):", "Optimierung: min. Verzögerung (ms):"},
 
     // Compile to EXE
-    {"dlg.compile.title", "Compile Script to Standalone Executable", "Компиляция сценария в EXE", "Skript in ausführbare Datei kompilieren"},
+    {"dlg.compile.title", "Compile Script to Standalone Executable", "Компиляция сценария в исполняемый файл", "Skript in ausführbare Datei kompilieren"},
     {"dlg.compile.empty", "Cannot compile an empty script. Add at least one step first.", "Нельзя скомпилировать пустой сценарий. Добавьте хотя бы один шаг.", "Leeres Skript kann nicht kompiliert werden. Fügen Sie mindestens einen Schritt hinzu."},
     {"dlg.compile.output", "Output executable:", "Выходной файл:", "Ausgabedatei:"},
     {"dlg.compile.runner", "Runner stub:", "Базовый раннер:", "Runner-Stub:"},
