@@ -91,3 +91,14 @@ open build/macos-release/OpenAMK.app --args --lang=hi
 ./build/macos-release/OpenAMKRunner --dry-run --verbose examples/demo_variables_and_loops.oamk
 ```
 > **macOS अनुमतियाँ:** **System Settings → Privacy & Security** में **Accessibility** और **Screen Recording** अनुमति दें।
+
+
+---
+
+## परियोजना का समर्थन करें (कॉफ़ी के लिए)
+
+OpenAMK **MIT लाइसेंस** के तहत निःशुल्क और ओपन-सोर्स है। यदि यह आपका समय बचाता है, तो आप स्वैच्छिक रूप से विकास का समर्थन कर सकते हैं:
+
+- **USDT (Tron / TRC20):** `TChzU6f9FNkpDJgtRAqEZcy39YeUADvPET`
+
+> **नेटवर्क सूचना:** इस पते पर **केवल Tron (TRC20)** एसेट भेजें। अन्य नेटवर्क से भेजे गए फंड स्थायी रूप से खो सकते हैं।

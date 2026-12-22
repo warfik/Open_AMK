@@ -108,3 +108,14 @@ open build/macos-release/OpenAMK.app --args --lang=de
 ./build/macos-release/OpenAMKRunner --dry-run --verbose examples/demo_variables_and_loops.oamk
 ```
 > **macOS-Berechtigungen:** Erlauben Sie in **Systemeinstellungen → Datenschutz & Sicherheit** sowohl **Bedienungshilfen** (Eingabe/Fenstersteuerung) als auch **Bildschirmaufnahme** (Bildsuche). Eigenständige Skripte werden als native `.app`-Bundles erzeugt.
+
+
+---
+
+## Projekt unterstützen (Auf einen Kaffee einladen)
+
+OpenAMK ist kostenlos und steht unter der **MIT-Lizenz**. Wenn dir das Programm Zeit spart, kannst du die Entwicklung freiwillig unterstützen:
+
+- **USDT (Tron / TRC20):** `TChzU6f9FNkpDJgtRAqEZcy39YeUADvPET`
+
+> **Hinweis:** Sende **nur Tron (TRC20)**-Assets an diese Adresse. Über andere Netzwerke gesendete Beträge gehen unwiderruflich verloren.

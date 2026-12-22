@@ -91,3 +91,14 @@ open build/macos-release/OpenAMK.app --args --lang=zh
 ./build/macos-release/OpenAMKRunner --dry-run --verbose examples/demo_variables_and_loops.oamk
 ```
 > **macOS 权限：** 请在 **系统设置 → 隐私与安全性** 中授予 **辅助功能** 和 **录屏** 权限。
+
+
+---
+
+## 支持本项目（请作者喝杯咖啡）
+
+OpenAMK 基于 **MIT 许可证** 完全免费开源。如果它为您节省了时间，欢迎自愿支持项目开发：
+
+- **USDT (Tron / TRC20):** `TChzU6f9FNkpDJgtRAqEZcy39YeUADvPET`
+
+> **网络提示：** 请**仅向此地址发送 Tron (TRC20)** 网络资产，通过其他网络转入的资产将无法找回。

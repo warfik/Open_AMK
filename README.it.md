@@ -91,3 +91,14 @@ open build/macos-release/OpenAMK.app --args --lang=it
 ./build/macos-release/OpenAMKRunner --dry-run --verbose examples/demo_variables_and_loops.oamk
 ```
 > **Permessi macOS:** concedi **Accessibilità** e **Registrazione schermo** in **Impostazioni di Sistema → Privacy e sicurezza**.
+
+
+---
+
+## Supporta il progetto (Offrimi un caffè)
+
+OpenAMK è gratuito e open-source con **licenza MIT**. Se ti fa risparmiare tempo, puoi sostenere lo sviluppo con una donazione facoltativa:
+
+- **USDT (Tron / TRC20):** `TChzU6f9FNkpDJgtRAqEZcy39YeUADvPET`
+
+> **Avviso di rete:** invia **solo asset Tron (TRC20)** a questo indirizzo. I fondi inviati su altre reti andranno persi in modo irreversibile.

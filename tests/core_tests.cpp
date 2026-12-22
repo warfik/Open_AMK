@@ -1179,6 +1179,7 @@ int main(int argc, char** argv) {
                 CHECK(about.contains(QStringLiteral("Juri Warfolomejew")));
                 CHECK(about.contains(QStringLiteral("warfik")));
                 CHECK(about.contains(QStringLiteral("MIT")));
+                CHECK(about.contains(QStringLiteral("TChzU6f9FNkpDJgtRAqEZcy39YeUADvPET")));
                 const QString inlineStr = T("Move mouse", "Переместить мышь", "Maus bewegen");
                 CHECK(!inlineStr.isEmpty());
                 if (lang != Language::En) CHECK(inlineStr != QStringLiteral("Move mouse"));

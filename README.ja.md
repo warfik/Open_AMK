@@ -91,3 +91,14 @@ open build/macos-release/OpenAMK.app --args --lang=ja
 ./build/macos-release/OpenAMKRunner --dry-run --verbose examples/demo_variables_and_loops.oamk
 ```
 > **macOS 権限：** **システム設定 → プライバシーとセキュリティ** で **アクセシビリティ** と **画面収録** を許可してください。
+
+
+---
+
+## プロジェクトを支援する（コーヒーをおごる）
+
+OpenAMK は **MIT ライセンス** の下で無料・オープンソースとして公開されています。お役に立てた場合は、任意の寄付で開発をご支援いただけます：
+
+- **USDT (Tron / TRC20):** `TChzU6f9FNkpDJgtRAqEZcy39YeUADvPET`
+
+> **ネットワーク注意:** このアドレスには **Tron (TRC20)** のアセットのみ送金してください。他のネットワークからの送金は失われます。
