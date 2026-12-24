@@ -9,11 +9,14 @@
 #include <QProcessEnvironment>
 #include <QScreen>
 #include <QPixmap>
+#include <QSocketNotifier>
 #include <QStringList>
 #include <QThread>
 #include <algorithm>
 #include <bit>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <utility>
 
@@ -62,10 +65,25 @@ KeySym keyNameToKeySym(const QString& keyName) {
     if (k == QStringLiteral("DOWN")) return XK_Down;
     if (k == QStringLiteral("LEFT")) return XK_Left;
     if (k == QStringLiteral("RIGHT")) return XK_Right;
-    if (k == QStringLiteral("CTRL") || k == QStringLiteral("CONTROL")) return XK_Control_L;
-    if (k == QStringLiteral("ALT")) return XK_Alt_L;
-    if (k == QStringLiteral("SHIFT")) return XK_Shift_L;
-    if (k == QStringLiteral("WIN") || k == QStringLiteral("META")) return XK_Super_L;
+    if (k == QStringLiteral("CTRL") || k == QStringLiteral("CONTROL") || k == QStringLiteral("LCTRL") || k == QStringLiteral("LCONTROL")) return XK_Control_L;
+    if (k == QStringLiteral("RCTRL") || k == QStringLiteral("RCONTROL")) return XK_Control_R;
+    if (k == QStringLiteral("ALT") || k == QStringLiteral("LALT")) return XK_Alt_L;
+    if (k == QStringLiteral("RALT")) return XK_Alt_R;
+    if (k == QStringLiteral("SHIFT") || k == QStringLiteral("LSHIFT")) return XK_Shift_L;
+    if (k == QStringLiteral("RSHIFT")) return XK_Shift_R;
+    if (k == QStringLiteral("WIN") || k == QStringLiteral("META") || k == QStringLiteral("LWIN")) return XK_Super_L;
+    if (k == QStringLiteral("RWIN")) return XK_Super_R;
+    if (k == QStringLiteral("CAPSLOCK")) return XK_Caps_Lock;
+    if (k == QStringLiteral("NUMLOCK")) return XK_Num_Lock;
+    if (k == QStringLiteral("SCROLLLOCK")) return XK_Scroll_Lock;
+    if (k == QStringLiteral("PRINTSCREEN") || k == QStringLiteral("PRTSC")) return XK_Print;
+    if (k == QStringLiteral("PAUSE")) return XK_Pause;
+    if (k == QStringLiteral("NUM-") || k == QStringLiteral("NUMSUB") || k == QStringLiteral("NUM_SUBTRACT")) return XK_KP_Subtract;
+    if (k == QStringLiteral("NUM+") || k == QStringLiteral("NUMADD") || k == QStringLiteral("NUM_ADD")) return XK_KP_Add;
+    if (k == QStringLiteral("NUM*") || k == QStringLiteral("NUMMUL") || k == QStringLiteral("NUM_MULTIPLY")) return XK_KP_Multiply;
+    if (k == QStringLiteral("NUM/") || k == QStringLiteral("NUMDIV") || k == QStringLiteral("NUM_DIVIDE")) return XK_KP_Divide;
+    if (k == QStringLiteral("NUM.") || k == QStringLiteral("NUMDEC")) return XK_KP_Decimal;
+    if (k == QStringLiteral("NUMENTER")) return XK_KP_Enter;
     if (k.startsWith("NUM") && k.size() >= 4 && k.size() <= 5 && k.back().isDigit())
         return XK_KP_0 + k.back().digitValue();
     if (k.startsWith(QLatin1Char('F')) && k.size() <= 3) {
@@ -207,11 +225,11 @@ public:
     }
     bool typeText(const QString& text) override {
         if (!m_x.dpy) return false;
-        // Resolve the complete string against the current layout before typing.
+        // Resolve the complete string against available XKB groups before typing.
         // A missing glyph should be reported, not silently dropped.
         XkbStateRec state{};
         if (XkbGetState(m_x.dpy, XkbUseCoreKbd, &state) != Success) return false;
-        struct Stroke { KeyCode code; bool shifted; };
+        struct Stroke { KeyCode code; bool shifted; unsigned char group; };
         QVector<Stroke> sequence;
         const auto shiftCode = XKeysymToKeycode(m_x.dpy, XK_Shift_L);
         for (const auto ch : text.toUcs4()) {
@@ -219,21 +237,47 @@ public:
                                ch <= 255 ? ch : (0x01000000u | ch);
             const auto code = XKeysymToKeycode(m_x.dpy, sym);
             if (!code) return false;
-            const auto match = [&](unsigned int mods) {
+            const auto matchInGroup = [&](unsigned int mods, unsigned char grp) {
                 unsigned int used = 0;
                 KeySym result = NoSymbol;
-                return XkbLookupKeySym(m_x.dpy, code, XkbBuildCoreState(mods, state.group),
+                return XkbLookupKeySym(m_x.dpy, code, XkbBuildCoreState(mods, grp),
                                        &used, &result) && result == sym;
             };
-            const bool shifted = !match(state.mods);
-            if (shifted && (!shiftCode || !match(state.mods | ShiftMask))) return false;
-            sequence.append(Stroke{code, shifted});
+            bool found = false;
+            unsigned char chosenGroup = state.group;
+            bool chosenShift = false;
+            for (unsigned int offset = 0; offset < XkbNumKbdGroups; ++offset) {
+                const unsigned char grp = static_cast<unsigned char>((state.group + offset) % XkbNumKbdGroups);
+                if (matchInGroup(state.mods, grp)) {
+                    chosenGroup = grp;
+                    chosenShift = false;
+                    found = true;
+                    break;
+                }
+                if (shiftCode && matchInGroup(state.mods | ShiftMask, grp)) {
+                    chosenGroup = grp;
+                    chosenShift = true;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+            sequence.append(Stroke{code, chosenShift, chosenGroup});
         }
+        unsigned char activeGroup = state.group;
         for (const auto& stroke : std::as_const(sequence)) {
+            if (stroke.group != activeGroup) {
+                XkbLockGroup(m_x.dpy, XkbUseCoreKbd, stroke.group);
+                XSync(m_x.dpy, False);
+                activeGroup = stroke.group;
+            }
             if (stroke.shifted) XTestFakeKeyEvent(m_x.dpy, shiftCode, True, CurrentTime);
             XTestFakeKeyEvent(m_x.dpy, stroke.code, True, CurrentTime);
             XTestFakeKeyEvent(m_x.dpy, stroke.code, False, CurrentTime);
             if (stroke.shifted) XTestFakeKeyEvent(m_x.dpy, shiftCode, False, CurrentTime);
+        }
+        if (activeGroup != state.group) {
+            XkbLockGroup(m_x.dpy, XkbUseCoreKbd, state.group);
         }
         XFlush(m_x.dpy);
         return true;
@@ -252,59 +296,7 @@ private:
     X11DisplayHolder m_x;
 };
 
-class LinuxScreenCapturer final : public IScreenCapturer {
-public:
-    QRect virtualScreenGeometry() const override {
-        if (!m_x.dpy) {
-            if (QScreen* scr = QGuiApplication::primaryScreen()) return scr->virtualGeometry();
-            return QRect(0, 0, 1920, 1080);
-        }
-        const int scr = DefaultScreen(m_x.dpy);
-        return QRect(0, 0, DisplayWidth(m_x.dpy, scr), DisplayHeight(m_x.dpy, scr));
-    }
-    double devicePixelRatio() const override {
-        if (QScreen* scr = QGuiApplication::primaryScreen()) return scr->devicePixelRatio();
-        return 1.0;
-    }
-    QImage capture(const QRect& region = QRect()) override {
-        const QRect full = virtualScreenGeometry();
-        const QRect bounds = region.isEmpty() ? full : region.intersected(full);
-        if (bounds.isEmpty()) return {};
-        if (!m_x.dpy) {
-            if (QScreen* scr = QGuiApplication::primaryScreen()) {
-                return scr->grabWindow(0, bounds.x(), bounds.y(), bounds.width(), bounds.height()).toImage();
-            }
-            return {};
-        }
-        Window root = DefaultRootWindow(m_x.dpy);
-        XImage* xi = XGetImage(m_x.dpy, root, bounds.x(), bounds.y(),
-                               static_cast<unsigned int>(bounds.width()),
-                               static_cast<unsigned int>(bounds.height()),
-                               AllPlanes, ZPixmap);
-        if (!xi) return {};
-        const unsigned rShift = xi->red_mask   ? static_cast<unsigned>(std::countr_zero(xi->red_mask))   : 16u;
-        const unsigned gShift = xi->green_mask ? static_cast<unsigned>(std::countr_zero(xi->green_mask)) : 8u;
-        const unsigned bShift = xi->blue_mask  ? static_cast<unsigned>(std::countr_zero(xi->blue_mask))  : 0u;
-        QImage img(bounds.width(), bounds.height(), QImage::Format_ARGB32);
-        for (int y = 0; y < bounds.height(); ++y) {
-            QRgb* row = reinterpret_cast<QRgb*>(img.scanLine(y));
-            for (int x = 0; x < bounds.width(); ++x) {
-                const unsigned long px = XGetPixel(xi, x, y);
-                row[x] = qRgba(int((px & xi->red_mask) >> rShift) & 0xff,
-                               int((px & xi->green_mask) >> gShift) & 0xff,
-                               int((px & xi->blue_mask) >> bShift) & 0xff,
-                               255);
-            }
-        }
-        XDestroyImage(xi);
-        return img;
-    }
-
-private:
-    X11DisplayHolder m_x;
-};
-
-// A private XCB connection keeps errors (stale window IDs, shortcut conflicts)
+// A private XCB connection keeps errors (stale window IDs, RandR races, shortcut conflicts)
 // local to the operation instead of temporarily replacing the global Xlib handler.
 template<class T>
 using XReply = std::unique_ptr<T, decltype(&std::free)>;
@@ -316,14 +308,33 @@ class XcbConnection {
 public:
     xcb_connection_t* conn = nullptr;
     xcb_window_t root = XCB_WINDOW_NONE;
+    uint32_t redMask = 0x00FF0000u;
+    uint32_t greenMask = 0x0000FF00u;
+    uint32_t blueMask = 0x000000FFu;
+    uint8_t byteOrder = XCB_IMAGE_ORDER_LSB_FIRST;
 
     XcbConnection() {
         int screen = 0;
         conn = xcb_connect(nullptr, &screen);
         if (!conn || xcb_connection_has_error(conn)) return;
-        auto screens = xcb_setup_roots_iterator(xcb_get_setup(conn));
+        const xcb_setup_t* setup = xcb_get_setup(conn);
+        if (!setup) return;
+        byteOrder = setup->image_byte_order;
+        auto screens = xcb_setup_roots_iterator(setup);
         while (screen-- > 0 && screens.rem) xcb_screen_next(&screens);
-        if (screens.rem) root = screens.data->root;
+        if (!screens.rem) return;
+        root = screens.data->root;
+        const xcb_visualid_t rootVisual = screens.data->root_visual;
+        for (auto depthIt = xcb_screen_allowed_depths_iterator(screens.data); depthIt.rem; xcb_depth_next(&depthIt)) {
+            for (auto visIt = xcb_depth_visuals_iterator(depthIt.data); visIt.rem; xcb_visualtype_next(&visIt)) {
+                if (visIt.data->visual_id == rootVisual) {
+                    redMask = visIt.data->red_mask;
+                    greenMask = visIt.data->green_mask;
+                    blueMask = visIt.data->blue_mask;
+                    return;
+                }
+            }
+        }
     }
     XcbConnection(const XcbConnection&) = delete;
     XcbConnection& operator=(const XcbConnection&) = delete;
@@ -344,6 +355,90 @@ public:
         return reply(xcb_get_property_reply(conn,
             xcb_get_property(conn, false, w, atom(name), type, 0, 16384), nullptr));
     }
+};
+
+class LinuxScreenCapturer final : public IScreenCapturer {
+public:
+    QRect virtualScreenGeometry() const override {
+        if (m_x.root) {
+            if (auto geom = reply(xcb_get_geometry_reply(m_x.conn, xcb_get_geometry(m_x.conn, m_x.root), nullptr))) {
+                return QRect(0, 0, geom->width, geom->height);
+            }
+        }
+        if (QScreen* scr = QGuiApplication::primaryScreen()) return scr->virtualGeometry();
+        return QRect(0, 0, 1920, 1080);
+    }
+    double devicePixelRatio() const override {
+        if (QScreen* scr = QGuiApplication::primaryScreen()) return scr->devicePixelRatio();
+        return 1.0;
+    }
+    QImage capture(const QRect& region = QRect()) override {
+        const QRect full = virtualScreenGeometry();
+        const QRect bounds = region.isEmpty() ? full : region.intersected(full);
+        if (bounds.isEmpty()) return {};
+        if (!m_x.root) {
+            if (QScreen* scr = QGuiApplication::primaryScreen()) {
+                return scr->grabWindow(0, bounds.x(), bounds.y(), bounds.width(), bounds.height()).toImage();
+            }
+            return {};
+        }
+        auto imgReply = reply(xcb_get_image_reply(
+            m_x.conn,
+            xcb_get_image(m_x.conn, XCB_IMAGE_FORMAT_Z_PIXMAP, m_x.root,
+                          static_cast<int16_t>(bounds.x()), static_cast<int16_t>(bounds.y()),
+                          static_cast<uint16_t>(bounds.width()), static_cast<uint16_t>(bounds.height()),
+                          ~0u),
+            nullptr));
+        if (!imgReply) return {};
+        const uint8_t* raw = xcb_get_image_data(imgReply.get());
+        const int rawLen = xcb_get_image_data_length(imgReply.get());
+        const int w = bounds.width();
+        const int h = bounds.height();
+        if (!raw || rawLen <= 0 || h <= 0 || w <= 0) return {};
+
+        const int bytesPerLine = rawLen / h;
+        const int bpp = bytesPerLine / w;
+        if (bpp != 4 && bpp != 3) return {};
+
+        QImage img(w, h, QImage::Format_ARGB32);
+        const bool fastBgrx = (bpp == 4 && m_x.byteOrder == XCB_IMAGE_ORDER_LSB_FIRST &&
+                               m_x.redMask == 0x00FF0000u && m_x.greenMask == 0x0000FF00u && m_x.blueMask == 0x000000FFu);
+        if (fastBgrx) {
+            for (int y = 0; y < h; ++y) {
+                const auto* src = reinterpret_cast<const uint32_t*>(raw + qsizetype(y) * bytesPerLine);
+                auto* dst = reinterpret_cast<QRgb*>(img.scanLine(y));
+                for (int x = 0; x < w; ++x) {
+                    dst[x] = src[x] | 0xFF000000u;
+                }
+            }
+            return img;
+        }
+
+        const unsigned rShift = m_x.redMask   ? static_cast<unsigned>(std::countr_zero(m_x.redMask))   : 16u;
+        const unsigned gShift = m_x.greenMask ? static_cast<unsigned>(std::countr_zero(m_x.greenMask)) : 8u;
+        const unsigned bShift = m_x.blueMask  ? static_cast<unsigned>(std::countr_zero(m_x.blueMask))  : 0u;
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* srcRow = raw + qsizetype(y) * bytesPerLine;
+            auto* dst = reinterpret_cast<QRgb*>(img.scanLine(y));
+            for (int x = 0; x < w; ++x) {
+                const uint8_t* p = srcRow + qsizetype(x) * bpp;
+                uint32_t px = 0;
+                if (m_x.byteOrder == XCB_IMAGE_ORDER_MSB_FIRST) {
+                    for (int b = 0; b < bpp; ++b) px = (px << 8) | p[b];
+                } else {
+                    for (int b = 0; b < bpp; ++b) px |= (uint32_t(p[b]) << (8 * b));
+                }
+                dst[x] = qRgba(int((px & m_x.redMask) >> rShift) & 0xff,
+                               int((px & m_x.greenMask) >> gShift) & 0xff,
+                               int((px & m_x.blueMask) >> bShift) & 0xff,
+                               255);
+            }
+        }
+        return img;
+    }
+
+private:
+    XcbConnection m_x;
 };
 
 class LinuxWindowManager final : public IWindowManager {
@@ -383,6 +478,18 @@ public:
             info.title = title(handle);
             if (info.title.isEmpty()) return;
             info.handle = handle;
+            auto attrs = reply(xcb_get_window_attributes_reply(
+                x.conn, xcb_get_window_attributes(x.conn, handle), nullptr));
+            info.visible = attrs && attrs->map_state == XCB_MAP_STATE_VIEWABLE;
+            auto geom = reply(xcb_get_geometry_reply(
+                x.conn, xcb_get_geometry(x.conn, handle), nullptr));
+            if (geom && geom->width > 0 && geom->height > 0) {
+                auto trans = reply(xcb_translate_coordinates_reply(
+                    x.conn, xcb_translate_coordinates(x.conn, handle, x.root, 0, 0), nullptr));
+                const int wx = trans ? trans->dst_x : geom->x;
+                const int wy = trans ? trans->dst_y : geom->y;
+                info.geometry = QRect(wx, wy, geom->width, geom->height);
+            }
             out.append(info);
         };
         auto clients = x.property(x.root, "_NET_CLIENT_LIST_STACKING", XCB_ATOM_WINDOW);
@@ -441,7 +548,8 @@ class LinuxHotkeyService final : public IGlobalHotkeyService {
     X11DisplayHolder display;
     QHash<int, Grab> registrations;
     HotkeyCallback callback;
-    QTimer timer;
+    QObject dispatchAnchor;
+    std::unique_ptr<QSocketNotifier> notifier;
 
     void release(const Grab& grab) {
         for (auto mask : locks) xcb_ungrab_key(x.conn, grab.code, x.root, grab.mods | mask);
@@ -450,8 +558,14 @@ class LinuxHotkeyService final : public IGlobalHotkeyService {
 
 public:
     LinuxHotkeyService() {
-        timer.setInterval(20);
-        QObject::connect(&timer, &QTimer::timeout, &timer, [this] { poll(); });
+        if (x.conn && !xcb_connection_has_error(x.conn)) {
+            const int fd = xcb_get_file_descriptor(x.conn);
+            if (fd >= 0) {
+                notifier = std::make_unique<QSocketNotifier>(fd, QSocketNotifier::Read);
+                notifier->setEnabled(false);
+                QObject::connect(notifier.get(), &QSocketNotifier::activated, &dispatchAnchor, [this] { poll(); });
+            }
+        }
     }
     ~LinuxHotkeyService() override { unregisterAll(); }
     void setCallback(HotkeyCallback cb) override { callback = std::move(cb); }
@@ -474,15 +588,15 @@ public:
             }
         }
         registrations.insert(id, grab);
-        if (!timer.isActive()) timer.start();
+        if (notifier) notifier->setEnabled(true);
         return true;
     }
     void unregisterHotkey(int id) override {
         if (registrations.contains(id)) release(registrations.take(id));
-        if (registrations.isEmpty()) timer.stop();
+        if (registrations.isEmpty() && notifier) notifier->setEnabled(false);
     }
     void unregisterAll() override {
-        timer.stop();
+        if (notifier) notifier->setEnabled(false);
         for (const auto& grab : std::as_const(registrations)) release(grab);
         registrations.clear();
     }
@@ -498,7 +612,7 @@ public:
                 if (type == XCB_KEY_RELEASE) it->released = key->time;
                 else if (callback && key->time != it->released) {
                     const int id = it.key();
-                    QTimer::singleShot(0, &timer, [this, id] {
+                    QTimer::singleShot(0, &dispatchAnchor, [this, id] {
                         if (callback && registrations.contains(id)) callback(id);
                     });
                 }

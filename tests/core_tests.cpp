@@ -13,6 +13,7 @@
 
 #include "core/RecordText.hpp"
 #include <QFile>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QThread>
@@ -1492,6 +1493,19 @@ int main(int argc, char** argv) {
             QFile plistF(appOut + "/Contents/Info.plist");
             CHECK(plistF.open(QIODevice::ReadOnly));
             CHECK(QString::fromUtf8(plistF.readAll()).contains(QStringLiteral("Juri Warfolomejew")));
+
+            // Packager macOS CFBundleIdentifier sanitization for spaces & Cyrillic names
+            const QString cyrAppOut = tmp.path() + QStringLiteral("/Мой скрипт 1.app");
+            CHECK(Packager::compileToMacAppBundle(dummyStub, parentScr, PlayOptions{}, cyrAppOut, &pkgErr, meta));
+            QFile cyrPlistF(cyrAppOut + QStringLiteral("/Contents/Info.plist"));
+            CHECK(cyrPlistF.open(QIODevice::ReadOnly));
+            const QString cyrPlist = QString::fromUtf8(cyrPlistF.readAll());
+            static const QRegularExpression idRe(QStringLiteral("<key>CFBundleIdentifier</key><string>([^<]+)</string>"));
+            const auto idMatch = idRe.match(cyrPlist);
+            CHECK(idMatch.hasMatch());
+            static const QRegularExpression validBundleId(QStringLiteral("^[A-Za-z0-9.-]+$"));
+            CHECK(validBundleId.match(idMatch.captured(1)).hasMatch());
+            CHECK(idMatch.captured(1).startsWith(QStringLiteral("org.openamk.script.")));
 
             // Code-review 2.2: small-number division & overflow handling in ExpressionEvaluator
             QString exprErr;

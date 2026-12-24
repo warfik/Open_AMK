@@ -1,5 +1,6 @@
 #include "core/Localization.hpp"
 
+#include <QByteArrayView>
 #include <QHash>
 #include <QLocale>
 #include <QSettings>
@@ -235,11 +236,11 @@ constexpr Entry kTable[] = {
     {"msg.wayland_warn", "Running under Wayland: X11/XTest capture or global hooks may be restricted. Use X11 or Dry Run.", "Запуск под Wayland: захват/хуки X11 могут быть ограничены. Используйте X11 или Dry Run.", "Wayland erkannt: X11/XTest-Erfassung oder Hooks können eingeschränkt sein."},
 };
 
-const QHash<QByteArray, const Entry*>& tableMap() {
-    static const QHash<QByteArray, const Entry*> map = [] {
-        QHash<QByteArray, const Entry*> m;
+const QHash<QByteArrayView, const Entry*>& tableMap() {
+    static const QHash<QByteArrayView, const Entry*> map = [] {
+        QHash<QByteArrayView, const Entry*> m;
         for (const auto& e : kTable) {
-            m.insert(QByteArray(e.key), &e);
+            m.insert(QByteArrayView(e.key), &e);
         }
         return m;
     }();
@@ -348,7 +349,7 @@ void Localization::applyCliOverride(const QString& langCode) {
 }
 
 QString Localization::trKey(const char* key) const {
-    const auto it = tableMap().constFind(QByteArray(key));
+    const auto it = tableMap().constFind(QByteArrayView(key));
     if (it == tableMap().constEnd()) {
         return QString::fromUtf8(key);
     }

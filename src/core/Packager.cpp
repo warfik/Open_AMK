@@ -2,6 +2,7 @@
 #include "core/ScriptIO.hpp"
 
 #include <QByteArray>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QSaveFile>
@@ -11,6 +12,7 @@
 #include <QTemporaryFile>
 #include <QtEndian>
 #include <cstring>
+#include <vector>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -69,7 +71,83 @@ bool deserializeBundle(const QByteArray& raw, PackagedPayload& out, QString* err
     return true;
 }
 
+QString sanitizeBundleIdentifierSuffix(const QString& bundleName) {
+    QString clean;
+    clean.reserve(bundleName.size());
+    bool hadStripped = false;
+    for (const QChar ch : bundleName) {
+        const ushort u = ch.unicode();
+        const bool isAsciiAlnum = (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9');
+        if (isAsciiAlnum || ch == QLatin1Char('-') || ch == QLatin1Char('.')) {
+            clean.append(ch);
+        } else {
+            hadStripped = true;
+            if (!clean.isEmpty() && clean.back() != QLatin1Char('-')) clean.append(QLatin1Char('-'));
+        }
+    }
+    while (clean.startsWith(QLatin1Char('-')) || clean.startsWith(QLatin1Char('.'))) clean.remove(0, 1);
+    while (clean.endsWith(QLatin1Char('-')) || clean.endsWith(QLatin1Char('.'))) clean.chop(1);
+    if (!hadStripped && !clean.isEmpty()) return clean;
+    const QString hash8 = QString::fromLatin1(
+        QCryptographicHash::hash(bundleName.toUtf8(), QCryptographicHash::Sha256).toHex().left(8));
+    return clean.isEmpty() ? (QStringLiteral("s-") + hash8) : (clean + QLatin1Char('-') + hash8);
+}
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+QString sanitizeDesktopValue(QString s) {
+    return s.replace(QLatin1Char('\r'), QLatin1Char(' ')).replace(QLatin1Char('\n'), QLatin1Char(' ')).trimmed();
+}
+
+QString escapeDesktopExecArg(const QString& arg) {
+    QString out;
+    out.reserve(arg.size() + 8);
+    for (const QChar ch : arg) {
+        if (ch == QLatin1Char('\\') || ch == QLatin1Char('"') || ch == QLatin1Char('$') || ch == QLatin1Char('`')) {
+            out.append(QLatin1Char('\\'));
+            out.append(ch);
+        } else if (ch == QLatin1Char('%')) {
+            out.append(QStringLiteral("%%"));
+        } else {
+            out.append(ch);
+        }
+    }
+    return out;
+}
+#endif
+
 #if defined(_WIN32)
+struct ExistingWinResource {
+    bool isInt = false;
+    WORD intId = 0;
+    std::wstring strName;
+    WORD lang = 0;
+};
+
+struct EnumResContext {
+    LPCWSTR resType = nullptr;
+    std::vector<ExistingWinResource>* items = nullptr;
+};
+
+BOOL CALLBACK enumIconLangProc(HMODULE, LPCWSTR, LPCWSTR name, WORD lang, LONG_PTR lParam) {
+    auto* ctx = reinterpret_cast<EnumResContext*>(lParam);
+    ExistingWinResource item;
+    if (IS_INTRESOURCE(name)) {
+        item.isInt = true;
+        item.intId = static_cast<WORD>(reinterpret_cast<uintptr_t>(name));
+    } else {
+        item.isInt = false;
+        item.strName = name;
+    }
+    item.lang = lang;
+    ctx->items->push_back(std::move(item));
+    return TRUE;
+}
+
+BOOL CALLBACK enumIconNameProc(HMODULE hMod, LPCWSTR type, LPWSTR name, LONG_PTR lParam) {
+    EnumResourceLanguagesW(hMod, type, name, enumIconLangProc, lParam);
+    return TRUE;
+}
+
 bool embedWindowsIcon(const QString& pePath, const QString& icoPath, QString* errorOut) {
     QFile icoFile(icoPath);
     if (!icoFile.open(QIODevice::ReadOnly)) {
@@ -90,10 +168,31 @@ bool embedWindowsIcon(const QString& pePath, const QString& icoPath, QString* er
         return false;
     }
     const std::wstring wPath = QDir::toNativeSeparators(pePath).toStdWString();
+
+    // Enumerate any existing RT_GROUP_ICON / RT_ICON entries so old stub icons
+    // (regardless of numeric/string ID or language) are removed before writing new ones.
+    std::vector<ExistingWinResource> oldGroups;
+    std::vector<ExistingWinResource> oldIcons;
+    if (HMODULE hMod = LoadLibraryExW(wPath.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)) {
+        EnumResContext gCtx{RT_GROUP_ICON, &oldGroups};
+        EnumResContext iCtx{RT_ICON, &oldIcons};
+        EnumResourceNamesW(hMod, RT_GROUP_ICON, enumIconNameProc, reinterpret_cast<LONG_PTR>(&gCtx));
+        EnumResourceNamesW(hMod, RT_ICON, enumIconNameProc, reinterpret_cast<LONG_PTR>(&iCtx));
+        FreeLibrary(hMod);
+    }
+
     HANDLE hUpdate = BeginUpdateResourceW(wPath.c_str(), FALSE);
     if (!hUpdate) {
         if (errorOut) *errorOut = QStringLiteral("BeginUpdateResource failed (error %1)").arg(GetLastError());
         return false;
+    }
+    for (const auto& g : oldGroups) {
+        LPCWSTR resName = g.isInt ? MAKEINTRESOURCEW(g.intId) : g.strName.c_str();
+        UpdateResourceW(hUpdate, RT_GROUP_ICON, resName, g.lang, nullptr, 0);
+    }
+    for (const auto& ic : oldIcons) {
+        LPCWSTR resName = ic.isInt ? MAKEINTRESOURCEW(ic.intId) : ic.strName.c_str();
+        UpdateResourceW(hUpdate, RT_ICON, resName, ic.lang, nullptr, 0);
     }
     QByteArray grpDir;
     grpDir.resize(6 + int(count) * 14);
@@ -253,9 +352,9 @@ bool Packager::compileToExe(const QString& runnerExePath,
             "Name=%1\n"
             "Exec=\"%2\"\n"
             "Terminal=false\n"
-            "Categories=Utility;\n").arg(exeInfo.completeBaseName(), absExe);
-        if (!iconEntry.isEmpty()) desktop += QStringLiteral("Icon=%1\n").arg(iconEntry);
-        if (!metadata.copyright.trimmed().isEmpty()) desktop += QStringLiteral("Comment=%1\n").arg(metadata.copyright.trimmed());
+            "Categories=Utility;\n").arg(sanitizeDesktopValue(exeInfo.completeBaseName()), escapeDesktopExecArg(absExe));
+        if (!iconEntry.isEmpty()) desktop += QStringLiteral("Icon=%1\n").arg(sanitizeDesktopValue(iconEntry));
+        if (!metadata.copyright.trimmed().isEmpty()) desktop += QStringLiteral("Comment=%1\n").arg(sanitizeDesktopValue(metadata.copyright));
         QSaveFile deskFile(absExe + QStringLiteral(".desktop"));
         const QByteArray utf8 = desktop.toUtf8();
         if (deskFile.open(QIODevice::WriteOnly) && deskFile.write(utf8) == utf8.size()) {
@@ -368,6 +467,7 @@ bool Packager::compileToMacAppBundle(const QString& runnerExePath,
     }
 
     // Write Info.plist with Accessibility & Screen Capture usage descriptions and Retina flag
+    const QString safeBundleId = sanitizeBundleIdentifierSuffix(bundleName);
     const QString plist = QStringLiteral(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -375,17 +475,17 @@ bool Packager::compileToMacAppBundle(const QString& runnerExePath,
         "<dict>\n"
         "  <key>CFBundleName</key><string>%1</string>\n"
         "  <key>CFBundleDisplayName</key><string>%1</string>\n"
-        "  <key>CFBundleIdentifier</key><string>org.openamk.script.%1</string>\n"
+        "  <key>CFBundleIdentifier</key><string>org.openamk.script.%2</string>\n"
         "  <key>CFBundleVersion</key><string>" OPENAMK_VERSION "</string>\n"
         "  <key>CFBundleShortVersionString</key><string>" OPENAMK_VERSION "</string>\n"
         "  <key>CFBundlePackageType</key><string>APPL</string>\n"
         "  <key>CFBundleExecutable</key><string>%1</string>\n"
         "  <key>NSHighResolutionCapable</key><true/>\n"
-        "%2"
+        "%3"
         "  <key>NSAppleEventsUsageDescription</key><string>OpenAMK needs Accessibility access to replay mouse and keyboard actions.</string>\n"
         "  <key>NSScreenCaptureUsageDescription</key><string>OpenAMK needs Screen Recording access to find template images on screen.</string>\n"
         "</dict>\n"
-        "</plist>\n").arg(bundleName.toHtmlEscaped(), extraPlistKeys);
+        "</plist>\n").arg(bundleName.toHtmlEscaped(), safeBundleId, extraPlistKeys);
 
     QSaveFile plistOut(outputAppPath + QStringLiteral("/Contents/Info.plist"));
     const QByteArray plistUtf8 = plist.toUtf8();

@@ -1,6 +1,6 @@
 #include "core/Localization.hpp"
 
-#include <QByteArray>
+#include <QByteArrayView>
 #include <QHash>
 
 namespace openamk::detail {
@@ -903,19 +903,19 @@ constexpr ExtraEntry kExtraInline[] = {
     {"Show summary dialog", "Afficher le récapitulatif", "Mostrar diálogo de resumen", "Mostra riepilogo risultati", "सारांश संवाद दिखाएँ", "結果サマリーを表示", "显示汇总结果对话框"},
 };
 
-const QHash<QByteArray, const ExtraEntry*>& extraKeyMap() {
-    static const QHash<QByteArray, const ExtraEntry*> map = [] {
-        QHash<QByteArray, const ExtraEntry*> m;
-        for (const auto& e : kExtraKeys) m.insert(QByteArray(e.key), &e);
+const QHash<QByteArrayView, const ExtraEntry*>& extraKeyMap() {
+    static const QHash<QByteArrayView, const ExtraEntry*> map = [] {
+        QHash<QByteArrayView, const ExtraEntry*> m;
+        for (const auto& e : kExtraKeys) m.insert(QByteArrayView(e.key), &e);
         return m;
     }();
     return map;
 }
 
-const QHash<QByteArray, const ExtraEntry*>& extraInlineMap() {
-    static const QHash<QByteArray, const ExtraEntry*> map = [] {
-        QHash<QByteArray, const ExtraEntry*> m;
-        for (const auto& e : kExtraInline) m.insert(QByteArray(e.key), &e);
+const QHash<QByteArrayView, const ExtraEntry*>& extraInlineMap() {
+    static const QHash<QByteArrayView, const ExtraEntry*> map = [] {
+        QHash<QByteArrayView, const ExtraEntry*> m;
+        for (const auto& e : kExtraInline) m.insert(QByteArrayView(e.key), &e);
         return m;
     }();
     return map;
@@ -924,12 +924,12 @@ const QHash<QByteArray, const ExtraEntry*>& extraInlineMap() {
 } // namespace
 
 const char* lookupExtraKey(const char* key, Language lang) {
-    const auto it = extraKeyMap().constFind(QByteArray(key));
+    const auto it = extraKeyMap().constFind(QByteArrayView(key));
     return it == extraKeyMap().constEnd() ? nullptr : pick(it.value(), lang);
 }
 
 const char* lookupExtraInline(const char* en, Language lang) {
-    const auto it = extraInlineMap().constFind(QByteArray(en));
+    const auto it = extraInlineMap().constFind(QByteArrayView(en));
     return it == extraInlineMap().constEnd() ? nullptr : pick(it.value(), lang);
 }
 
