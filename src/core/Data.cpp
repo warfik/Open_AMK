@@ -14,7 +14,6 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
-#include <QEventLoop>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -22,10 +21,13 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QStandardPaths>
-#include <QTimer>
 #include <QUrl>
 #if defined(Q_OS_WIN)
 extern "C" __declspec(dllimport) int __stdcall PlaySoundW(const wchar_t*, void*, unsigned long);
+#elif defined(Q_OS_LINUX)
+#include <cerrno>
+#include <csignal>
+#include <unistd.h>
 #endif
 #include <QGuiApplication>
 #include <QJsonDocument>
@@ -685,29 +687,44 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         req.setTransferTimeout(timeout);
         req.setHeader(QNetworkRequest::UserAgentHeader,QStringLiteral("OpenAMK/" OPENAMK_VERSION));
         QNetworkReply* reply=nam.get(req);
-        QEventLoop loop;
-        QTimer guard;
-        guard.setInterval(40);
         constexpr qint64 kMaxBytes=8LL*1024*1024;
         QByteArray body;
         bool tooLarge=false;
-        QObject::connect(reply,&QNetworkReply::readyRead,&loop,[&]{
+        bool interrupted=false;
+        // Drain whatever Qt has buffered and enforce the cap immediately. This is
+        // also called from readyRead so that a response arriving while playback
+        // is paused cannot grow the reply buffer without bound.
+        const auto drain=[&]{
+            if(tooLarge) return;
             const QByteArray chunk=reply->readAll();
-            if(body.size()+chunk.size()>kMaxBytes){tooLarge=true;reply->abort();return;}
+            if(chunk.isEmpty()) return;
+            if(body.size()+chunk.size()>kMaxBytes) { tooLarge=true; return; }
             body.append(chunk);
+        };
+        // The reply owns this connection, and it is disconnected explicitly
+        // before the captured locals go out of scope.
+        QObject::connect(reply,&QNetworkReply::readyRead,reply,[&]{
+            drain();
+            if(tooLarge) reply->abort();
         });
-        QObject::connect(reply,&QNetworkReply::finished,&loop,&QEventLoop::quit);
-        QObject::connect(&guard,&QTimer::timeout,&loop,[&]{
-            if(m_stopRequested.load() || playbackExpired()){reply->abort();loop.quit();}
-        });
-        guard.start();
-        loop.exec();
-        guard.stop();
+        // Wait through the engine service loop rather than a nested QEventLoop:
+        // waitInterval() polls hotkeys, honors pause and playback deadline, and
+        // stops promptly without busy-spinning. The transfer timeout remains
+        // enforced by QNetworkRequest::setTransferTimeout().
+        while(!reply->isFinished() && !tooLarge) {
+            drain();
+            if(tooLarge) break;
+            if(!waitInterval(25)) { interrupted=true; break; }
+        }
+        QObject::disconnect(reply,&QNetworkReply::readyRead,nullptr,nullptr);
         const auto err=reply->error();
         const QString errStr=reply->errorString();
-        if(!tooLarge) body.append(reply->readAll());
+        // A reply can finish without a final readyRead, so drain once more and
+        // apply the same cap to those bytes.
+        if(!tooLarge) drain();
+        if(!reply->isFinished()) reply->abort();
         reply->deleteLater();
-        if(m_stopRequested.load() || playbackExpired())return false;
+        if(interrupted || m_stopRequested.load() || playbackExpired())return false;
         if(tooLarge)return fail("HTTP response exceeded 8 MiB limit");
         if(err!=QNetworkReply::NoError)return fail("HTTP GET failed: "+errStr);
         return output(QString::fromUtf8(body));
@@ -883,6 +900,61 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
 #if defined(Q_OS_WIN)
         const int code=QProcess::execute(QStringLiteral("taskkill"),{QStringLiteral("/IM"),proc,QStringLiteral("/F")});
         return code==0 || fail(QStringLiteral("taskkill failed (exit %1)").arg(code));
+#elif defined(Q_OS_LINUX)
+        // pkill -x compares against /proc/<pid>/comm, which the kernel truncates
+        // to 15 characters, so process names longer than that can never match.
+        // Scan /proc and compare the untruncated process identity instead:
+        // comm (exact), executable basename, or argv[0] basename.
+        const auto baseName=[](QString value) {
+            value=value.trimmed();
+            while(value.size()>1 && value.endsWith(QLatin1Char('/'))) value.chop(1);
+            const int slash=value.lastIndexOf(QLatin1Char('/'));
+            return slash>=0?value.mid(slash+1):value;
+        };
+        const qint64 self=static_cast<qint64>(::getpid());
+        const QByteArray wanted=proc.toUtf8();
+        QList<qint64> victims;
+        const QStringList entries=QDir(QStringLiteral("/proc")).entryList(QDir::Dirs|QDir::NoDotAndDotDot);
+        for(const QString& entry : entries) {
+            bool isPid=false;
+            const qint64 pid=entry.toLongLong(&isPid);
+            if(!isPid || pid<=1 || pid==self) continue;
+            const QString base=QStringLiteral("/proc/")+entry;
+            bool matched=false;
+            QFile commFile(base+QStringLiteral("/comm"));
+            if(commFile.open(QIODevice::ReadOnly)) {
+                QByteArray comm=commFile.readAll();
+                while(comm.endsWith('\n')) comm.chop(1);
+                matched=comm==wanted;
+            }
+            if(!matched) {
+                QString exe=QFile::symLinkTarget(base+QStringLiteral("/exe"));
+                const QString deletedSuffix=QStringLiteral(" (deleted)");
+                if(exe.endsWith(deletedSuffix)) exe.chop(deletedSuffix.size());
+                if(!exe.isEmpty()) matched=baseName(exe)==proc;
+            }
+            if(!matched) {
+                QFile cmdline(base+QStringLiteral("/cmdline"));
+                if(cmdline.open(QIODevice::ReadOnly)) {
+                    const QByteArray raw=cmdline.readAll();
+                    const int nul=raw.indexOf('\0');
+                    const QString argv0=QString::fromLocal8Bit(nul>=0?raw.left(nul):raw);
+                    if(!argv0.isEmpty()) matched=baseName(argv0)==proc;
+                }
+            }
+            if(matched) victims.append(pid);
+        }
+        if(victims.isEmpty()) return fail(QStringLiteral("No matching process found: %1").arg(proc));
+        bool signalled=false,denied=false;
+        for(const qint64 pid : victims) {
+            if(::kill(static_cast<pid_t>(pid),SIGTERM)==0) signalled=true;
+            else if(errno==EPERM) denied=true;
+        }
+        if(!signalled) {
+            if(denied) return fail(QStringLiteral("Permission denied while terminating %1").arg(proc));
+            return fail(QStringLiteral("Process ended before it could be terminated: %1").arg(proc));
+        }
+        return true;
 #else
         const int code=QProcess::execute(QStringLiteral("pkill"),{QStringLiteral("-x"),proc});
         return code==0 || fail(QStringLiteral("pkill failed (exit %1)").arg(code));

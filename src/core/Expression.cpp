@@ -78,7 +78,7 @@ private:
             if (op == QLatin1Char('*')) {
                 out *= rhs;
             } else {
-                if (std::abs(rhs) < 1e-15) {
+                if (rhs == 0.0) {
                     err = QStringLiteral("Division by zero");
                     return false;
                 }
@@ -247,7 +247,12 @@ private:
         }
         if (fn == QStringLiteral("sin")) { if (!need(1)) return false; out = std::sin(args[0]); return true; }
         if (fn == QStringLiteral("cos")) { if (!need(1)) return false; out = std::cos(args[0]); return true; }
-        if (fn == QStringLiteral("tan")) { if (!need(1)) return false; out = std::tan(args[0]); return std::isfinite(out); }
+        if (fn == QStringLiteral("tan")) {
+            if (!need(1)) return false;
+            out = std::tan(args[0]);
+            if (!std::isfinite(out)) { err = QStringLiteral("Invalid tan() result"); return false; }
+            return true;
+        }
         if (fn == QStringLiteral("asin")) {
             if (!need(1)) return false;
             if (args[0] < -1.0 || args[0] > 1.0) { err = QStringLiteral("asin() domain error"); return false; }

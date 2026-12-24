@@ -165,9 +165,10 @@ bool Automation::invoke(const QString& name,const QString& member,const QString&
         return true;
     }
     if(v.vt==VT_DISPATCH || v.vt==VT_UNKNOWN){
+        if(resultName.isEmpty()){value.clear();return true;}
         Dispatch nested;
         IUnknown* ref=v.vt==VT_DISPATCH?static_cast<IUnknown*>(v.pdispVal):v.punkVal;
-        if(!ref || resultName.isEmpty() || FAILED(ref->QueryInterface(IID_PPV_ARGS(nested.GetAddressOf())))){
+        if(!ref || FAILED(ref->QueryInterface(IID_PPV_ARGS(nested.GetAddressOf())))){
             error="Returned object requires a named IDispatch result";return false;
         }
         state->objects.insert(resultName,nested);value=resultName;return true;

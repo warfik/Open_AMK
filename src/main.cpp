@@ -24,16 +24,16 @@ int main(int argc, char** argv) {
     applyTheme();
     auto& local = Localization::instance();
     if (args.isSet("lang")) local.applyCliOverride(args.value("lang"));
-    QTranslator ui;
-    auto translate = [&]{
-        app.removeTranslator(&ui);
+    auto* ui = new QTranslator(&app);
+    auto translate = [&app, &local, ui]{
+        app.removeTranslator(ui);
         const auto code = languageCode(local.currentLanguage());
         const auto qtCode = (code == QStringLiteral("zh")) ? QStringLiteral("zh_CN") : code;
         const auto base = "qtbase_" + qtCode;
         const auto path = QLibraryInfo::path(QLibraryInfo::TranslationsPath);
-        if (ui.load(base, app.applicationDirPath()+"/translations") ||
-            ui.load(base, path) || ui.load("qt_" + qtCode, path) ||
-            ui.load("qtbase_" + code, path) || ui.load("qt_" + code, path)) app.installTranslator(&ui);
+        if (ui->load(base, app.applicationDirPath()+"/translations") ||
+            ui->load(base, path) || ui->load("qt_" + qtCode, path) ||
+            ui->load("qtbase_" + code, path) || ui->load("qt_" + code, path)) app.installTranslator(ui);
     };
     QObject::connect(&local,&Localization::languageChanged,&app,translate);
     translate();

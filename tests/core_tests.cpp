@@ -608,6 +608,9 @@ void expressionsAndWhile() {
     CHECK(ExpressionEvaluator::evaluate("-5 + 17 % 5 * 2", &err) == -1.0);
     CHECK(!ExpressionEvaluator::evaluate("10 / (3 - 3)", &err) && !err.isEmpty());
     CHECK(!ExpressionEvaluator::evaluate("2 + * 3", &err));
+    CHECK(ExpressionEvaluator::evaluate("1e-18 / 1e-18", &err) == 1.0);
+    err.clear();
+    CHECK(!ExpressionEvaluator::evaluate("1e308 * 10", &err) && err == "Numeric overflow");
 
     auto platform = createDryRunPlatform();
     ScriptEngine engine(platform);
@@ -825,6 +828,154 @@ void pixelAndMultiVision() {
     CHECK(res.finalVariables.value("cnt") == "3");
     CHECK(res.finalVariables.value("bx") == "83" && res.finalVariables.value("by") == "23");
 }
+
+void engineReviewRegressions(const QString& dir) {
+    // 1.4: values substituted into a template must not be rescanned for
+    // further %variables% or ${= expressions} (data-only injection).
+    {
+        ScriptEngine engine(createDryRunPlatform());
+        const auto res = engine.executeSync(script({
+            act(A::SetVariable, {{"var", "secret"}, {"value", "LEAK"}, {"literalText", true}}),
+            act(A::SetVariable, {{"var", "fromHttp"}, {"value", "%secret%"}, {"literalText", true}}),
+            act(A::SetVariable, {{"var", "formula"}, {"value", "${= 2 * 3 }"}, {"literalText", true}}),
+            act(A::SetVariable, {{"var", "safePercent"}, {"value", "${fromHttp}"}}),
+            act(A::SetVariable, {{"var", "safeFormula"}, {"value", "${formula}"}}),
+            act(A::SetVariable, {{"var", "safeFormula2"}, {"value", "%formula%"}}),
+            act(A::SetVariable, {{"var", "normal"}, {"value", "${secret}-%secret%-${= 2 * 3 }"}})
+        }));
+        CHECK(res.success);
+        CHECK(res.finalVariables.value("safePercent") == "%secret%");
+        CHECK(res.finalVariables.value("safeFormula") == "${= 2 * 3 }");
+        CHECK(res.finalVariables.value("safeFormula2") == "${= 2 * 3 }");
+        CHECK(res.finalVariables.value("normal") == "LEAK-LEAK-6");
+        CHECK(engine.expandVariables("%fromHttp%") == "%secret%");
+        CHECK(engine.expandVariables("${unknown}") == "${unknown}");
+        engine.setVariable("a", "2");
+        engine.setVariable("b", "3");
+        CHECK(engine.expandVariables("${= ${a} + %b% * 10 }") == "32");
+    }
+
+    // 1.1: a CallScript ending a CASE body must still skip the following
+    // branches when stepping into the sub-script in debug mode.
+    {
+        const QString childPath = dir + "/step_into_switch_child.oamk";
+        CHECK(ScriptIO::saveToFile(childPath, script({
+            act(A::SetVariable, {{"var", "childRan"}, {"value", "yes"}}),
+            act(A::ExitScript, {{"value", "child-ok"}})
+        })));
+        const auto wrong = act(A::SetVariable, {{"var", "wrong"}, {"value", "yes"}});
+        const Script parent = script({
+            act(A::Switch, {{"value", "x"}}),
+            act(A::Case, {{"value", "x"}}),
+            act(A::CallScript, {{"path", childPath}, {"var", "ret"}}),
+            act(A::Case, {{"value", "y"}}),
+            wrong,
+            act(A::Default),
+            wrong,
+            act(A::EndSwitch),
+            act(A::SetVariable, {{"var", "after"}, {"value", "done"}})
+        });
+        ScriptEngine dbg(createDryRunPlatform());
+        dbg.prepare(parent, {}, true);
+        CHECK(dbg.stepOnce(true, true)); // SWITCH -> CASE
+        CHECK(dbg.stepOnce(true, true)); // CASE -> CALL SCRIPT
+        CHECK(dbg.stepOnce(true, true)); // CALL SCRIPT -> enter child
+        CHECK(dbg.isInSubscript());
+        CHECK(dbg.stepOnce(true, true)); // child: set childRan
+        CHECK(dbg.stepOnce(true, true)); // child: EXIT SCRIPT -> back to parent
+        CHECK(!dbg.isInSubscript());
+        CHECK(dbg.variables().value("ret") == "child-ok");
+        CHECK(dbg.variables().value("childRan") == "yes");
+        CHECK(!dbg.variables().contains("wrong"));
+        CHECK(dbg.currentStepIndex() == 7); // END SWITCH, not the next CASE
+        CHECK(dbg.stepOnce(true, true)); // END SWITCH -> after
+        CHECK(!dbg.stepOnce(true, true)); // set after -> completed
+        CHECK(dbg.variables().value("after") == "done");
+        CHECK(!dbg.variables().contains("wrong"));
+    }
+
+    // 1.2: paused time must not consume the playback time limit.
+    {
+        auto platform = createDryRunPlatform();
+        platform.isDryRun = false;
+        ScriptEngine engine(platform);
+        PlayOptions options;
+        options.repeatSeconds = 1;
+        bool pauseIssued = false;
+        bool resumed = false;
+        QElapsedTimer stopwatch;
+        stopwatch.start();
+        QTimer::singleShot(20, &engine, [&] {
+            pauseIssued = true;
+            engine.setPaused(true);
+            QTimer::singleShot(1100, &engine, [&] {
+                engine.setPaused(false);
+                resumed = true;
+            });
+        });
+        const auto res = engine.executeSync(script({
+            act(A::Delay, {{"ms", 200}}),
+            act(A::SetVariable, {{"var", "afterPause"}, {"value", "yes"}})
+        }), options);
+        CHECK(res.success);
+        CHECK(res.finalVariables.value("afterPause") == "yes");
+        CHECK(engine.state() == EngineState::Completed);
+        CHECK(pauseIssued && resumed);
+        CHECK(stopwatch.elapsed() >= 1100);
+    }
+
+    // 1.3: pixel polling uses active playback time and an unscaled interval.
+    {
+        class DelayedRedScreen final : public IScreenCapturer {
+        public:
+            DelayedRedScreen()
+                : ready(10, 10, QImage::Format_ARGB32), blank(10, 10, QImage::Format_ARGB32) {
+                blank.fill(Qt::white);
+                ready = blank;
+                ready.setPixelColor(3, 4, QColor(QStringLiteral("#ff0000")));
+                clock.start();
+            }
+            QRect virtualScreenGeometry() const override { return QRect(0, 0, 10, 10); }
+            double devicePixelRatio() const override { return 1.0; }
+            QImage capture(const QRect& region = QRect()) override {
+                QImage out = clock.elapsed() >= 900 ? ready : blank;
+                if (!region.isEmpty()) out = out.copy(region.intersected(out.rect()));
+                return out;
+            }
+        private:
+            QElapsedTimer clock;
+            QImage ready;
+            QImage blank;
+        };
+
+        auto platform = createDryRunPlatform();
+        platform.screen = std::make_shared<DelayedRedScreen>();
+        platform.isDryRun = false;
+        ScriptEngine engine(platform);
+        PlayOptions options;
+        options.speedPercent = 10; // Old waitScaled(80) polling would become 800 ms.
+        bool pauseIssued = false;
+        bool resumed = false;
+        QElapsedTimer stopwatch;
+        stopwatch.start();
+        QTimer::singleShot(40, &engine, [&] {
+            pauseIssued = true;
+            engine.setPaused(true);
+            QTimer::singleShot(700, &engine, [&] {
+                engine.setPaused(false);
+                resumed = true;
+            });
+        });
+        const auto res = engine.executeSync(script({
+            act(A::SearchPixelColor, {{"color", "#FF0000"}, {"timeoutMs", 500},
+                                      {"varX", "px"}, {"varY", "py"}, {"onNotFound", "stop"}})
+        }), options);
+        CHECK(res.success);
+        CHECK(res.finalVariables.value("px") == "3" && res.finalVariables.value("py") == "4");
+        CHECK(pauseIssued && resumed);
+        CHECK(stopwatch.elapsed() >= 900);
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -866,6 +1017,7 @@ int main(int argc, char** argv) {
     switchBranches();
     simulatedIO(tmp.path());
     debugger();
+    engineReviewRegressions(tmp.path());
     vision();
     packaging(tmp.path());
     expressionsAndWhile();
@@ -1340,6 +1492,17 @@ int main(int argc, char** argv) {
             QFile plistF(appOut + "/Contents/Info.plist");
             CHECK(plistF.open(QIODevice::ReadOnly));
             CHECK(QString::fromUtf8(plistF.readAll()).contains(QStringLiteral("Juri Warfolomejew")));
+
+            // Code-review 2.2: small-number division & overflow handling in ExpressionEvaluator
+            QString exprErr;
+            const auto smallDiv = ExpressionEvaluator::evaluate(QStringLiteral("1e-18 / 1e-18"), &exprErr);
+            CHECK(smallDiv.has_value() && std::abs(*smallDiv - 1.0) < 1e-12);
+            exprErr.clear();
+            CHECK(!ExpressionEvaluator::evaluate(QStringLiteral("1 / 0"), &exprErr).has_value());
+            CHECK(exprErr.contains(QStringLiteral("Division by zero")));
+            exprErr.clear();
+            CHECK(!ExpressionEvaluator::evaluate(QStringLiteral("1e308 / 1e-10"), &exprErr).has_value());
+            CHECK(exprErr.contains(QStringLiteral("Numeric overflow")));
         }
     }
     std::cout << checks << " checks, " << failed << " failures." << std::endl;

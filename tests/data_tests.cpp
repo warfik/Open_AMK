@@ -2,7 +2,13 @@
 #include "core/PlatformDryRun.hpp"
 #include "core/Workbook.hpp"
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QHostAddress>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTimer>
+#include <functional>
 #include <iostream>
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -11,6 +17,70 @@
 using namespace openamk;
 using A=ActionType;
 #define CHECK(v) do{if(!(v)){std::cerr<<"failed line "<<__LINE__<<std::endl;return 1;}}while(false)
+
+// Minimal loopback HTTP endpoint for HttpGet regression tests. The response is
+// driven by the same event loop that HttpGet has to service, so no external
+// network access is needed. An empty responder keeps the connection open
+// without sending anything (used for stop/timeout/deadline checks).
+class LocalHttpServer {
+public:
+    using Responder=std::function<QByteArray(const QByteArray&)>;
+
+    LocalHttpServer() {
+        QObject::connect(&m_server,&QTcpServer::newConnection,&m_server,[this]{
+            while(QTcpSocket* sock=m_server.nextPendingConnection()) {
+                QObject::connect(sock,&QTcpSocket::disconnected,sock,&QObject::deleteLater);
+                QObject::connect(sock,&QTcpSocket::readyRead,sock,
+                                 [this,sock,request=QByteArray(),handled=false]() mutable {
+                    request.append(sock->readAll());
+                    if(handled || !request.contains("\r\n\r\n")) return;
+                    handled=true;
+                    if(m_onRequest) m_onRequest(request);
+                    if(!m_responder) return;
+                    const QByteArray response=m_responder(request);
+                    if(response.isEmpty()) return;
+                    if(m_delayMs>0) {
+                        QTimer::singleShot(m_delayMs,sock,[sock,response]{
+                            if(sock->state()!=QAbstractSocket::ConnectedState) return;
+                            sock->write(response);sock->flush();sock->disconnectFromHost();
+                        });
+                    } else {
+                        sock->write(response);sock->flush();sock->disconnectFromHost();
+                    }
+                });
+            }
+        });
+    }
+    bool listen() { return m_server.listen(QHostAddress::LocalHost,0); }
+    QString url(const QString& path=QStringLiteral("/")) const {
+        return QStringLiteral("http://127.0.0.1:%1%2").arg(m_server.serverPort()).arg(path);
+    }
+    void setResponder(Responder responder) { m_responder=std::move(responder); }
+    void setOnRequest(std::function<void(const QByteArray&)> callback) { m_onRequest=std::move(callback); }
+    void setDelayMs(int ms) { m_delayMs=ms; }
+
+private:
+    QTcpServer m_server;
+    Responder m_responder;
+    std::function<void(const QByteArray&)> m_onRequest;
+    int m_delayMs=0;
+};
+
+static QByteArray httpOk(const QByteArray& body) {
+    return "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
+        + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+}
+
+class CountingHotkeyService final : public IGlobalHotkeyService {
+public:
+    void setCallback(HotkeyCallback) override {}
+    bool registerHotkey(int,const QString&) override { return true; }
+    void unregisterHotkey(int) override {}
+    void unregisterAll() override {}
+    void poll() override { ++polls; }
+    int polls=0;
+};
+
 int main(int argc,char** argv){
     QCoreApplication app(argc,argv);
     if(app.arguments().contains("--echo-test")){std::cout<<"echoOK";return 0;}
@@ -147,5 +217,149 @@ int main(int argc,char** argv){
     CHECK(res.success && res.finalVariables.value("cols")=="2");
     CHECK(res.finalVariables.value("first")=="тест" && res.finalVariables.value("second")=="2");
     CHECK(res.finalVariables.value("end")=="1");
+
+    // ---- HttpGet must wait through the engine service loop ----
+    // The local QTcpServer is serviced by processEvents() inside
+    // ScriptEngine::waitInterval(), so these tests fail if HttpGet goes back to
+    // a nested QEventLoop that bypasses hotkey polling and pause handling.
+    auto httpPlatform=createDryRunPlatform();
+    httpPlatform.isDryRun=false;
+    auto makeHttpGet=[&](const QString& url,int timeoutMs) {
+        Script hs;
+        Action ha;
+        ha.type=A::HttpGet;
+        ha.params={{"url",url},{"timeoutMs",timeoutMs},{"var","body"}};
+        ha.delayMs=0;
+        hs.actions.append(ha);
+        return hs;
+    };
+    // Successful GET: UTF-8 body and output variable are preserved.
+    {
+        LocalHttpServer server;
+        CHECK(server.listen());
+        const QString payload=QStringLiteral("привет, HTTP");
+        server.setResponder([&](const QByteArray&){ return httpOk(payload.toUtf8()); });
+        ScriptEngine engine(httpPlatform);
+        const auto r=engine.executeSync(makeHttpGet(server.url("/hello"),5000));
+        if(!r.success)std::cerr<<r.errorMessage.toStdString()<<std::endl;
+        CHECK(r.success);
+        CHECK(r.finalVariables.value("body")==payload);
+    }
+    // Redirect policy is preserved: a 302 to another safe local URL is followed.
+    {
+        LocalHttpServer server;
+        CHECK(server.listen());
+        server.setResponder([&](const QByteArray& request){
+            if(request.startsWith("GET /redirect ")) {
+                return QByteArray("HTTP/1.1 302 Found\r\nLocation: "+server.url("/final").toLatin1()+
+                                  "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            if(request.startsWith("GET /final ")) return httpOk("redirected");
+            return httpOk("unexpected");
+        });
+        ScriptEngine engine(httpPlatform);
+        const auto r=engine.executeSync(makeHttpGet(server.url("/redirect"),5000));
+        if(!r.success)std::cerr<<r.errorMessage.toStdString()<<std::endl;
+        CHECK(r.success && r.finalVariables.value("body")=="redirected");
+    }
+    // The 8 MiB limit still rejects an oversized response.
+    {
+        LocalHttpServer server;
+        CHECK(server.listen());
+        const QByteArray big(8*1024*1024+1,'x');
+        server.setResponder([&](const QByteArray&){ return httpOk(big); });
+        ScriptEngine engine(httpPlatform);
+        const auto r=engine.executeSync(makeHttpGet(server.url("/big"),15000));
+        CHECK(!r.success);
+        CHECK(r.errorMessage.contains("8 MiB"));
+        CHECK(!r.finalVariables.contains("body"));
+    }
+    // Hotkeys must be polled while HttpGet waits for the response.
+    {
+        LocalHttpServer server;
+        CHECK(server.listen());
+        server.setDelayMs(150);
+        server.setResponder([](const QByteArray&){ return httpOk("polled"); });
+        auto platform=httpPlatform;
+        auto hotkeys=std::make_shared<CountingHotkeyService>();
+        platform.hotkeys=hotkeys;
+        int pollsAtRequest=-1;
+        server.setOnRequest([&](const QByteArray&){ pollsAtRequest=hotkeys->polls; });
+        ScriptEngine engine(platform);
+        const auto r=engine.executeSync(makeHttpGet(server.url("/poll"),5000));
+        if(!r.success)std::cerr<<r.errorMessage.toStdString()<<std::endl;
+        CHECK(r.success && r.finalVariables.value("body")=="polled");
+        CHECK(pollsAtRequest>=0);
+        CHECK(hotkeys->polls>pollsAtRequest);
+    }
+    // Stop during an in-flight request aborts promptly without an error result.
+    {
+        LocalHttpServer server;
+        CHECK(server.listen());
+        server.setResponder([](const QByteArray&){ return QByteArray(); });
+        ScriptEngine engine(httpPlatform);
+        QTimer::singleShot(150,&engine,[&engine]{ engine.stop(); });
+        QElapsedTimer elapsed; elapsed.start();
+        const auto r=engine.executeSync(makeHttpGet(server.url("/hang"),10000));
+        CHECK(elapsed.elapsed()<4000);
+        CHECK(r.success);
+        CHECK(!r.finalVariables.contains("body"));
+    }
+    // Pause blocks completion through waitInterval(): the action must not publish
+    // its output while the engine is paused, and it resumes after unpausing.
+    {
+        LocalHttpServer server;
+        CHECK(server.listen());
+        server.setDelayMs(60);
+        server.setResponder([](const QByteArray&){ return httpOk("paused"); });
+        ScriptEngine engine(httpPlatform);
+        int pausedObservations=0;
+        bool sawBodyWhilePaused=false;
+        server.setOnRequest([&](const QByteArray&){
+            engine.setPaused(true);
+            // The observer is due before the unpause timer, so it still sees the
+            // paused state even if the event loop is momentarily delayed.
+            QTimer::singleShot(150,&engine,[&engine,&pausedObservations,&sawBodyWhilePaused]{
+                if(engine.state()==EngineState::Paused) {
+                    ++pausedObservations;
+                    sawBodyWhilePaused=engine.variables().contains("body");
+                }
+            });
+            QTimer::singleShot(500,&engine,[&engine]{ engine.setPaused(false); });
+        });
+        QElapsedTimer elapsed; elapsed.start();
+        const auto r=engine.executeSync(makeHttpGet(server.url("/paused"),5000));
+        if(!r.success)std::cerr<<r.errorMessage.toStdString()<<std::endl;
+        CHECK(pausedObservations==1);
+        CHECK(!sawBodyWhilePaused);
+        CHECK(r.success && r.finalVariables.value("body")=="paused");
+        CHECK(elapsed.elapsed()>=450);
+    }
+    // The request timeout still aborts a silent server.
+    {
+        LocalHttpServer server;
+        CHECK(server.listen());
+        server.setResponder([](const QByteArray&){ return QByteArray(); });
+        ScriptEngine engine(httpPlatform);
+        QElapsedTimer elapsed; elapsed.start();
+        const auto r=engine.executeSync(makeHttpGet(server.url("/timeout"),200));
+        CHECK(!r.success);
+        CHECK(r.errorMessage.startsWith("HTTP GET failed"));
+        CHECK(elapsed.elapsed()<4000);
+    }
+    // The playback deadline is honored while the request is in flight.
+    {
+        LocalHttpServer server;
+        CHECK(server.listen());
+        server.setResponder([](const QByteArray&){ return QByteArray(); });
+        ScriptEngine engine(httpPlatform);
+        PlayOptions options;
+        options.repeatSeconds=1;
+        QElapsedTimer elapsed; elapsed.start();
+        const auto r=engine.executeSync(makeHttpGet(server.url("/deadline"),10000),options);
+        CHECK(elapsed.elapsed()>=900 && elapsed.elapsed()<4000);
+        CHECK(r.success);
+        CHECK(!r.finalVariables.contains("body"));
+    }
     return 0;
 }

@@ -17,8 +17,8 @@ void require(bool ok, const QString& why="Invalid AMK data") {
 QByteArray le(quint32 v) {
     QByteArray b(4,0); qToLittleEndian(v,b.data()); return b;
 }
-quint32 u32(const QByteArray& data,int pos=0) {
-    require(pos>=0 && pos+4<=data.size());
+quint32 u32(const QByteArray& data,qsizetype pos=0) {
+    require(pos>=0 && pos<=data.size()-4);
     return qFromLittleEndian<quint32>(data.constData()+pos);
 }
 QByteArray block(QByteArray tag,const QByteArray& data) {
@@ -41,15 +41,16 @@ QString decode(const QByteArray& data) {
 }
 struct Reader {
     const QByteArray& data;
-    int pos=0;
+    qsizetype pos=0;
     bool more() const {return pos<data.size();}
     QByteArray read(QByteArray& key) {
+        require(pos>=0 && data.size()-pos>=8);
         auto n=u32(data,pos+4);
         key=data.mid(pos,4);
         pos+=8;
-        require(n<=data.size()-pos);
-        auto val=data.mid(pos,n);
-        pos+=n;
+        require(quint64(n)<=quint64(data.size()-pos));
+        auto val=data.mid(pos,qsizetype(n));
+        pos+=qsizetype(n);
         return val;
     }
 };

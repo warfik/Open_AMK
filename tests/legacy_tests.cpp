@@ -140,6 +140,17 @@ int main(int argc,char** argv){
         if(copy.actions[1].params.value("button")!="right" || copy.actions[1].params.value("timeoutMs").toInt()!=120000)return 25;
         if(!copy.actions[2].params.value("doubleClick").toBool() || copy.actions[2].params.value("timeoutMs").toInt()!=500)return 26;
     }
+    // Malformed AMK block with length > INT_MAX must be rejected safely without signed overflow
+    {
+        QByteArray bad("AMK ");
+        bad.append("\xFF\xFF\xFF\xFF", 4);
+        bad.append("1234");
+        Script rejected;
+        if(ScriptIO::readLegacy(bad, rejected, &error)) return 27;
+        QByteArray bad2("AMK ");
+        bad2.append("\x01\x00\x00\x80", 4);
+        if(ScriptIO::readLegacy(bad2, rejected, &error)) return 28;
+    }
     for(const auto& src:app.arguments().mid(1)) {
         if(!ScriptIO::loadFromFile(src,copy,&error) || !ScriptIO::writeLegacy(path,copy,&error)){
             std::cerr<<error.toStdString();return 6;

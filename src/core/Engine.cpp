@@ -337,84 +337,131 @@ QString ScriptEngine::expandVariables(const QString& input) const {
     if (!input.contains(QLatin1Char('$')) && !input.contains(QLatin1Char('%'))) {
         return input;
     }
-    QString out = input;
-
-    // Built-in dynamic tokens
-    const QDateTime now = QDateTime::currentDateTime();
-    if (out.contains(QStringLiteral("${DATE}"))) out.replace(QStringLiteral("${DATE}"), now.toString(QStringLiteral("yyyy-MM-dd")));
-    if (out.contains(QStringLiteral("${TIME}"))) out.replace(QStringLiteral("${TIME}"), now.toString(QStringLiteral("HH:mm:ss")));
-    if (out.contains(QStringLiteral("${DATETIME}"))) out.replace(QStringLiteral("${DATETIME}"), now.toString(Qt::ISODate));
-    if (out.contains(QStringLiteral("${TIMESTAMP_MS}"))) out.replace(QStringLiteral("${TIMESTAMP_MS}"), QString::number(now.toMSecsSinceEpoch()));
-    if (out.contains(QStringLiteral("${ITERATION}"))) out.replace(QStringLiteral("${ITERATION}"), QString::number(m_iteration));
-    if (m_platform.input && (out.contains(QStringLiteral("${CURSOR_X}")) || out.contains(QStringLiteral("${CURSOR_Y}")))) {
-        const QPoint cur = m_platform.input->cursorPos();
-        out.replace(QStringLiteral("${CURSOR_X}"), QString::number(cur.x()));
-        out.replace(QStringLiteral("${CURSOR_Y}"), QString::number(cur.y()));
-    }
-    if (m_platform.screen && (out.contains(QStringLiteral("${SCREEN_W}")) || out.contains(QStringLiteral("${SCREEN_H}")))) {
-        const QRect g = m_platform.screen->virtualScreenGeometry();
-        out.replace(QStringLiteral("${SCREEN_W}"), QString::number(g.width()));
-        out.replace(QStringLiteral("${SCREEN_H}"), QString::number(g.height()));
-    }
-    if (m_platform.windows && out.contains(QStringLiteral("${ACTIVE_WINDOW}"))) {
-        out.replace(QStringLiteral("${ACTIVE_WINDOW}"), m_platform.windows->foregroundWindowTitle());
-    }
-
-    // ${name}
-    static const QRegularExpression reDollar(QStringLiteral(R"(\$\{([\p{L}\p{N}_]+)\})"));
-    qsizetype offset = 0;
-    while (true) {
-        const auto m = reDollar.match(out, offset);
-        if (!m.hasMatch()) break;
-        const QString name = m.captured(1);
-        if (m_vars.contains(name)) {
-            const QString val = m_vars.value(name);
-            out.replace(m.capturedStart(), m.capturedLength(), val);
-            offset = m.capturedStart() + val.size();
-        } else {
-            offset = m.capturedEnd();
+    // Dynamic values are resolved lazily so a call that does not reference a
+    // particular token never touches the corresponding platform backend.
+    QDateTime now;
+    bool nowLoaded = false;
+    QPoint cursor;
+    bool cursorLoaded = false;
+    QRect screenGeom;
+    bool screenLoaded = false;
+    QString activeWindow;
+    bool activeWindowLoaded = false;
+    auto builtin = [&](const QString& name, QString& value) -> bool {
+        auto timestamp = [&]() -> const QDateTime& {
+            if (!nowLoaded) { now = QDateTime::currentDateTime(); nowLoaded = true; }
+            return now;
+        };
+        if (name == QLatin1String("DATE")) { value = timestamp().toString(QStringLiteral("yyyy-MM-dd")); return true; }
+        if (name == QLatin1String("TIME")) { value = timestamp().toString(QStringLiteral("HH:mm:ss")); return true; }
+        if (name == QLatin1String("DATETIME")) { value = timestamp().toString(Qt::ISODate); return true; }
+        if (name == QLatin1String("TIMESTAMP_MS")) { value = QString::number(timestamp().toMSecsSinceEpoch()); return true; }
+        if (name == QLatin1String("ITERATION")) { value = QString::number(m_iteration); return true; }
+        if (name == QLatin1String("CURSOR_X") || name == QLatin1String("CURSOR_Y")) {
+            if (!m_platform.input) return false;
+            if (!cursorLoaded) { cursor = m_platform.input->cursorPos(); cursorLoaded = true; }
+            value = QString::number(name == QLatin1String("CURSOR_X") ? cursor.x() : cursor.y());
+            return true;
         }
-    }
-
-    // %name%
-    static const QRegularExpression rePct(QStringLiteral(R"(%([\p{L}\p{N}_]+)%)"));
-    offset = 0;
-    while (true) {
-        const auto m = rePct.match(out, offset);
-        if (!m.hasMatch()) break;
-        const QString name = m.captured(1);
-        if (m_vars.contains(name)) {
-            const QString val = m_vars.value(name);
-            out.replace(m.capturedStart(), m.capturedLength(), val);
-            offset = m.capturedStart() + val.size();
-        } else {
-            offset = m.capturedEnd();
+        if (name == QLatin1String("SCREEN_W") || name == QLatin1String("SCREEN_H")) {
+            if (!m_platform.screen) return false;
+            if (!screenLoaded) { screenGeom = m_platform.screen->virtualScreenGeometry(); screenLoaded = true; }
+            value = QString::number(name == QLatin1String("SCREEN_W") ? screenGeom.width() : screenGeom.height());
+            return true;
         }
-    }
-
-    // Inline math evaluation ${= expr }
-    if (out.contains(QStringLiteral("${="))) {
-        static const QRegularExpression reExpr(QStringLiteral(R"(\$\{=([^{}]+)\})"));
-        offset = 0;
-        while (true) {
-            const auto m = reExpr.match(out, offset);
-            if (!m.hasMatch()) break;
-            if (auto val = ExpressionEvaluator::evaluate(m.captured(1))) {
-                const QString formatted = ExpressionEvaluator::formatNumber(*val);
-                out.replace(m.capturedStart(), m.capturedLength(), formatted);
-                offset = m.capturedStart() + formatted.size();
-            } else {
-                offset = m.capturedEnd();
+        if (name == QLatin1String("ACTIVE_WINDOW")) {
+            if (!m_platform.windows) return false;
+            if (!activeWindowLoaded) { activeWindow = m_platform.windows->foregroundWindowTitle(); activeWindowLoaded = true; }
+            value = activeWindow;
+            return true;
+        }
+        return false;
+    };
+    const auto isNameChar = [](QChar c) { return c.isLetterOrNumber() || c == QLatin1Char('_'); };
+    // Single left-to-right pass: substituted values are appended verbatim and
+    // never rescanned, so untrusted data cannot inject %name% or ${= ...}.
+    const auto expand = [&](auto&& self, const QString& text, int depth) -> QString {
+        QString out;
+        out.reserve(text.size());
+        const qsizetype n = text.size();
+        qsizetype i = 0;
+        while (i < n) {
+            const QChar ch = text.at(i);
+            if (ch == QLatin1Char('$') && i + 1 < n && text.at(i + 1) == QLatin1Char('{')) {
+                if (i + 2 < n && text.at(i + 2) == QLatin1Char('=')) {
+                    // Find the outer closing brace, allowing ${name} tokens in
+                    // the expression body (e.g. ${= ${a} + ${b} * 10 }).
+                    qsizetype close = i + 3;
+                    int braces = 1;
+                    while (close < n) {
+                        if (text.at(close) == QLatin1Char('{')) ++braces;
+                        else if (text.at(close) == QLatin1Char('}') && --braces == 0) break;
+                        ++close;
+                    }
+                    if (close < n && depth < 32) {
+                        const QString body = text.mid(i + 3, close - i - 3);
+                        const QString expanded = self(self, body, depth + 1);
+                        if (auto val = ExpressionEvaluator::evaluate(expanded)) {
+                            out += ExpressionEvaluator::formatNumber(*val);
+                        } else {
+                            out += QStringLiteral("${=");
+                            out += expanded;
+                            out += QLatin1Char('}');
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                } else {
+                    qsizetype end = i + 2;
+                    while (end < n && isNameChar(text.at(end))) ++end;
+                    if (end > i + 2 && end < n && text.at(end) == QLatin1Char('}')) {
+                        const QString name = text.mid(i + 2, end - i - 2);
+                        QString value;
+                        if (builtin(name, value)) {
+                            out += value;
+                            i = end + 1;
+                            continue;
+                        }
+                        const auto it = m_vars.constFind(name);
+                        if (it != m_vars.constEnd()) {
+                            out += it.value();
+                            i = end + 1;
+                            continue;
+                        }
+                        out += text.mid(i, end + 1 - i);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            } else if (ch == QLatin1Char('%')) {
+                qsizetype end = i + 1;
+                while (end < n && isNameChar(text.at(end))) ++end;
+                if (end > i + 1 && end < n && text.at(end) == QLatin1Char('%')) {
+                    const QString name = text.mid(i + 1, end - i - 1);
+                    const auto it = m_vars.constFind(name);
+                    if (it != m_vars.constEnd()) {
+                        out += it.value();
+                        i = end + 1;
+                        continue;
+                    }
+                    out += text.mid(i, end + 1 - i);
+                    i = end + 1;
+                    continue;
+                }
             }
+            out += ch;
+            ++i;
         }
-    }
-    return out;
+        return out;
+    };
+    return expand(expand, input, 0);
 }
 
 bool ScriptEngine::playbackExpired() const {
     const qint64 limit = m_options.repeatSeconds > 0
         ? qint64(m_options.repeatSeconds)*1000 : qint64(m_options.repeatMinutes)*60000;
-    return limit > 0 && m_runTimer.isValid() && m_runTimer.elapsed() >= limit;
+    // Paused time must not count against the playback time limit.
+    return limit > 0 && m_runTimer.isValid() && activeTimeMs() >= limit;
 }
 
 bool ScriptEngine::serviceEvents() {
@@ -1030,21 +1077,23 @@ bool ScriptEngine::executeSearchPixelColor(const Action& act, QString& outDetail
     const QString varX = act.params.value(QStringLiteral("varX")).toString().trimmed();
     const QString varY = act.params.value(QStringLiteral("varY")).toString().trimmed();
 
-    QElapsedTimer timer;
-    timer.start();
+    const qint64 started = activeTimeMs();
+    auto elapsed = [&] { return activeTimeMs() - started; };
     std::optional<QPoint> found;
     double dpr = 1.0;
     do {
-        if (m_stopRequested.load()) return false;
+        if (!serviceEvents()) return false;
         const QImage img = m_platform.screen->capture(captureRect);
         if (!img.isNull()) {
             dpr = std::max(1.0, double(img.width()) / std::max(1, captureRect.width()));
             found = VisionEngine::findPixelColor(img, target, tol);
             if (found) break;
         }
-        if (timeoutMs == 0 || timer.elapsed() >= timeoutMs || m_platform.isDryRun) break;
-        if (!waitScaled(80)) return false;
-    } while (timer.elapsed() < timeoutMs);
+        if (timeoutMs == 0 || elapsed() >= timeoutMs || m_platform.isDryRun) break;
+        // Polling cadence must not slow down with playback speed, and paused
+        // time must not consume the search timeout.
+        if (!waitInterval(80)) return false;
+    } while (elapsed() < timeoutMs);
 
     if (found) {
         const int lx = captureRect.x() + int(std::lround(found->x() / dpr));
@@ -2231,45 +2280,30 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                 return false;
             }
 
-            ScriptEngine sub(m_platform);
-            sub.m_callDepth = m_callDepth + 1;
-            sub.m_caller = this;
-            sub.setScriptArgument(sp("argument"));
-            sub.m_preserveStateOnPrepare = true;
-            sub.m_vars = m_vars;
-            sub.m_arrays = m_arrays;
-            sub.m_mockFiles = m_mockFiles;
-            sub.m_mockClipboard = m_mockClipboard;
-            sub.m_formHandler=m_formHandler;
-            sub.m_inputHandler=m_inputHandler;
-            sub.m_data=m_data;
-            sub.m_lastBmpRegion=m_lastBmpRegion;
-            sub.m_baseDir = QFileInfo(path).absolutePath();
-            sub.setMessageHandler(m_messageHandler);
-            connect(&sub, &ScriptEngine::logMessage, this, &ScriptEngine::logMessage);
-            connect(&sub, &ScriptEngine::beepRequested, this, &ScriptEngine::beepRequested);
-
             PlayOptions subOpts = m_options;
             subOpts.repeatCount = 1;
             subOpts.repeatMinutes = 0;
             subOpts.repeatSeconds = 0; // serviceEvents checks the caller's deadline.
+            auto configureSub = [&](ScriptEngine& sub) {
+                sub.m_callDepth = m_callDepth + 1;
+                sub.m_caller = this;
+                sub.setScriptArgument(sp("argument"));
+                sub.m_preserveStateOnPrepare = true;
+                sub.m_vars = m_vars;
+                sub.m_arrays = m_arrays;
+                sub.m_mockFiles = m_mockFiles;
+                sub.m_mockClipboard = m_mockClipboard;
+                sub.m_formHandler = m_formHandler;
+                sub.m_inputHandler = m_inputHandler;
+                sub.m_data = m_data;
+                sub.m_lastBmpRegion = m_lastBmpRegion;
+                sub.m_baseDir = QFileInfo(path).absolutePath();
+                sub.setMessageHandler(m_messageHandler);
+            };
+            const QString subName = QFileInfo(path).fileName();
             if (m_debugMode && m_stepIntoRequested) {
                 auto subPtr = std::make_unique<ScriptEngine>(m_platform);
-                subPtr->m_callDepth = m_callDepth + 1;
-                subPtr->m_caller = this;
-                subPtr->setScriptArgument(sp("argument"));
-                subPtr->m_preserveStateOnPrepare = true;
-                subPtr->m_vars = m_vars;
-                subPtr->m_arrays = m_arrays;
-                subPtr->m_mockFiles = m_mockFiles;
-                subPtr->m_mockClipboard = m_mockClipboard;
-                subPtr->m_formHandler = m_formHandler;
-                subPtr->m_inputHandler = m_inputHandler;
-                subPtr->m_data = m_data;
-                subPtr->m_lastBmpRegion = m_lastBmpRegion;
-                subPtr->m_baseDir = QFileInfo(path).absolutePath();
-                subPtr->setMessageHandler(m_messageHandler);
-                const QString subName = QFileInfo(path).fileName();
+                configureSub(*subPtr);
                 connect(subPtr.get(), &ScriptEngine::logMessage, this, [this, subName](const QString& msg) {
                     emitLog(QStringLiteral("[%1] %2").arg(subName, msg));
                 });
@@ -2287,6 +2321,10 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                 outDetail = QStringLiteral("Stepping into %1").arg(subName);
                 return true;
             }
+            ScriptEngine sub(m_platform);
+            configureSub(sub);
+            connect(&sub, &ScriptEngine::logMessage, this, &ScriptEngine::logMessage);
+            connect(&sub, &ScriptEngine::beepRequested, this, &ScriptEngine::beepRequested);
             const ExecutionResult subRes = sub.executeSync(subScript, subOpts);
 
             m_vars = sub.m_vars;
@@ -2334,6 +2372,23 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
     } else if (m_state == EngineState::Paused) {
         return true;
     }
+    const auto advance = [this](int next) {
+        // Enter a branch only by dispatch from its SWITCH. Normal progression
+        // past the end of a branch must skip every remaining CASE, including
+        // its delay and breakpoint. This also handles a nested IF jumping out.
+        if (next < m_script.actions.size() && isSwitchBranch(m_script.actions.at(next).type) &&
+            m_switchEnd.contains(next) && (!m_script.actions.at(m_pc).enabled ||
+                                            m_script.actions.at(m_pc).type != ActionType::Switch)) {
+            next = m_switchEnd.value(next);
+        }
+        m_pc = next;
+        if (m_pc >= m_script.actions.size() && m_options.repeatCount != 0 && m_iteration >= m_options.repeatCount) {
+            setState(EngineState::Completed);
+            emitLog(QStringLiteral("[DONE] Completed %1 step(s).").arg(m_stepsExecuted));
+            return false;
+        }
+        return true;
+    };
     if (m_subEngine) {
         const bool subMore = m_subEngine->stepOnce(manual, stepInto);
         m_vars = m_subEngine->m_vars;
@@ -2364,13 +2419,9 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
         } else if (!retVar.isEmpty()) {
             setVariable(retVar, subRet);
         }
-        m_pc = (callPc >= 0 ? callPc + 1 : m_pc + 1);
-        if (m_pc >= m_script.actions.size() && m_options.repeatCount != 0 && m_iteration >= m_options.repeatCount) {
-            setState(EngineState::Completed);
-            emitLog(QStringLiteral("[DONE] Completed %1 step(s).").arg(m_stepsExecuted));
-            return false;
-        }
-        return true;
+        // Finish the CallScript through the same advance path as a normal
+        // step so a branch ending in a stepped sub-script cannot fall through.
+        return advance(callPc >= 0 ? callPc + 1 : m_pc + 1);
     }
     m_stepIntoRequested = stepInto;
     if (playbackExpired()) {
@@ -2388,23 +2439,6 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
         emitLog(QStringLiteral("[LOOP] Iteration #%1").arg(m_iteration));
     }
 
-    const auto advance = [this](int next) {
-        // Enter a branch only by dispatch from its SWITCH. Normal progression
-        // past the end of a branch must skip every remaining CASE, including
-        // its delay and breakpoint. This also handles a nested IF jumping out.
-        if (next < m_script.actions.size() && isSwitchBranch(m_script.actions.at(next).type) &&
-            m_switchEnd.contains(next) && (!m_script.actions.at(m_pc).enabled ||
-                                            m_script.actions.at(m_pc).type != ActionType::Switch)) {
-            next = m_switchEnd.value(next);
-        }
-        m_pc = next;
-        if (m_pc >= m_script.actions.size() && m_options.repeatCount != 0 && m_iteration >= m_options.repeatCount) {
-            setState(EngineState::Completed);
-            emitLog(QStringLiteral("[DONE] Completed %1 step(s).").arg(m_stepsExecuted));
-            return false;
-        }
-        return true;
-    };
     const int curIdx = m_pc;
     const Action& act = m_script.actions.at(curIdx);
     if (!act.enabled) return advance(curIdx + 1);
