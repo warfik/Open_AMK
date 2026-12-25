@@ -963,7 +963,9 @@ void MainWindow::promptForUpdate(const ReleaseInfo& info) {
         ? QStringLiteral(OPENAMK_VERSION)
         : QCoreApplication::applicationVersion();
     const QString portableExe = portableLauncherPath();
-    const bool canSelfUpdate = !portableExe.isEmpty() && !info.assetUrl.isEmpty();
+    const bool canPortableUpdate = !portableExe.isEmpty() && !info.assetUrl.isEmpty();
+    const bool canDirectoryUpdate = !canPortableUpdate && canSelfUpdateDirectory(info);
+    const bool canSelfUpdate = canPortableUpdate || canDirectoryUpdate;
 
     QMessageBox box(this);
     box.setWindowTitle(T("Update available", "Доступно обновление", "Update verfügbar"));
@@ -985,6 +987,7 @@ void MainWindow::promptForUpdate(const ReleaseInfo& info) {
     auto* openPageBtn = box.addButton(T("Open release page", "Открыть страницу релиза", "Release-Seite öffnen"),
                                       canSelfUpdate ? QMessageBox::ActionRole : QMessageBox::AcceptRole);
     box.addButton(T("Later", "Позже", "Später"), QMessageBox::RejectRole);
+    if (installBtn) box.setDefaultButton(installBtn);
     box.exec();
 
     if (box.clickedButton() == openPageBtn) {
@@ -1049,8 +1052,20 @@ void MainWindow::promptForUpdate(const ReleaseInfo& info) {
         dirty = false;
         QCoreApplication::quit();
     });
+    connect(&updater, &UpdateManager::updateScriptLaunched, connCtx, [this, progress] {
+        progress->close();
+        progress->deleteLater();
+        dirty = false;
+        QCoreApplication::quit();
+    });
 
-    updater.downloadAndInstallPortable(info, portableExe);
+    if (canPortableUpdate) {
+        updater.downloadAndInstallPortable(info, portableExe);
+    } else {
+        QStringList args;
+        if (!filename.isEmpty()) args << filename;
+        updater.downloadAndInstallDirectory(info, QCoreApplication::applicationFilePath(), args);
+    }
 }
 
 void MainWindow::expandSelectedRecord() {

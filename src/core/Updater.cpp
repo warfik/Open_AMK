@@ -1,6 +1,7 @@
 #include "core/Updater.hpp"
 #include "core/Localization.hpp"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -11,16 +12,23 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QProcess>
 #include <QRegularExpression>
+#include <QStandardPaths>
 #include <QUrl>
 #include <algorithm>
 #include <cstring>
+
+#if defined(OPENAMK_ZIP)
+#include <private/qzipreader_p.h>
+#endif
 
 #if defined(Q_OS_WIN)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 namespace openamk {
@@ -132,6 +140,14 @@ QString expectedPlatformAssetName() {
 #endif
 }
 
+QString expectedPlatformArchiveAssetName() {
+#if defined(Q_OS_WIN)
+    return QStringLiteral("OpenAMK-Windows-x64.zip");
+#else
+    return {};
+#endif
+}
+
 std::optional<ReleaseInfo> parseGitHubReleaseJson(const QByteArray& json,
                                                   const QString& desiredAsset,
                                                   QString* errorOut) {
@@ -156,6 +172,11 @@ std::optional<ReleaseInfo> parseGitHubReleaseJson(const QByteArray& json,
         return std::nullopt;
     }
 
+    const QString desiredArchive =
+        (desiredAsset.compare(QStringLiteral("OpenAMK-Windows-x64.exe"), Qt::CaseInsensitive) == 0)
+            ? QStringLiteral("OpenAMK-Windows-x64.zip")
+            : expectedPlatformArchiveAssetName();
+
     const QJsonArray assets = obj.value(QStringLiteral("assets")).toArray();
     for (const QJsonValue& v : assets) {
         const QJsonObject a = v.toObject();
@@ -168,6 +189,10 @@ std::optional<ReleaseInfo> parseGitHubReleaseJson(const QByteArray& json,
             info.assetName = name;
             info.assetUrl = url;
             info.assetSize = a.value(QStringLiteral("size")).toVariant().toLongLong();
+        } else if (!desiredArchive.isEmpty() && name.compare(desiredArchive, Qt::CaseInsensitive) == 0) {
+            info.zipAssetName = name;
+            info.zipAssetUrl = url;
+            info.zipAssetSize = a.value(QStringLiteral("size")).toVariant().toLongLong();
         }
     }
     return info;
@@ -218,13 +243,281 @@ bool isValidPortablePackage(const QString& filePath) {
 
 QString portableLauncherPath() {
 #if defined(Q_OS_WIN)
-    const QString path = qEnvironmentVariable("OPENAMK_PORTABLE_EXE").trimmed();
-    if (path.isEmpty()) return {};
-    const QFileInfo fi(path);
-    return (fi.exists() && fi.isFile()) ? fi.absoluteFilePath() : QString{};
+    auto validate = [](const QString& raw, bool requireTrailer) -> QString {
+        const QString path = raw.trimmed();
+        if (path.isEmpty()) return {};
+        const QFileInfo fi(path);
+        if (!fi.exists() || !fi.isFile()) return {};
+        const QString abs = fi.absoluteFilePath();
+        if (requireTrailer && !isValidPortablePackage(abs)) return {};
+        return abs;
+    };
+    if (const QString fromEnv = validate(qEnvironmentVariable("OPENAMK_PORTABLE_EXE"), false); !fromEnv.isEmpty()) {
+        return fromEnv;
+    }
+    const QString appExe = QCoreApplication::applicationFilePath();
+    if (!appExe.isEmpty()) {
+        if (isValidPortablePackage(appExe)) {
+            return QFileInfo(appExe).absoluteFilePath();
+        }
+        const QDir binDir = QFileInfo(appExe).dir();
+        if (binDir.dirName().compare(QStringLiteral("bin"), Qt::CaseInsensitive) == 0) {
+            QDir runtimeDir = binDir;
+            if (runtimeDir.cdUp() && runtimeDir.dirName().startsWith(QStringLiteral("runtime-"), Qt::CaseInsensitive)) {
+                auto readMarker = [&](const QString& markerPath) -> QString {
+                    QFile f(markerPath);
+                    if (!f.open(QIODevice::ReadOnly)) return {};
+                    return validate(QString::fromUtf8(f.readAll()), true);
+                };
+                if (const QString fromRuntime = readMarker(runtimeDir.filePath(QStringLiteral(".launcher"))); !fromRuntime.isEmpty()) {
+                    return fromRuntime;
+                }
+                QDir baseDir = runtimeDir;
+                if (baseDir.cdUp()) {
+                    if (const QString fromBase = readMarker(baseDir.filePath(QStringLiteral("launcher.path"))); !fromBase.isEmpty()) {
+                        return fromBase;
+                    }
+                }
+            }
+        }
+    }
+    return {};
 #else
     return {};
 #endif
+}
+
+bool canSelfUpdateDirectory(const ReleaseInfo& info) {
+#if defined(Q_OS_WIN)
+    return !info.zipAssetUrl.isEmpty();
+#else
+    Q_UNUSED(info);
+    return false;
+#endif
+}
+
+namespace {
+
+bool isSafeZipRelativePath(const QString& rel) {
+    if (rel.isEmpty() || rel.size() > 1024) return false;
+    if (rel.startsWith('/') || rel.startsWith('\\') || rel.contains(':')) return false;
+    const auto parts = rel.split(QRegularExpression(QStringLiteral("[/\\\\]")), Qt::SkipEmptyParts);
+    for (const QString& part : parts) {
+        if (part == QStringLiteral(".") || part == QStringLiteral("..")) return false;
+    }
+    return !parts.isEmpty();
+}
+
+QString escapeBatchValue(QString s) {
+    s.replace(QStringLiteral("%"), QStringLiteral("%%"));
+    return s;
+}
+
+#if defined(Q_OS_WIN)
+bool isDirectoryWritable(const QString& dirPath) {
+    const QString probe = QDir(dirPath).filePath(QStringLiteral(".openamk_update_probe_%1.tmp")
+                                                     .arg(QCoreApplication::applicationPid()));
+    QFile f(probe);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    f.close();
+    QFile::remove(probe);
+    return true;
+}
+#endif
+
+bool launchBatchScript(const QString& scriptPath, const QString& installDir, QString* errorOut) {
+#if defined(Q_OS_WIN)
+    const QString nativeScript = QDir::toNativeSeparators(scriptPath);
+    const QString args = QStringLiteral("/C \"\"%1\"\"").arg(nativeScript);
+    if (isDirectoryWritable(installDir)) {
+        const std::wstring cmdLine = (QStringLiteral("cmd.exe ") + args).toStdWString();
+        std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
+        mutableCmd.push_back(L'\0');
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
+                            CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+            if (errorOut) *errorOut = QStringLiteral("Failed to launch updater script (error %1)").arg(GetLastError());
+            return false;
+        }
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        return true;
+    }
+    const std::wstring argsW = args.toStdWString();
+    const HINSTANCE res = ShellExecuteW(nullptr, L"runas", L"cmd.exe", argsW.c_str(), nullptr, SW_HIDE);
+    if (reinterpret_cast<intptr_t>(res) <= 32) {
+        if (errorOut) {
+            *errorOut = T("Administrator permission is required to update OpenAMK in this folder.",
+                          "Для обновления OpenAMK в этой папке требуются права администратора.",
+                          "Für die Aktualisierung von OpenAMK in diesem Ordner sind Administratorrechte erforderlich.");
+        }
+        return false;
+    }
+    return true;
+#else
+    Q_UNUSED(scriptPath);
+    Q_UNUSED(installDir);
+    if (errorOut) *errorOut = QStringLiteral("Directory self-update is only supported on Windows");
+    return false;
+#endif
+}
+
+} // namespace
+
+bool extractZipArchive(const QString& zipPath, const QString& destDir, QString* errorOut) {
+    QDir root(destDir);
+    if (!root.exists() && !root.mkpath(QStringLiteral("."))) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot create extraction directory");
+        return false;
+    }
+#if defined(OPENAMK_ZIP)
+    QZipReader zip(zipPath);
+    if (!zip.isReadable() || zip.status() != QZipReader::NoError) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot open update archive");
+        return false;
+    }
+    const auto entries = zip.fileInfoList();
+    if (entries.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Update archive is empty");
+        return false;
+    }
+    for (const auto& entry : entries) {
+        const QString rel = entry.filePath;
+        if (rel.isEmpty() || rel.endsWith('/') || rel.endsWith('\\') || entry.isDir) {
+            if (!rel.isEmpty() && isSafeZipRelativePath(rel)) {
+                root.mkpath(rel);
+            }
+            continue;
+        }
+        if (!isSafeZipRelativePath(rel)) {
+            if (errorOut) *errorOut = QStringLiteral("Unsafe path in update archive: ") + rel;
+            return false;
+        }
+        const QString outPath = root.filePath(rel);
+        const QFileInfo outFi(outPath);
+        if (!outFi.dir().exists() && !outFi.dir().mkpath(QStringLiteral("."))) {
+            if (errorOut) *errorOut = QStringLiteral("Cannot create output directory for ") + rel;
+            return false;
+        }
+        QFile out(outPath);
+        if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            if (errorOut) *errorOut = QStringLiteral("Cannot write extracted file: ") + out.errorString();
+            return false;
+        }
+        const QByteArray data = zip.fileData(rel);
+        if (!data.isEmpty() && out.write(data) != data.size()) {
+            if (errorOut) *errorOut = QStringLiteral("Failed writing extracted file: ") + rel;
+            return false;
+        }
+    }
+    return true;
+#else
+    QProcess proc;
+    proc.start(QStringLiteral("tar"), {QStringLiteral("-xf"), zipPath, QStringLiteral("-C"), destDir});
+    if (!proc.waitForFinished(180000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to extract update archive");
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool stageDirectoryUpdateScript(const QString& extractedDir,
+                                const QString& currentExePath,
+                                qint64 pid,
+                                const QStringList& relaunchArgs,
+                                QString* scriptPathOut,
+                                QString* installDirOut,
+                                QString* errorOut) {
+    if (extractedDir.isEmpty() || currentExePath.isEmpty() || !scriptPathOut) {
+        if (errorOut) *errorOut = QStringLiteral("Invalid update staging parameters");
+        return false;
+    }
+    QDir ext(extractedDir);
+    if (!ext.exists()) {
+        if (errorOut) *errorOut = QStringLiteral("Extracted update directory not found");
+        return false;
+    }
+    QString packageRoot = ext.absolutePath();
+    const auto topEntries = ext.entryInfoList(QDir::NoDotAndDotDot | QDir::AllEntries);
+    if (topEntries.size() == 1 && topEntries.first().isDir()) {
+        packageRoot = topEntries.first().absoluteFilePath();
+    }
+    const QDir pkgDir(packageRoot);
+    const bool pkgHasBinExe = QFileInfo::exists(pkgDir.filePath(QStringLiteral("bin/OpenAMK.exe")));
+    const bool pkgHasFlatExe = QFileInfo::exists(pkgDir.filePath(QStringLiteral("OpenAMK.exe")));
+    if (!pkgHasBinExe && !pkgHasFlatExe) {
+        if (errorOut) *errorOut = QStringLiteral("Update archive does not contain OpenAMK.exe");
+        return false;
+    }
+
+    const QFileInfo curFi(currentExePath);
+    QDir curDir = curFi.dir();
+    const bool curInBin = curDir.dirName().compare(QStringLiteral("bin"), Qt::CaseInsensitive) == 0;
+    QString installDir = curDir.absolutePath();
+    QString sourceDir = packageRoot;
+    if (curInBin && pkgHasBinExe) {
+        QDir parentDir = curDir;
+        if (parentDir.cdUp()) {
+            installDir = parentDir.absolutePath();
+        }
+    } else if (!curInBin && pkgHasBinExe) {
+        sourceDir = pkgDir.filePath(QStringLiteral("bin"));
+    }
+
+    QDir stageDir = ext;
+    stageDir.cdUp();
+    const QString scriptPath = stageDir.filePath(QStringLiteral("apply_update.cmd"));
+
+    QString quotedArgs;
+    for (const QString& a : relaunchArgs) {
+        QString escaped = escapeBatchValue(a);
+        escaped.replace(QStringLiteral("\""), QStringLiteral("\"\""));
+        quotedArgs += QStringLiteral(" \"%1\"").arg(escaped);
+    }
+
+    const QString nativeSrc = escapeBatchValue(QDir::toNativeSeparators(sourceDir));
+    const QString nativeDst = escapeBatchValue(QDir::toNativeSeparators(installDir));
+    const QString nativeExe = escapeBatchValue(QDir::toNativeSeparators(curFi.absoluteFilePath()));
+    const QString nativeStage = escapeBatchValue(QDir::toNativeSeparators(stageDir.absolutePath()));
+
+    const QString script = QStringLiteral(
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "setlocal EnableExtensions\r\n"
+        "set \"PID=%1\"\r\n"
+        "set \"SRC=%2\"\r\n"
+        "set \"DST=%3\"\r\n"
+        "set \"EXE=%4\"\r\n"
+        "set \"STAGE=%5\"\r\n"
+        "for /L %%i in (1,1,60) do (\r\n"
+        "    tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n"
+        "    if errorlevel 1 goto :copy\r\n"
+        "    ping -n 2 127.0.0.1 >nul\r\n"
+        ")\r\n"
+        ":copy\r\n"
+        "robocopy \"%SRC%\" \"%DST%\" /E /IS /IT /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS >nul\r\n"
+        "start \"\" \"%EXE%\"%6\r\n"
+        "start \"\" /b cmd /c \"ping -n 3 127.0.0.1 >nul & rmdir /s /q \"%STAGE%\"\"\r\n"
+        "exit /b 0\r\n")
+        .arg(QString::number(pid), nativeSrc, nativeDst, nativeExe, nativeStage, quotedArgs);
+
+    QFile sf(scriptPath);
+    if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot write updater script: ") + sf.errorString();
+        return false;
+    }
+    const QByteArray bytes = script.toUtf8();
+    if (sf.write(bytes) != bytes.size()) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to write updater script");
+        return false;
+    }
+    sf.close();
+    *scriptPathOut = scriptPath;
+    if (installDirOut) *installDirOut = installDir;
+    return true;
 }
 
 bool applyPortableUpdate(const QString& currentExePath, const QString& downloadedExePath, QString* errorOut) {
@@ -300,6 +593,10 @@ void UpdateManager::cleanupDownload() {
     if (!m_downloadPath.isEmpty()) {
         QFile::remove(m_downloadPath);
         m_downloadPath.clear();
+    }
+    if (!m_stagingDir.isEmpty()) {
+        QDir(m_stagingDir).removeRecursively();
+        m_stagingDir.clear();
     }
 }
 
@@ -449,6 +746,153 @@ void UpdateManager::startAssetDownload(const ReleaseInfo& info, const QString& t
         }
         m_downloadPath.clear();
         emit installReadyToRestart(targetPortableExe);
+    });
+}
+
+void UpdateManager::downloadAndInstallDirectory(const ReleaseInfo& info,
+                                                const QString& currentExePath,
+                                                const QStringList& relaunchArgs) {
+    if (isBusy()) return;
+    if (!isTrustedHttpsUrl(info.zipAssetUrl) || currentExePath.isEmpty()) {
+        emit installFailed(T("Update package URL is unavailable.", "Ссылка на пакет обновления недоступна.", "Download-URL für das Update nicht verfügbar."));
+        return;
+    }
+    m_cancelled = false;
+    if (info.checksumsUrl.isEmpty()) {
+        startDirectoryDownload(info, currentExePath, relaunchArgs, {});
+        return;
+    }
+    emit statusText(T("Fetching checksums...", "Загрузка контрольных сумм…", "Prüfsummen werden geladen..."));
+    QNetworkReply* reply = m_nam->get(makeRequest(QUrl(info.checksumsUrl), QStringLiteral("text/plain"), info.version));
+    m_activeReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, info, currentExePath, relaunchArgs] {
+        if (m_activeReply == reply) m_activeReply.clear();
+        const auto err = reply->error();
+        const QString errStr = reply->errorString();
+        const QByteArray data = reply->readAll();
+        reply->deleteLater();
+        if (m_cancelled) return;
+        if (err != QNetworkReply::NoError) {
+            emit installFailed(T("Failed to download SHA256SUMS.txt: ", "Не удалось загрузить SHA256SUMS.txt: ", "SHA256SUMS.txt konnte nicht geladen werden: ") + errStr);
+            return;
+        }
+        const QString expected = parseSha256ForAsset(data, info.zipAssetName);
+        if (expected.isEmpty()) {
+            emit installFailed(T("Checksum entry for the update package was not found.", "Контрольная сумма для пакета обновления не найдена.", "Prüfsumme für das Update-Paket wurde nicht gefunden."));
+            return;
+        }
+        startDirectoryDownload(info, currentExePath, relaunchArgs, expected);
+    });
+}
+
+void UpdateManager::startDirectoryDownload(const ReleaseInfo& info,
+                                           const QString& currentExePath,
+                                           const QStringList& relaunchArgs,
+                                           const QString& expectedSha256) {
+    cleanupDownload();
+    const QString tempRoot = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    m_stagingDir = QDir(tempRoot).filePath(QStringLiteral("openamk-update-%1").arg(QCoreApplication::applicationPid()));
+    QDir(m_stagingDir).removeRecursively();
+    if (!QDir().mkpath(m_stagingDir)) {
+        m_stagingDir.clear();
+        emit installFailed(T("Cannot create temporary update directory.", "Не удалось создать временную папку обновления.", "Temporärer Update-Ordner konnte nicht erstellt werden."));
+        return;
+    }
+
+    m_downloadPath = QDir(m_stagingDir).filePath(info.zipAssetName.isEmpty() ? QStringLiteral("OpenAMK-update.zip") : info.zipAssetName);
+    m_downloadFile = new QFile(m_downloadPath, this);
+    if (!m_downloadFile->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        const QString err = m_downloadFile->errorString();
+        cleanupDownload();
+        emit installFailed(T("Cannot write update file: ", "Не удалось создать файл обновления: ", "Update-Datei kann nicht geschrieben werden: ") + err);
+        return;
+    }
+
+    emit statusText(T("Downloading update...", "Загрузка обновления…", "Update wird heruntergeladen..."));
+    QNetworkRequest req = makeRequest(QUrl(info.zipAssetUrl), QStringLiteral("application/octet-stream"), info.version);
+    req.setTransferTimeout(180000);
+    QNetworkReply* reply = m_nam->get(req);
+    m_activeReply = reply;
+
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply] {
+        if (!m_downloadFile || !m_downloadFile->isOpen()) return;
+        const QByteArray chunk = reply->readAll();
+        if (!chunk.isEmpty() && m_downloadFile->write(chunk) != chunk.size()) {
+            reply->abort();
+        }
+    });
+    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 rec, qint64 tot) {
+        emit downloadProgress(rec, tot);
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, currentExePath, relaunchArgs, expectedSha256] {
+        if (m_activeReply == reply) m_activeReply.clear();
+        const auto err = reply->error();
+        const QString errStr = reply->errorString();
+        if (m_downloadFile && m_downloadFile->isOpen()) {
+            const QByteArray tail = reply->readAll();
+            if (!tail.isEmpty()) m_downloadFile->write(tail);
+            m_downloadFile->flush();
+            m_downloadFile->close();
+        }
+        reply->deleteLater();
+        if (m_cancelled) {
+            cleanupDownload();
+            return;
+        }
+        if (err != QNetworkReply::NoError) {
+            cleanupDownload();
+            emit installFailed(T("Download failed: ", "Ошибка загрузки: ", "Download fehlgeschlagen: ") + errStr);
+            return;
+        }
+
+        const QString zipPath = m_downloadPath;
+        if (m_downloadFile) {
+            m_downloadFile->deleteLater();
+            m_downloadFile = nullptr;
+        }
+
+        emit statusText(T("Verifying update...", "Проверка целостности…", "Update wird überprüft..."));
+        if (!expectedSha256.isEmpty()) {
+            QString hashErr;
+            const QString actual = computeFileSha256(zipPath, &hashErr);
+            if (actual.isEmpty() || actual.compare(expectedSha256, Qt::CaseInsensitive) != 0) {
+                cleanupDownload();
+                emit installFailed(T("Checksum verification failed.", "Проверка контрольной суммы SHA-256 не пройдена.", "SHA-256-Prüfsummenprüfung fehlgeschlagen."));
+                return;
+            }
+        }
+
+        emit statusText(T("Extracting update...", "Распаковка обновления…", "Update wird entpackt..."));
+        const QString extractedDir = QDir(m_stagingDir).filePath(QStringLiteral("extracted"));
+        QString extractErr;
+        if (!extractZipArchive(zipPath, extractedDir, &extractErr)) {
+            cleanupDownload();
+            emit installFailed(extractErr);
+            return;
+        }
+        QFile::remove(zipPath);
+        m_downloadPath.clear();
+
+        QString scriptPath;
+        QString installDir;
+        QString stageErr;
+        if (!stageDirectoryUpdateScript(extractedDir, currentExePath, QCoreApplication::applicationPid(),
+                                        relaunchArgs, &scriptPath, &installDir, &stageErr)) {
+            cleanupDownload();
+            emit installFailed(stageErr);
+            return;
+        }
+
+        QString launchErr;
+        if (!launchBatchScript(scriptPath, installDir, &launchErr)) {
+            cleanupDownload();
+            emit installFailed(launchErr);
+            return;
+        }
+
+        // Script now owns m_stagingDir and will clean it up after copying.
+        m_stagingDir.clear();
+        emit updateScriptLaunched();
     });
 }
 

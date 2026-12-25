@@ -47,6 +47,15 @@ std::wstring utf8ToWide(const std::string& s) {
     return out;
 }
 
+std::string wideToUtf8(const std::wstring& s) {
+    if (s.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
 bool isSafeRelPath(const std::string& rel) {
     if (rel.empty() || rel.size() > 512) return false;
     if (rel.front() == '/' || rel.front() == '\\' || rel.find(':') != std::string::npos) return false;
@@ -234,6 +243,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int nShowCmd) {
     if (!ready || !fs::exists(targetExe, ec)) {
         showError(L"Failed to unpack OpenAMK runtime files. Check disk space and permissions.");
         return 2;
+    }
+
+    // Record launcher path so self-updates still work if the user pins bin\OpenAMK.exe directly.
+    {
+        const std::string selfUtf8 = wideToUtf8(selfPath.wstring());
+        if (!selfUtf8.empty()) {
+            std::ofstream m1(runtimeDir / L".launcher", std::ios::binary | std::ios::trunc);
+            if (m1) m1.write(selfUtf8.data(), static_cast<std::streamsize>(selfUtf8.size()));
+            std::ofstream m2(getBaseCacheDir() / L"launcher.path", std::ios::binary | std::ios::trunc);
+            if (m2) m2.write(selfUtf8.data(), static_cast<std::streamsize>(selfUtf8.size()));
+        }
     }
 
     const std::wstring forwardArgs = extractForwardArgs();

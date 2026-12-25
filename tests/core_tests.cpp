@@ -1041,6 +1041,7 @@ int main(int argc, char** argv) {
             "body": "Bug fixes",
             "assets": [
                 {"name": "OpenAMK-Windows-x64.exe", "size": 123456, "browser_download_url": "https://github.com/warfik/Open_AMK/releases/download/v1.2.3/OpenAMK-Windows-x64.exe"},
+                {"name": "OpenAMK-Windows-x64.zip", "size": 654321, "browser_download_url": "https://github.com/warfik/Open_AMK/releases/download/v1.2.3/OpenAMK-Windows-x64.zip"},
                 {"name": "SHA256SUMS.txt", "size": 512, "browser_download_url": "https://github.com/warfik/Open_AMK/releases/download/v1.2.3/SHA256SUMS.txt"}
             ]
         })";
@@ -1050,6 +1051,9 @@ int main(int argc, char** argv) {
             CHECK(parsed->version == "1.2.3");
             CHECK(parsed->assetName == "OpenAMK-Windows-x64.exe");
             CHECK(parsed->assetUrl.startsWith("https://"));
+            CHECK(parsed->zipAssetName == "OpenAMK-Windows-x64.zip");
+            CHECK(parsed->zipAssetUrl.endsWith("OpenAMK-Windows-x64.zip"));
+            CHECK(parsed->zipAssetSize == 654321);
             CHECK(parsed->checksumsUrl.endsWith("SHA256SUMS.txt"));
             CHECK(parsed->assetSize == 123456);
         }
@@ -1086,6 +1090,34 @@ int main(int argc, char** argv) {
         CHECK(applyPortableUpdate(oldExe, newExe, &swapErr));
         CHECK(computeFileSha256(oldExe) == newHash);
         CHECK(QFileInfo::exists(oldExe + ".old"));
+
+        // Directory update script staging (bin/ layout)
+        const QString stageRoot = tmp.path() + "/stage-dir-test";
+        const QString extDir = stageRoot + "/extracted";
+        const QString pkgBin = extDir + "/OpenAMK-1.4.4-win64/bin";
+        CHECK(QDir().mkpath(pkgBin));
+        {
+            QFile fe(pkgBin + "/OpenAMK.exe");
+            CHECK(fe.open(QIODevice::WriteOnly));
+            fe.write("MZ");
+        }
+        const QString fakeInstallBin = tmp.path() + "/install-app/bin";
+        CHECK(QDir().mkpath(fakeInstallBin));
+        QString scriptPath;
+        QString installDir;
+        QString stageErr;
+        CHECK(stageDirectoryUpdateScript(extDir, fakeInstallBin + "/OpenAMK.exe", 12345, {"demo.oamk"},
+                                         &scriptPath, &installDir, &stageErr));
+        CHECK(QFileInfo::exists(scriptPath));
+        CHECK(QDir(installDir).dirName() == "install-app");
+        {
+            QFile sf(scriptPath);
+            CHECK(sf.open(QIODevice::ReadOnly));
+            const QString content = QString::fromUtf8(sf.readAll());
+            CHECK(content.contains("12345"));
+            CHECK(content.contains("robocopy"));
+            CHECK(content.contains("demo.oamk"));
+        }
     }
     // Clean-room high-priority actions: HttpGet (dry-run), interactive dialogs, PlayRandomScript, and record::expand
     {
