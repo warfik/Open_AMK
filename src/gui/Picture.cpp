@@ -35,6 +35,8 @@
 #include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <algorithm>
+#include <cmath>
 #include <utility>
 #if defined(Q_OS_WIN)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -79,6 +81,70 @@ QPoint physicalScreenOrigin(QScreen* display) {
 #endif
 }
 } // namespace
+
+QRect physicalToLogicalRect(const QRect& physicalRect) {
+    if (!physicalRect.isValid() || physicalRect.isEmpty()) return physicalRect;
+#if defined(Q_OS_MACOS)
+    return physicalRect;
+#elif defined(Q_OS_WIN)
+    QScreen* scr = nullptr;
+    QPoint physOrig;
+    bool foundMon = false;
+    const POINT pt{physicalRect.center().x(), physicalRect.center().y()};
+    if (HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)) {
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi)) {
+            const QString devName = QString::fromWCharArray(mi.szDevice);
+            for (QScreen* s : QGuiApplication::screens()) {
+                if (s->name().compare(devName, Qt::CaseInsensitive) == 0) {
+                    scr = s;
+                    physOrig = QPoint(mi.rcMonitor.left, mi.rcMonitor.top);
+                    foundMon = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!scr) scr = QGuiApplication::primaryScreen();
+    if (!scr) return physicalRect;
+    if (!foundMon) physOrig = physicalScreenOrigin(scr);
+    const double dpr = scr->devicePixelRatio();
+    if (dpr <= 1.01) return physicalRect;
+    const QPoint rel = physicalRect.topLeft() - physOrig;
+    return QRect(
+        scr->geometry().x() + int(std::lround(rel.x() / dpr)),
+        scr->geometry().y() + int(std::lround(rel.y() / dpr)),
+        std::max(4, int(std::lround(physicalRect.width() / dpr))),
+        std::max(4, int(std::lround(physicalRect.height() / dpr))));
+#else
+    QScreen* scr = nullptr;
+    QPoint physOrig;
+    for (QScreen* s : QGuiApplication::screens()) {
+        const double d = s->devicePixelRatio();
+        const QPoint orig = physicalScreenOrigin(s);
+        const QRect pr(orig, QSize(qRound(s->geometry().width() * d), qRound(s->geometry().height() * d)));
+        if (pr.contains(physicalRect.center())) {
+            scr = s;
+            physOrig = orig;
+            break;
+        }
+    }
+    if (!scr) {
+        scr = QGuiApplication::primaryScreen();
+        if (scr) physOrig = physicalScreenOrigin(scr);
+    }
+    if (!scr) return physicalRect;
+    const double dpr = scr->devicePixelRatio();
+    if (dpr <= 1.01) return physicalRect;
+    const QPoint rel = physicalRect.topLeft() - physOrig;
+    return QRect(
+        scr->geometry().x() + int(std::lround(rel.x() / dpr)),
+        scr->geometry().y() + int(std::lround(rel.y() / dpr)),
+        std::max(4, int(std::lround(physicalRect.width() / dpr))),
+        std::max(4, int(std::lround(physicalRect.height() / dpr))));
+#endif
+}
 void showSmartClickHelp(QWidget* parent) {
     QDialog guide(parent);
     guide.setWindowTitle(T("Smart Click help","Как настроить умный клик","Hilfe zu Smart-Klick"));
@@ -449,9 +515,10 @@ struct PictureEditor::Impl {
     QPushButton* color = button(L("dlg.search_pic.pick_color"));
     QColor key;
     QSpinBox *similarity, *timeout, *tolerance, *x, *y, *width, *height, *offsetX, *offsetY, *matchIdx;
-    QCheckBox *neverTimeout, *alpha, *transparent, *multiscale, *moveCursor, *region, *click, *twice;
+    QCheckBox *neverTimeout, *disappear, *alpha, *transparent, *multiscale, *moveCursor, *region, *click, *twice;
     QComboBox* mouse = new QComboBox;
     QComboBox* missing = new QComboBox;
+    QComboBox* windowCombo = new QComboBox;
     QLineEdit *varX, *varY, *varCount, *varAngle;
     QCheckBox *rotation, *circular, *markerCircular, *moveOnly, *follow, *onlyMoving;
     QSpinBox *radius, *markerScore, *duration, *interval, *jump, *motion;
@@ -606,7 +673,9 @@ struct PictureEditor::Impl {
         neverTimeout=check("neverTimeout",T("Never time out","Ждать до совпадения","Ohne Zeitlimit"));
         timeout->setDisabled(neverTimeout->isChecked());
         connect(neverTimeout,&QCheckBox::toggled,timeout,&QWidget::setDisabled);
+        disappear = check("disappear", T("Wait until picture disappears", "Ждать исчезновения картинки", "Warten bis Bild verschwindet"));
         mainTab->addRow(neverTimeout);
+        mainTab->addRow(disappear);
         mainTab->addRow(rotation);
         mainTab->addRow(circular);
         mainTab->addRow(moveCursor);
@@ -627,6 +696,34 @@ struct PictureEditor::Impl {
         colorRow->addWidget(tolerance);
         advTab->addRow(alpha);
         advTab->addRow(colorRow);
+
+        windowCombo->setObjectName("windowTitle");
+        windowCombo->setEditable(true);
+        windowCombo->setMinimumContentsLength(14);
+        windowCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        auto populateWindows = [this] {
+            const QString cur = windowCombo->currentText();
+            windowCombo->clear();
+            windowCombo->addItem(QString());
+            if (platform.windows) {
+                QStringList titles;
+                for (const auto& w : platform.windows->listWindows()) {
+                    if (w.visible && !w.title.trimmed().isEmpty()) titles << w.title;
+                }
+                titles.removeDuplicates();
+                windowCombo->addItems(titles);
+            }
+            windowCombo->setCurrentText(cur);
+        };
+        windowCombo->setCurrentText(params.value("windowTitle").toString());
+        populateWindows();
+        auto* refreshWin = button(T("Refresh", "Обновить", "Aktualisieren"));
+        connect(refreshWin, &QPushButton::clicked, ui, populateWindows);
+        auto* winRow = new QHBoxLayout;
+        winRow->setSpacing(4);
+        winRow->addWidget(windowCombo, 1);
+        winRow->addWidget(refreshWin);
+        advTab->addRow(T("Window ROI:", "Окно поиска:", "Suchfenster:"), winRow);
 
         region = new QCheckBox(T("Limit area", "Область поиска", "Suchbereich"));
         auto* select = button(T("Select…", "Выделить…", "Wählen…"));
@@ -742,9 +839,12 @@ struct PictureEditor::Impl {
         targets->addRow(trackingHint);
         trackingHint->setVisible(!condition);
         const auto controls=[this] {
-            const bool clicking=click->isChecked();
-            const bool tracking=follow->isChecked();
+            const bool gone = disappear->isChecked();
+            const bool clicking=!gone && click->isChecked();
+            const bool tracking=!gone && follow->isChecked();
             const bool moving=onlyMoving->isChecked();
+            click->setDisabled(gone);
+            follow->setDisabled(gone);
             radius->setEnabled(mode->currentIndex()>0);
             markerScore->setEnabled(mode->currentIndex()>0);
             markerCircular->setEnabled(mode->currentIndex()>0 || !marker.isNull());
@@ -753,15 +853,15 @@ struct PictureEditor::Impl {
             jump->setEnabled(tracking || moving);
             motion->setMaximum(jump->value());
             motion->setEnabled(moving);
-            moveOnly->setEnabled(!condition);
+            moveOnly->setEnabled(!condition && !gone);
             mouse->setEnabled(clicking);
             twice->setEnabled(clicking);
-            preview->showClickTarget=clicking || tracking || moveOnly->isChecked();
+            preview->showClickTarget=clicking || tracking || (!gone && moveOnly->isChecked());
             offsetX->setEnabled(preview->showClickTarget);
             offsetY->setEnabled(preview->showClickTarget);
             preview->update();
         };
-        for (auto* box:{click,moveOnly,follow,onlyMoving}) connect(box,&QCheckBox::toggled,ui,controls);
+        for (auto* box:{click,moveOnly,follow,onlyMoving,disappear}) connect(box,&QCheckBox::toggled,ui,controls);
         connect(mode,&QComboBox::currentIndexChanged,ui,controls);
         connect(jump,&QSpinBox::valueChanged,ui,controls);
         connect(pickMarker,&QPushButton::clicked,ui,[this]{ start(Task::Marker); });
@@ -948,7 +1048,9 @@ struct PictureEditor::Impl {
 
     QVariantMap settings() const {
         return {
-            {"neverTimeout",neverTimeout->isChecked()},{"variants",variants},{"similarity",similarity->value()}, {"timeoutMs",timeout->value()},
+            {"neverTimeout",neverTimeout->isChecked()},{"disappear",disappear->isChecked()},
+            {"windowTitle",windowCombo->currentText().trimmed()},
+            {"variants",variants},{"similarity",similarity->value()}, {"timeoutMs",timeout->value()},
             {"moveCursorTopLeft",moveCursor->isChecked()}, {"multiScaleHiDpi",multiscale->isChecked()},
             {"rotation360",rotation->isChecked()}, {"circularMask",circular->isChecked()},
             {"useAlphaMask",alpha->isChecked()},
@@ -983,7 +1085,23 @@ struct PictureEditor::Impl {
                 const auto query = TargetQuery::fromParams(settings());
                 const auto full = platform.screen->virtualScreenGeometry();
                 const auto roi = query.primary.roi;
-                const auto area = roi.isEmpty() ? full : roi.intersected(full);
+                QRect area = roi.isEmpty() ? full : roi.intersected(full);
+                const QString winTitle = windowCombo->currentText().trimmed();
+                if (!winTitle.isEmpty() && platform.windows) {
+                    const uint64_t hwnd = platform.windows->findWindowByTitle(winTitle);
+                    QRect winGeom;
+                    if (hwnd != 0) {
+                        for (const auto& w : platform.windows->listWindows()) {
+                            if (w.handle == hwnd) { winGeom = w.geometry; break; }
+                        }
+                    }
+                    if (!winGeom.isEmpty()) {
+                        const QRect clipped = winGeom.intersected(full);
+                        area = roi.isEmpty() ? clipped : roi.translated(winGeom.topLeft()).intersected(clipped);
+                    } else {
+                        area = {};
+                    }
+                }
                 if (area.isEmpty()) { hidden.reset(); failed(); return; }
                 QImage previous;
                 if (query.onlyMoving) previous = platform.screen->capture(area);

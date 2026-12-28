@@ -1,6 +1,7 @@
 #include "gui/MainWindow.hpp"
 #include "gui/Icons.hpp"
 #include "core/Localization.hpp"
+#include "core/Tools.hpp"
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QTranslator>
@@ -18,10 +19,11 @@ int main(int argc, char** argv) {
     args.addVersionOption();
     args.addOption({"lang", "Interface language (system, en, ru, de, fr, es, it, hi, ja, zh)", "language"});
     args.addOption({"screenshot", "Render main window to PNG and exit", "png"});
+    args.addOption({"minimized", "Start minimized (or in system tray if enabled)"});
     args.addPositionalArgument("file", "Open a script without executing it", "[file.oamk]");
     args.process(app);
     using namespace openamk;
-    applyTheme();
+    applyTheme(AppSettingsStore::load().theme);
     auto& local = Localization::instance();
     if (args.isSet("lang")) local.applyCliOverride(args.value("lang"));
     auto* ui = new QTranslator(&app);
@@ -39,7 +41,11 @@ int main(int argc, char** argv) {
     translate();
     MainWindow editor(args.positionalArguments().value(0),args.isSet("screenshot"));
     if (editor.property("renderError").toBool()) return 2;
-    editor.show();
+    if (args.isSet("minimized") && !args.isSet("screenshot")) {
+        editor.startMinimized();
+    } else {
+        editor.show();
+    }
     if (args.isSet("screenshot")) {
         QTimer::singleShot(120, &editor, [&] {
             app.exit(editor.grab().save(args.value("screenshot"), "PNG") ? 0 : 3);

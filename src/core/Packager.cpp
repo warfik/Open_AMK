@@ -29,16 +29,24 @@ constexpr quint64 maxCompressedSize = maxBundleSize + 1024 * 1024;
 
 QByteArray serializeBundle(const Script& script, const PlayOptions& options) {
     QJsonObject optsObj;
+    optsObj.insert(QStringLiteral("repeatMode"), options.repeatMode);
     optsObj.insert(QStringLiteral("repeatCount"), options.repeatCount);
     optsObj.insert(QStringLiteral("repeatMinutes"), options.repeatMinutes);
     optsObj.insert(QStringLiteral("repeatSeconds"), options.repeatSeconds);
+    optsObj.insert(QStringLiteral("repeatTimeValue"), options.repeatTimeValue);
+    optsObj.insert(QStringLiteral("repeatTimeUnit"), options.repeatTimeUnit);
     optsObj.insert(QStringLiteral("speedPercent"), options.speedPercent);
     optsObj.insert(QStringLiteral("backgroundMode"), options.backgroundMode);
     optsObj.insert(QStringLiteral("stopOnError"), options.stopOnError);
+    optsObj.insert(QStringLiteral("returnFocus"), options.returnFocus);
+    optsObj.insert(QStringLiteral("shutdownAfter"), options.shutdownAfter);
     optsObj.insert(QStringLiteral("moveCursorTopLeftOnSearch"), options.moveCursorTopLeftOnSearch);
     optsObj.insert(QStringLiteral("showStatusWindow"), options.showStatusWindow);
     optsObj.insert(QStringLiteral("logExecution"), options.logExecution);
     optsObj.insert(QStringLiteral("defaultDelayMs"), options.defaultDelayMs);
+    optsObj.insert(QStringLiteral("humanizeMouse"), options.humanizeMouse);
+    optsObj.insert(QStringLiteral("clickJitterPx"), options.clickJitterPx);
+    optsObj.insert(QStringLiteral("delayJitterPercent"), options.delayJitterPercent);
 
     QJsonObject bundle;
     bundle.insert(QStringLiteral("script"), QString::fromUtf8(ScriptIO::serializeToJson(script)));
@@ -58,16 +66,24 @@ bool deserializeBundle(const QByteArray& raw, PackagedPayload& out, QString* err
         return false;
     }
     const QJsonObject optsObj = bundle.value(QStringLiteral("options")).toObject();
+    out.playOptions.repeatMode = optsObj.value(QStringLiteral("repeatMode")).toInt(0);
     out.playOptions.repeatCount = optsObj.value(QStringLiteral("repeatCount")).toInt(1);
     out.playOptions.repeatMinutes = optsObj.value(QStringLiteral("repeatMinutes")).toInt(0);
     out.playOptions.repeatSeconds = optsObj.value(QStringLiteral("repeatSeconds")).toInt(0);
+    out.playOptions.repeatTimeValue = optsObj.value(QStringLiteral("repeatTimeValue")).toInt(1);
+    out.playOptions.repeatTimeUnit = optsObj.value(QStringLiteral("repeatTimeUnit")).toInt(1);
     out.playOptions.speedPercent = optsObj.value(QStringLiteral("speedPercent")).toInt(100);
     out.playOptions.backgroundMode = optsObj.value(QStringLiteral("backgroundMode")).toBool(false);
     out.playOptions.stopOnError = optsObj.value(QStringLiteral("stopOnError")).toBool(true);
+    out.playOptions.returnFocus = optsObj.value(QStringLiteral("returnFocus")).toBool(true);
+    out.playOptions.shutdownAfter = optsObj.value(QStringLiteral("shutdownAfter")).toBool(false);
     out.playOptions.moveCursorTopLeftOnSearch = optsObj.value(QStringLiteral("moveCursorTopLeftOnSearch")).toBool(true);
     out.playOptions.showStatusWindow = optsObj.value(QStringLiteral("showStatusWindow")).toBool(true);
     out.playOptions.logExecution = optsObj.value(QStringLiteral("logExecution")).toBool(true);
     out.playOptions.defaultDelayMs = optsObj.value(QStringLiteral("defaultDelayMs")).toInt(out.playOptions.defaultDelayMs);
+    out.playOptions.humanizeMouse = optsObj.value(QStringLiteral("humanizeMouse")).toBool(false);
+    out.playOptions.clickJitterPx = optsObj.value(QStringLiteral("clickJitterPx")).toInt(0);
+    out.playOptions.delayJitterPercent = optsObj.value(QStringLiteral("delayJitterPercent")).toInt(0);
     return true;
 }
 

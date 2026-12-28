@@ -1,4 +1,5 @@
 #include "gui/MainWindow.hpp"
+#include "gui/DebugOverlay.hpp"
 #include "gui/Dialogs.hpp"
 #include "gui/Icons.hpp"
 #include "gui/Picture.hpp"
@@ -26,17 +27,19 @@ QVector<Group> categories() {
             A::MouseMoveRelative, A::MouseDrag, A::MouseMoveRandom, A::MouseMoveSmooth, A::GetCursorPos}},
         {L("cat.keyboard"), Icon::Keys, {A::KeyPress, A::TypeText, A::KeyDown, A::KeyUp, A::PasteText}},
         {T("Image / Smart Click", "Картинка / Умный клик", "Bild / Smart-Klick"), Icon::Eye,
-            {A::SearchPicture, A::IfPictureExists, A::SearchPixelColor, A::GetPixelColor, A::IfPixelColor,
-             A::SaveScreenshot}},
+            {A::SearchPicture, A::IfPictureExists, A::ReadScreenText, A::IfTextOnScreen, A::ClickText,
+             A::SearchPixelColor, A::GetPixelColor, A::IfPixelColor, A::SaveScreenshot}},
         {T("Windows", "Окна", "Fenster"), Icon::Window, {A::SwitchToWindow, A::WaitForWindow, A::CloseWindow,
-            A::MinimizeWindow, A::MaximizeWindow, A::MoveResizeWindow, A::IfWindowExists}},
+            A::MinimizeWindow, A::MaximizeWindow, A::MoveResizeWindow, A::IfWindowExists,
+            A::ClickUiElement, A::GetUiElementText, A::WaitUiElement}},
         {T("Files & CSV", "Файлы и CSV", "Dateien & CSV"), Icon::Folder, {A::OpenFileOrProgram, A::OpenWebsite,
             A::CopyFile, A::DeleteFile, A::IfFileExists, A::WriteFile, A::ReadFileToVar, A::FindFiles,
             A::CsvReadCell, A::CsvWriteCell}},
         {T("Conditions (If / Else)", "Условия (If / Else)", "Bedingungen (If / Else)"), Icon::Condition,
             {A::IfVariableEquals, A::IfVariableNotEquals, A::IfVariableGreater, A::IfVariableLess,
-             A::IfStringContains, A::IfFileExists, A::IfWindowExists, A::IfPictureExists, A::IfPixelColor, A::Else, A::EndIf,
-             A::Switch, A::Case, A::Default, A::EndSwitch}},
+             A::IfStringContains, A::IfFileExists, A::IfWindowExists, A::IfPictureExists, A::IfTextOnScreen, A::IfPixelColor,
+             A::Else, A::EndIf, A::Switch, A::Case, A::Default, A::EndSwitch,
+             A::Try, A::Catch, A::EndTry}},
         {T("Variables & Math (XY)", "Переменные и формулы (XY)", "Variablen & Formeln (XY)"), Icon::Variable,
             {A::SetVariable, A::EvalExpression, A::AddVariable, A::SubVariable, A::MulVariable, A::DivVariable,
              A::RandomNumber, A::RemoveVariable, A::ArrayGet, A::ArraySet}},
@@ -47,7 +50,8 @@ QVector<Group> categories() {
              A::StringLength, A::StringRegexMatch, A::ArraySplit, A::ArrayJoin, A::JsonGet, A::JsonSet}},
         {T("Script", "Сценарий", "Skript"), Icon::Script,
             {A::Delay, A::Comment, A::MessageBox, A::Beep, A::SetClipboard, A::GetClipboard,
-             A::RunCommand, A::CallScript, A::GetScriptArgument, A::ExitScript, A::StopScript, A::PlayRecord}}
+             A::RunCommand, A::HttpRequest, A::SendNotification, A::CallScript, A::GetScriptArgument,
+             A::ExitScript, A::StopScript, A::PlayRecord}}
     };
 }
 
@@ -102,9 +106,11 @@ MainWindow::MainWindow(const QString& path, bool renderOnly)
     setMinimumSize(640, 370);
     const bool wideLang = (options.language == Language::De || options.language == Language::Fr ||
                            options.language == Language::Es || options.language == Language::It);
-    resize(QSize(wideLang ? 800 : 720, 396).boundedTo(screen()->availableGeometry().size() - QSize(40, 76)));
+    resize(QSize(wideLang ? 800 : 720, 420).boundedTo(screen()->availableGeometry().size() - QSize(40, 76)));
     history.clear(script);
     saved = ScriptIO::serializeToJson(script);
+    tabs = {TabDocument{script, history, filename, saved, dirty, collapsed, -1}};
+    activeTab = 0;
     buildUi();
     if (renderOnly) {
         setAttribute(Qt::WA_DontShowOnScreen);
@@ -116,6 +122,7 @@ MainWindow::MainWindow(const QString& path, bool renderOnly)
         }
         return;
     }
+    setupTray();
     setupPlayback();
     setupUpdater();
     if (!path.isEmpty()) load(path);
@@ -126,6 +133,7 @@ MainWindow::MainWindow(const QString& path, bool renderOnly)
 MainWindow::~MainWindow() {
     recordCountdownTimer.stop();
     scheduler.stop();
+    triggers.stop();
     native.hotkeys->unregisterAll();
     native.hotkeys->setCallback({});
     recording = false;
@@ -135,19 +143,25 @@ MainWindow::~MainWindow() {
 
 void MainWindow::buildUi() {
     const bool rebuilding = bar != nullptr;
-    bool test = false, useCount = false, useTime = false, errors = true, bg = false, focus = true, poweroff = false;
-    int times = 10, mins = 1, unitIdx = 1, rate = 100, row = -1;
-    QString logs, vars;
+    bool test = false, useCount = false, useTime = false, errors = true, bg = false, focus = true, poweroff = false, human = false, watchOnly = false;
+    int times = 10, mins = 1, unitIdx = 1, rate = 100, row = -1, cJitter = 0, dJitter = 0;
+    QString logs;
     if (rebuilding) {
+        saveCurrentTabState();
         test = dry->isChecked(); useCount = countMode->isChecked(); useTime = timeMode->isChecked();
         times = count->value(); mins = minutes->value(); unitIdx = timeUnit ? timeUnit->currentIndex() : 1;
         rate = speed->value(); row = table->currentRow();
         errors = stopOnError->isChecked(); bg = background->isChecked(); focus = returnFocus->isChecked();
         poweroff = shutdownAfter && shutdownAfter->isChecked();
-        logs = log->toPlainText(); vars = variables->toPlainText();
+        human = humanizeMouse && humanizeMouse->isChecked();
+        cJitter = clickJitter ? clickJitter->value() : 0;
+        dJitter = delayJitter ? delayJitter->value() : 0;
+        watchOnly = watchOnlyCheck && watchOnlyCheck->isChecked();
+        logs = log->toPlainText();
         delete takeCentralWidget();
         removeToolBar(bar); delete bar;
-        recBtn = nullptr; smartBtn = nullptr;
+        recBtn = nullptr; smartBtn = nullptr; newTabBtn = nullptr; tabBar = nullptr;
+        varTable = nullptr; watchOnlyCheck = nullptr;
         smartAction = nullptr;
         stopRemainLabel = nullptr; stopRemainAction = nullptr;
         auto menus = menuBar()->findChildren<QMenu*>(QString(), Qt::FindDirectChildrenOnly);
@@ -187,6 +201,8 @@ void MainWindow::buildUi() {
     };
 
     add(file, L("file.new"), [this] { if (canReplace()) resetDocument({}, {}); }, QKeySequence::New);
+    add(file, T("New Tab", "Новая вкладка", "Neuer Tab"), [this] { newTab(); }, QKeySequence("Ctrl+T"));
+    add(file, T("Close Tab", "Закрыть вкладку", "Tab schließen"), [this] { closeTab(activeTab); }, QKeySequence("Ctrl+W"));
     button(add(file, L("file.open"), [this] {
         const auto path = QFileDialog::getOpenFileName(this, L("file.open"), {}, fileFilter);
         if (!path.isEmpty()) load(path);
@@ -236,8 +252,10 @@ void MainWindow::buildUi() {
     add(file, L("file.exit"), [this] { close(); }, QKeySequence::Quit);
 
     auto restore = [this](Script snapshot) {
-        // A Save As can change the name without adding an editing operation.
+        // A Save As or Play Options change does not push onto the step undo stack.
         snapshot.name = script.name;
+        snapshot.hasPlayOptions = script.hasPlayOptions;
+        snapshot.playOptions = script.playOptions;
         script = std::move(snapshot);
         dirty = ScriptIO::serializeToJson(script) != saved;
         refresh(qMin(table->currentRow(), int(script.actions.size()) - 1));
@@ -269,11 +287,19 @@ void MainWindow::buildUi() {
     auto* bp = only(L("edit.toggle_breakpoint"), [flip] { flip(true); }, QKeySequence("F9"));
     expandRecord = add(change, T("Expand record to steps", "Развернуть запись в шаги", "Aufnahme in Schritte umwandeln"),
                        [this] { expandSelectedRecord(); });
-    context = {update, expandRecord, cut, cp, pasteAction, up, down, enable, bp, del};
+    auto* runFromHere = only(T("Run from selected step", "Запустить с этого шага", "Ab diesem Schritt starten"),
+                             [this] {
+                                 const auto rows = selected();
+                                 if (!rows.isEmpty()) start(false, {}, rows.first());
+                             }, QKeySequence("Shift+F5"));
+    auto* runSelOnly = only(T("Run selected steps only", "Выполнить только выделенные", "Nur markierte Schritte ausführen"),
+                            [this] { runSelectedSteps(); }, QKeySequence("Ctrl+Shift+F5"));
+    context = {update, runFromHere, runSelOnly, expandRecord, cut, cp, pasteAction, up, down, enable, bp, del};
     change->addSeparator();
     add(change, L("edit.select_all"), [this] { table->selectAll(); }, QKeySequence::SelectAll);
     add(change, L("edit.find"), [this] { find(false); }, QKeySequence::Find);
     add(change, T("Find next", "Найти далее", "Weitersuchen"), [this] { find(true); }, QKeySequence("F3"));
+    add(change, T("Replace…", "Заменить…", "Ersetzen…"), [this] { findReplace(); }, QKeySequence("Ctrl+H"));
     add(change, L("edit.batch_delays"), [this] { batchDelay(); });
     add(change, T("Batch Enable / Disable / Delete…", "Пакетное вкл./выкл./удаление…", "Stapel: Aktivieren / Deaktivieren / Löschen…"), [this] { batchSteps(); });
     add(change, T("Quick Input…", "Быстрый ввод команды…", "Schnelleingabe…"), [this] { quickInput(); }, QKeySequence("Ctrl+K"));
@@ -364,7 +390,9 @@ void MainWindow::buildUi() {
     playAction = add(tools, L("tools.run"), [this] { start(); }, QKeySequence("F5"));
     stopRemainLabel = new QLabel;
     stopRemainLabel->setObjectName("stopRemainLabel");
-    stopRemainLabel->setStyleSheet("QLabel#stopRemainLabel{color:#142538;font-weight:600;padding:0 6px;}");
+    stopRemainLabel->setStyleSheet(isDarkThemeActive()
+        ? "QLabel#stopRemainLabel{color:#e6edf7;font-weight:600;padding:0 6px;}"
+        : "QLabel#stopRemainLabel{color:#142538;font-weight:600;padding:0 6px;}");
     stopRemainAction = bar->addWidget(stopRemainLabel);
     stopRemainAction->setVisible(false);
     button(playAction, Icon::Play, L("tb.play"))->setObjectName("play");
@@ -421,6 +449,16 @@ void MainWindow::buildUi() {
         auto tasks = scheduler.tasks();
         if (editTasks(this, tasks)) { scheduler.setTasks(tasks); AppSettingsStore::saveScheduledTasks(scheduler.tasks()); }
     });
+    add(tools, T("Event Triggers…", "Триггеры событий…", "Ereignisauslöser…"), [this] {
+        auto list = triggers.triggers();
+        if (editEventTriggers(this, list)) {
+            triggers.setTriggers(list);
+            AppSettingsStore::saveEventTriggers(triggers.triggers());
+        }
+    });
+    add(tools, T("Secrets Manager…", "Хранилище секретов…", "Geheimnisverwaltung…"), [this] {
+        editSecrets(this);
+    });
     add(tools, L("tools.mouse_clicker"), [this] { tool(true); });
     add(tools, L("tools.key_presser"), [this] { tool(false); });
     add(tools, L("tools.rename_var"), [this] { rename(); });
@@ -470,14 +508,29 @@ void MainWindow::buildUi() {
         d.exec();
     });
     add(tools, L("tools.debug_run"), [this] { start(true); }, QKeySequence("Ctrl+F5"));
+    tools->addAction(runFromHere);
+    tools->addAction(runSelOnly);
     tools->addSeparator();
     add(tools, L("tools.options"), [this] {
         native.hotkeys->unregisterAll();
+        const UiTheme prevTheme = options.theme;
+        const bool prevAutoStart = options.autoStart;
         if (editOptions(this, options)) {
             AppSettingsStore::save(options);
-            if (recAction) recAction->setShortcut(QKeySequence::fromString(options.hotkeys.recordToggle, QKeySequence::PortableText));
-            if (smartAction) smartAction->setShortcut(QKeySequence::fromString(options.hotkeys.cutPicture, QKeySequence::PortableText));
-            refresh(table->currentRow());
+            if (options.autoStart != prevAutoStart) {
+                QString asErr;
+                if (!AppSettingsStore::setAutoStart(options.autoStart, &asErr) && !asErr.isEmpty()) {
+                    showError(asErr);
+                }
+            }
+            if (options.theme != prevTheme) {
+                applyTheme(options.theme);
+                QTimer::singleShot(0, this, [this] { if (!busy()) buildUi(); });
+            } else {
+                if (recAction) recAction->setShortcut(QKeySequence::fromString(options.hotkeys.recordToggle, QKeySequence::PortableText));
+                if (smartAction) smartAction->setShortcut(QKeySequence::fromString(options.hotkeys.cutPicture, QKeySequence::PortableText));
+                refresh(table->currentRow());
+            }
         }
         bindShortcuts();
         syncState();
@@ -678,15 +731,59 @@ void MainWindow::buildUi() {
     right->setSpacing(0);
     body->addLayout(right, 1);
 
-    table = new QTableWidget(0, 3);
+    auto* tabStrip = new QHBoxLayout;
+    tabStrip->setContentsMargins(2, 2, 2, 0);
+    tabStrip->setSpacing(2);
+    tabBar = new QTabBar;
+    tabBar->setObjectName("scriptTabs");
+    tabBar->setTabsClosable(true);
+    tabBar->setExpanding(false);
+    tabBar->setDocumentMode(true);
+    tabBar->setElideMode(Qt::ElideRight);
+    newTabBtn = new QToolButton;
+    newTabBtn->setObjectName("newTabBtn");
+    newTabBtn->setText(QStringLiteral("+"));
+    newTabBtn->setToolTip(T("New Tab (Ctrl+T)", "Новая вкладка (Ctrl+T)", "Neuer Tab (Ctrl+T)"));
+    newTabBtn->setFixedSize(22, 22);
+    tabStrip->addWidget(tabBar, 1);
+    tabStrip->addWidget(newTabBtn);
+    right->addLayout(tabStrip);
+    connect(tabBar, &QTabBar::currentChanged, this, [this](int idx) {
+        if (!busy() && idx >= 0 && idx < tabs.size() && idx != activeTab) {
+            saveCurrentTabState();
+            loadTabState(idx);
+        }
+    });
+    connect(tabBar, &QTabBar::tabCloseRequested, this, [this](int idx) {
+        if (!busy()) closeTab(idx);
+    });
+    connect(newTabBtn, &QToolButton::clicked, this, [this] { if (!busy()) newTab(); });
+
+    auto* stepsTbl = new StepsTableWidget(0, 3);
+    stepsTbl->setDragEnabled(true);
+    stepsTbl->setAcceptDrops(true);
+    stepsTbl->setDropIndicatorShown(true);
+    stepsTbl->setDragDropMode(QAbstractItemView::InternalMove);
+    stepsTbl->setDefaultDropAction(Qt::MoveAction);
+    stepsTbl->onRowsMoved = [this](const QList<int>& rows, int insertBefore) {
+        if (!busy()) moveRowsTo(rows, insertBefore);
+    };
+    table = stepsTbl;
     table->setObjectName("steps");
     {
         // Keep StepDelegate's right-margin selection fill aligned with QTableView#steps QSS.
         QPalette tp = table->palette();
-        tp.setColor(QPalette::Active, QPalette::Highlight, QColor("#cfe2ff"));
-        tp.setColor(QPalette::Active, QPalette::HighlightedText, QColor("#0f2e66"));
-        tp.setColor(QPalette::Inactive, QPalette::Highlight, QColor("#dbe8fa"));
-        tp.setColor(QPalette::Inactive, QPalette::HighlightedText, QColor("#17283d"));
+        if (isDarkThemeActive()) {
+            tp.setColor(QPalette::Active, QPalette::Highlight, QColor("#2a4878"));
+            tp.setColor(QPalette::Active, QPalette::HighlightedText, QColor("#ffffff"));
+            tp.setColor(QPalette::Inactive, QPalette::Highlight, QColor("#263754"));
+            tp.setColor(QPalette::Inactive, QPalette::HighlightedText, QColor("#e6edf7"));
+        } else {
+            tp.setColor(QPalette::Active, QPalette::Highlight, QColor("#cfe2ff"));
+            tp.setColor(QPalette::Active, QPalette::HighlightedText, QColor("#0f2e66"));
+            tp.setColor(QPalette::Inactive, QPalette::Highlight, QColor("#dbe8fa"));
+            tp.setColor(QPalette::Inactive, QPalette::HighlightedText, QColor("#17283d"));
+        }
         table->setPalette(tp);
     }
     auto* outlineDelegate=new StepDelegate(table);
@@ -762,16 +859,93 @@ void MainWindow::buildUi() {
     });
 
     details = new QTabWidget;
-    details->setMaximumHeight(125);
+    details->setMaximumHeight(165);
     log = new QPlainTextEdit;
-    variables = new QPlainTextEdit;
-    for (auto* p : {log, variables}) { p->setReadOnly(true); p->setMaximumBlockCount(3000); }
+    log->setReadOnly(true);
+    log->setMaximumBlockCount(3000);
     log->setPlainText(logs);
-    variables->setPlainText(vars);
+
+    auto* varsPanel = new QWidget;
+    auto* varsLayout = new QVBoxLayout(varsPanel);
+    varsLayout->setContentsMargins(2, 2, 2, 2);
+    varsLayout->setSpacing(2);
+    auto* varsBar = new QHBoxLayout;
+    varsBar->setContentsMargins(2, 0, 2, 0);
+    watchOnlyCheck = new QCheckBox(T("Watch only", "Только Watch", "Nur Watch"));
+    watchOnlyCheck->setChecked(watchOnly);
+    auto* addWatchBtn = new QPushButton(T("+ Watch / Set", "+ Watch / Задать", "+ Watch / Setzen"));
+    addWatchBtn->setAutoDefault(false);
+    varsBar->addWidget(watchOnlyCheck);
+    varsBar->addStretch();
+    varsBar->addWidget(addWatchBtn);
+    varsLayout->addLayout(varsBar);
+
+    varTable = new QTableWidget(0, 3);
+    varTable->setObjectName("varTable");
+    varTable->setHorizontalHeaderLabels({QStringLiteral("★"), T("Variable", "Переменная", "Variable"), T("Value", "Значение", "Wert")});
+    varTable->verticalHeader()->hide();
+    varTable->verticalHeader()->setDefaultSectionSize(19);
+    varTable->horizontalHeader()->resizeSection(0, 28);
+    varTable->horizontalHeader()->resizeSection(1, 150);
+    varTable->horizontalHeader()->setStretchLastSection(true);
+    varTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    varTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    varsLayout->addWidget(varTable, 1);
+
+    connect(watchOnlyCheck, &QCheckBox::toggled, this, [this] {
+        refreshVariablesTable(lastVars, lastArrays);
+    });
+    connect(varTable, &QTableWidget::cellClicked, this, [this](int r, int c) {
+        if (c != 0 || r < 0 || r >= varTable->rowCount()) return;
+        const QString vName = varTable->item(r, 1) ? varTable->item(r, 1)->data(Qt::UserRole).toString() : QString();
+        if (vName.isEmpty()) return;
+        if (!watchVars.remove(vName)) watchVars.insert(vName);
+        refreshVariablesTable(lastVars, lastArrays);
+    });
+    connect(varTable, &QTableWidget::cellDoubleClicked, this, [this](int r, int c) {
+        if (c != 2 || r < 0 || r >= varTable->rowCount()) return;
+        const auto st = engine.state();
+        if (st != EngineState::Paused && st != EngineState::Stepping) return;
+        const QString vName = varTable->item(r, 1) ? varTable->item(r, 1)->data(Qt::UserRole).toString() : QString();
+        if (vName.isEmpty()) return;
+        bool ok = false;
+        const QString next = QInputDialog::getText(
+            this, T("Edit Variable", "Изменить переменную", "Variable bearbeiten"),
+            QStringLiteral("%1 =").arg(vName), QLineEdit::Normal, lastVars.value(vName), &ok);
+        if (ok) engine.setVariable(vName, next);
+    });
+    connect(addWatchBtn, &QPushButton::clicked, this, [this] {
+        QDialog d(this);
+        d.setWindowTitle(T("Watch / Set Variable", "Watch / Задать переменную", "Variable beobachten / setzen"));
+        auto* f = new QFormLayout(&d);
+        auto* nEdit = new QLineEdit;
+        auto* vEdit = new QLineEdit;
+        const bool canEditNow = (engine.state() == EngineState::Paused || engine.state() == EngineState::Stepping);
+        vEdit->setEnabled(canEditNow);
+        vEdit->setPlaceholderText(canEditNow ? T("Optional new value", "Новое значение (опц.)", "Optionaler Wert")
+                                             : T("Pause debugger to edit value", "Поставьте паузу для изменения", "Für Änderung pausieren"));
+        f->addRow(T("Variable", "Переменная", "Variable"), nEdit);
+        f->addRow(T("Value", "Значение", "Wert"), vEdit);
+        auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        f->addRow(btns);
+        connect(btns, &QDialogButtonBox::accepted, &d, &QDialog::accept);
+        connect(btns, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+        if (d.exec() != QDialog::Accepted) return;
+        const QString vName = nEdit->text().trimmed();
+        if (vName.isEmpty()) return;
+        watchVars.insert(vName);
+        if (canEditNow && !vEdit->text().isEmpty()) {
+            engine.setVariable(vName, vEdit->text());
+        } else {
+            refreshVariablesTable(lastVars, lastArrays);
+        }
+    });
+
     details->addTab(log, L("tbl.log"));
-    details->addTab(variables, L("tbl.vars"));
+    details->addTab(varsPanel, L("tbl.vars"));
     details->hide();
     right->addWidget(details);
+    refreshVariablesTable(lastVars, lastArrays);
 
     // Slim original-style Play Options header bar + compact body
     auto* optHeader = new QFrame;
@@ -791,12 +965,17 @@ void MainWindow::buildUi() {
     auto* viewLog = new QToolButton;
     viewLog->setObjectName("foldBtn");
     viewLog->setText(T("View Execution Log", "Журнал выполнения", "Ausführungsprotokoll"));
-    viewLog->setStyleSheet(
-        "QToolButton { background:transparent; border:1px solid transparent; padding:0px 3px;"
-        " font-weight:normal; text-decoration:underline; color:#184587; }"
-        "QToolButton:hover { background:#dce8f8; border-color:#9db9e2; color:#0f2e66; }"
-        "QToolButton:pressed { background:#c7dcf8; border-color:#7aa2d8; color:#0d2340; }"
-        "QToolButton:disabled { color:#4d5f75; }");
+    viewLog->setStyleSheet(isDarkThemeActive()
+        ? "QToolButton { background:transparent; border:1px solid transparent; padding:0px 3px;"
+          " font-weight:normal; text-decoration:underline; color:#60a5fa; }"
+          "QToolButton:hover { background:#27344a; border-color:#4b648f; color:#bfdbfe; }"
+          "QToolButton:pressed { background:#314568; border-color:#60a5fa; color:#ffffff; }"
+          "QToolButton:disabled { color:#7f8ea6; }"
+        : "QToolButton { background:transparent; border:1px solid transparent; padding:0px 3px;"
+          " font-weight:normal; text-decoration:underline; color:#184587; }"
+          "QToolButton:hover { background:#dce8f8; border-color:#9db9e2; color:#0f2e66; }"
+          "QToolButton:pressed { background:#c7dcf8; border-color:#7aa2d8; color:#0d2340; }"
+          "QToolButton:disabled { color:#4d5f75; }");
     connect(viewLog, &QToolButton::clicked, this, [this] { details->setVisible(details->isHidden()); });
     right->addWidget(optHeader);
 
@@ -818,6 +997,7 @@ void MainWindow::buildUi() {
     grid->setVerticalSpacing(3);
     lower->addWidget(playPanel);
 
+    QScopedValueRollback playOptGuard(syncingPlayOptions, true);
     once = new QRadioButton(T("Repeat once", "Один раз", "Einmal"));
     countMode = new QRadioButton(T("Repeat", "Повторить", "Wiederholen"));
     timeMode = new QRadioButton(T("Repeat for", "В течение", "Dauer"));
@@ -884,7 +1064,29 @@ void MainWindow::buildUi() {
     auto* extra = new QWidget(footer);
     auto* moreLayout=new QVBoxLayout(extra);
     moreLayout->setContentsMargins(2,2,2,2);
+    moreLayout->setSpacing(3);
     moreLayout->addLayout(speedRow);
+
+    humanizeMouse = new QCheckBox(T("Human-like mouse (Bezier)", "Плавная мышь (Безье)", "Menschliche Maus (Bézier)"));
+    humanizeMouse->setChecked(human);
+    clickJitter = spin(0, 50, cJitter, "px");
+    clickJitter->setPrefix(QStringLiteral("±"));
+    clickJitter->setMaximumWidth(74);
+    delayJitter = spin(0, 80, dJitter, "%");
+    delayJitter->setPrefix(QStringLiteral("±"));
+    delayJitter->setMaximumWidth(74);
+    auto* humanRow = new QHBoxLayout;
+    humanRow->setContentsMargins(0, 0, 0, 0);
+    humanRow->setSpacing(6);
+    humanRow->addWidget(humanizeMouse);
+    humanRow->addSpacing(6);
+    humanRow->addWidget(new QLabel(T("Click jitter:", "Разброс клика:", "Klick-Streuung:")));
+    humanRow->addWidget(clickJitter);
+    humanRow->addSpacing(6);
+    humanRow->addWidget(new QLabel(T("Delay jitter:", "Разброс пауз:", "Pausen-Streuung:")));
+    humanRow->addWidget(delayJitter);
+    humanRow->addStretch();
+    moreLayout->addLayout(humanRow);
 
     stopOnError = new QCheckBox(L("playopt.stop_error"));
     stopOnError->setChecked(errors);
@@ -921,6 +1123,18 @@ void MainWindow::buildUi() {
     });
     grid->setColumnStretch(3, 1);
 
+    // Sync Play Options edits back into the script so .oamk saves repeat/time/humanize settings
+    for (auto* rb : {once, countMode, timeMode}) {
+        connect(rb, &QRadioButton::toggled, this, [this](bool checked) { if (checked) syncPlayOptionsToScript(); });
+    }
+    for (auto* sp : {count, minutes, speed, clickJitter, delayJitter}) {
+        connect(sp, &QSpinBox::valueChanged, this, [this] { syncPlayOptionsToScript(); });
+    }
+    connect(timeUnit, &QComboBox::currentIndexChanged, this, [this] { syncPlayOptionsToScript(); });
+    for (auto* cb : {background, stopOnError, returnFocus, shutdownAfter, humanizeMouse}) {
+        connect(cb, &QCheckBox::toggled, this, [this] { syncPlayOptionsToScript(); });
+    }
+
     if (!rebuilding) {
         stats = new QLabel;
         status = new QLabel;
@@ -930,6 +1144,7 @@ void MainWindow::buildUi() {
     }
     statusBar()->hide();
     status->setText(L("app.ready"));
+    updateTabBar();
     refresh(row);
 }
 

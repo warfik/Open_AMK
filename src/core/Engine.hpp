@@ -43,6 +43,13 @@ struct LoopFrame {
     qint64 startedMs = 0;
 };
 
+struct TryFrame {
+    int tryIndex = 0;
+    int catchIndex = -1;
+    int endIndex = 0;
+    int loopDepth = 0;
+};
+
 struct ExecutionResult {
     bool success = true;
     int stepsExecuted = 0;
@@ -73,7 +80,8 @@ public:
     ExecutionResult executeSync(const Script& script, const PlayOptions& options = PlayOptions{});
 
     // Interactive step-by-step control (used by GUI debugger and live execution)
-    void prepare(const Script& script, const PlayOptions& options = PlayOptions{}, bool debugMode = false);
+    void prepare(const Script& script, const PlayOptions& options = PlayOptions{},
+                 bool debugMode = false, int startIndex = 0);
     // Execute a single instruction. Manual step bypasses a paused breakpoint.
     // stepInto=true steps line-by-line into CallScript sub-scripts during debug mode.
     // While busy, a nested event may stop or pause the engine but cannot replace the script.
@@ -110,6 +118,8 @@ signals:
     void variablesChanged(const QMap<QString, QString>& vars);
     void breakpointHit(int index);
     void stateChanged(openamk::EngineState newState);
+    void visualHighlight(const QRect& rect, const QString& label);
+    void notificationRequested(const QString& title, const QString& message);
 
 private:
     void setState(EngineState st);
@@ -132,6 +142,14 @@ private:
     bool executeSearchPicture(const Action& act, bool clickIfFound, bool& outFound, QString& outDetail);
     bool executeSearchPixelColor(const Action& act, QString& outDetail);
     bool executePlayRecord(const Action& act, QString& outDetail);
+    bool executeOcrAction(const Action& act, bool& outCondResult, QString& outDetail);
+    bool executeUiAutomationAction(const Action& act, QString& outDetail);
+    bool executeHttpRequest(const Action& act, QString& outDetail);
+    bool executeSendNotification(const Action& act, QString& outDetail);
+    bool moveMouseHumanized(QPoint target, int durationMs = 0);
+    QPoint applyClickJitter(QPoint pt, const QRect& clampRect = {}) const;
+    QRect resolveCaptureBounds(const Action& act, QString* errorOut = nullptr) const;
+    bool tryCatchFailure(const QString& errText);
     double toDoubleOrZero(const QString& val) const;
     void emitLog(const QString& msg);
 
@@ -154,6 +172,7 @@ private:
 
     EngineState m_state = EngineState::Idle;
     int m_pc = 0;
+    int m_startPc = 0;
     int m_iteration = 0;
     int m_stepsExecuted = 0;
     QString m_lastError;
@@ -171,8 +190,12 @@ private:
     QHash<int, int> m_switchEnd; // Switch and each branch marker to EndSwitch
     QHash<int, int> m_forToEndFor;
     QHash<int, int> m_endForToFor;
+    QHash<int, int> m_tryToCatch;
+    QHash<int, int> m_tryToEndTry;
+    QHash<int, int> m_catchToEndTry;
     QHash<QString, int> m_labels;
     QVector<LoopFrame> m_loopStack;
+    QVector<TryFrame> m_tryStack;
     QVector<int> m_parentLoop;
     int m_breakpointPc = -1;
     bool m_busy = false;

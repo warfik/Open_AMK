@@ -19,6 +19,12 @@
 namespace openamk {
 using FormDispatch=std::function<QVariantMap(const QString&,const QString&,const QVariantMap&,const QString&)>;
 
+enum class UiTheme {
+    Light = 0,
+    Dark = 1,
+    System = 2
+};
+
 // ----------------------------------------------------------------------------
 // Localization
 // ----------------------------------------------------------------------------
@@ -271,6 +277,19 @@ enum class ActionType {
     StringRegexMatch,
     FindFiles,
 
+    // v1.5.0 Error Handling, OCR, UI Automation, HTTP & Notifications
+    Try,
+    Catch,
+    EndTry,
+    ReadScreenText,
+    IfTextOnScreen,
+    ClickText,
+    ClickUiElement,
+    GetUiElementText,
+    WaitUiElement,
+    HttpRequest,
+    SendNotification,
+
 #define AMK_ACTION(id, schema) id,
 #include "core/DataActions.inc"
 #undef AMK_ACTION
@@ -280,7 +299,8 @@ enum class ActionType {
 
 inline bool isIfAction(ActionType t) {
     return (t >= ActionType::IfVariableEquals && t <= ActionType::IfPictureExists) ||
-           t == ActionType::IfStringContains || t == ActionType::IfPixelColor;
+           t == ActionType::IfStringContains || t == ActionType::IfPixelColor ||
+           t == ActionType::IfTextOnScreen;
 }
 
 inline bool isLoopOpenAction(ActionType t) {
@@ -288,12 +308,17 @@ inline bool isLoopOpenAction(ActionType t) {
 }
 
 inline bool isBlockOpenAction(ActionType t) {
-    return isIfAction(t) || isLoopOpenAction(t) || t == ActionType::Switch;
+    return isIfAction(t) || isLoopOpenAction(t) || t == ActionType::Switch ||
+           t == ActionType::Try;
 }
 
 inline bool isBlockCloseAction(ActionType t) {
     return t == ActionType::EndIf || t == ActionType::EndFor || t == ActionType::EndWhile ||
-           t == ActionType::EndSwitch;
+           t == ActionType::EndSwitch || t == ActionType::EndTry;
+}
+
+inline bool isTryBranch(ActionType t) {
+    return t == ActionType::Catch;
 }
 
 inline bool isSwitchBranch(ActionType t) {
@@ -310,11 +335,37 @@ struct Action {
     bool enabled = true;
     bool breakpoint = false;
     int delayMs = 1000;
+    int retryCount = 0;
+    int retryDelayMs = 500;
     QString comment;
     QVariantMap params;
     QVector<RecordedEvent> recordedEvents;
 
     QString formatDescription() const;
+};
+
+// ----------------------------------------------------------------------------
+// Options, Playback, Hotkeys, Scheduling, Utilities
+// ----------------------------------------------------------------------------
+struct PlayOptions {
+    int repeatMode = 0;               // 0 = once, 1 = count, 2 = time
+    int repeatCount = 1;              // 0 = infinite
+    int repeatMinutes = 0;            // 0 = no time limit
+    int repeatSeconds = 0;            // 0 = use repeatMinutes; >0 = exact duration in seconds
+    int repeatTimeValue = 1;          // UI spinbox value (1..99999)
+    int repeatTimeUnit = 1;           // 0 = sec, 1 = min, 2 = hr
+    int speedPercent = 100;           // 10 .. 1000
+    bool backgroundMode = false;
+    bool stopOnError = true;
+    bool returnFocus = true;
+    bool shutdownAfter = false;
+    bool moveCursorTopLeftOnSearch = true;
+    bool showStatusWindow = true;
+    bool logExecution = true;
+    int defaultDelayMs = 1000;
+    bool humanizeMouse = false;
+    int clickJitterPx = 0;            // 0 .. 50
+    int delayJitterPercent = 0;       // 0 .. 80
 };
 
 struct Script {
@@ -323,28 +374,16 @@ struct Script {
     QVector<Action> actions;
     // Key: imageId (e.g. "img_1"), Value: PNG-encoded bytes
     QMap<QString, QByteArray> embeddedImages;
+    bool hasPlayOptions = false;
+    PlayOptions playOptions;
 
     void clear() {
         name = QStringLiteral("Untitled");
         actions.clear();
         embeddedImages.clear();
+        hasPlayOptions = false;
+        playOptions = PlayOptions{};
     }
-};
-
-// ----------------------------------------------------------------------------
-// Options, Playback, Hotkeys, Scheduling, Utilities
-// ----------------------------------------------------------------------------
-struct PlayOptions {
-    int repeatCount = 1;              // 0 = infinite
-    int repeatMinutes = 0;            // 0 = no time limit
-    int repeatSeconds = 0;            // 0 = use repeatMinutes; >0 = exact duration in seconds
-    int speedPercent = 100;           // 10 .. 1000
-    bool backgroundMode = false;
-    bool stopOnError = true;
-    bool moveCursorTopLeftOnSearch = true;
-    bool showStatusWindow = true;
-    bool logExecution = true;
-    int defaultDelayMs = 1000;
 };
 
 struct RecordOptions {
@@ -375,11 +414,28 @@ struct AppOptions {
     int defaultDelayMs = 1000;
     bool autoLoadLastFile = false;
     bool checkUpdatesOnStartup = true;
+    UiTheme theme = UiTheme::Light;
+    bool minimizeToTray = false;
+    bool autoStart = false;
+    bool showVisualOverlay = false;
     QString lastFilePath;
     Language language = Language::En;
     QStringList recentFiles;
     HotkeyOptions hotkeys;
     RecordOptions record;
+};
+
+struct EventTrigger {
+    QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QString name;
+    QString kind = QStringLiteral("window"); // "window", "file", "clipboard", "idle"
+    QString target;
+    int idleSeconds = 60;
+    int cooldownSec = 5;
+    bool useRegex = false;
+    QString scriptPath;
+    bool enabled = true;
+    QDateTime lastRun;
 };
 
 struct HotkeyBinding {

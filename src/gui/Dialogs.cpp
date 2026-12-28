@@ -4,7 +4,9 @@
 #include "core/Localization.hpp"
 #include "core/ScriptIO.hpp"
 #include "core/Tools.hpp"
+#include "core/UiAutomation.hpp"
 #include "gui/RecordEditor.hpp"
+#include <QCursor>
 
 #include <QColorDialog>
 #include <QGroupBox>
@@ -129,6 +131,17 @@ QString actionLabel(ActionType type) {
     case A::CsvReadCell: return T("Read CSV/table cell", "Прочитать ячейку CSV", "CSV-Zelle lesen");
     case A::CsvWriteCell: return T("Write CSV/table cell", "Записать ячейку CSV", "CSV-Zelle schreiben");
     case A::CallScript: return T("Call sub-script", "Вызвать подпрограмму (.oamk)", "Unterskript aufrufen");
+    case A::Try: return T("Try (error block)", "Try (перехват ошибок)", "Try (Fehlerblock)");
+    case A::Catch: return T("Catch error", "Catch (обработка ошибки)", "Catch (Fehlerbehandlung)");
+    case A::EndTry: return T("End try", "Конец блока Try", "Ende Try");
+    case A::ReadScreenText: return T("Read screen text (OCR)", "Прочитать текст с экрана (OCR)", "Bildschirmtext lesen (OCR)");
+    case A::IfTextOnScreen: return T("If text on screen (OCR)", "Если текст на экране (OCR)", "Wenn Text auf Bildschirm (OCR)");
+    case A::ClickText: return T("Click text on screen (OCR)", "Кликнуть по тексту (OCR)", "Text auf Bildschirm klicken (OCR)");
+    case A::ClickUiElement: return T("Click UI element", "Кликнуть по элементу UI", "UI-Element klicken");
+    case A::GetUiElementText: return T("Get UI element text", "Получить текст элемента UI", "UI-Element-Text lesen");
+    case A::WaitUiElement: return T("Wait for UI element", "Ожидать элемент UI", "Auf UI-Element warten");
+    case A::HttpRequest: return T("HTTP request", "HTTP-запрос", "HTTP-Anfrage");
+    case A::SendNotification: return T("Send notification", "Отправить уведомление", "Benachrichtigung senden");
     case A::PlayRecord: return L("dlg.record.title");
     }
     return actionTypeToString(type);
@@ -213,7 +226,7 @@ class ActionEditor final : public QDialog {
         form->addRow(label, combo);
     }
 
-    void windowField(bool background = false) {
+    void windowField(bool background = false, bool includeChildPath = true) {
         QStringList titles;
         if (platform.windows) {
             for (const auto& win : platform.windows->listWindows()) {
@@ -241,13 +254,17 @@ class ActionEditor final : public QDialog {
         auto* target=new QHBoxLayout;
         target->addWidget(combo,1);
         target->addWidget(refresh);
-        form->addRow(background?T("Background window","Фоновое окно","Hintergrundfenster")
-            :T("Window title","Заголовок окна","Fenstertitel"),target);
+        const QString rowLabel = background
+            ? (includeChildPath
+                ? T("Background window","Фоновое окно","Hintergrundfenster")
+                : T("Target window (optional)","Целевое окно (опционально)","Zielfenster (optional)"))
+            : T("Window title","Заголовок окна","Fenstertitel");
+        form->addRow(rowLabel,target);
         if(!background){
             check("exactTitle",T("Exact title (wildcards * and ? are allowed)","Точный заголовок (можно использовать * и ?)","Genauer Titel (Platzhalter * und ?)"));
         }
 #ifdef Q_OS_WIN
-        if(background){
+        if(background && includeChildPath){
             auto* child=field("childPath");
             child->setPlaceholderText(T("Optional, e.g. #101/Edit","Необязательно, например #101/Edit","Optional, z. B. #101/Edit"));
             form->addRow(T("Child class or #ID","Дочерний класс или #ID","Kindklasse oder #ID"),child);
@@ -1117,9 +1134,176 @@ void ActionEditor::parameters() {
         form->addRow(T("Script argument","Аргумент сценария","Skriptargument"),field("argument"));
         form->addRow(T("Return variable (optional)","Результат (необязательно)","Rückgabevariable (optional)"),field("var"));
         break;
+    case A::Catch:
+        variable("lastError");
+        break;
+    case A::ReadScreenText:
+    case A::IfTextOnScreen:
+    case A::ClickText: {
+        if (type == A::ReadScreenText) {
+            variable("ocrText");
+        } else {
+            form->addRow(T("Text to find", "Искомый текст", "Gesuchter Text"), field("search", {}, Input::Required));
+            if (type == A::IfTextOnScreen) {
+                check("useRegex", T("Regular expression (Regex)", "Регулярное выражение (Regex)", "Regulärer Ausdruck"));
+                form->addRow(T("Save full text to var (optional)", "Сохранить текст в переменную (опц.)", "Volltext in Variable (optional)"), field("var"));
+            }
+            check("caseSensitive", T("Case-sensitive", "Учитывать регистр", "Groß-/Kleinschreibung"));
+        }
+        auto* langEdit = field("language");
+        langEdit->setPlaceholderText(T("Auto (e.g. en-US, ru-RU, eng)", "Авто (напр. en-US, ru-RU, eng)", "Auto (z. B. de-DE, en-US)"));
+        form->addRow(T("OCR language", "Язык OCR", "OCR-Sprache"), langEdit);
+        windowField(true, false);
+        auto* roiBox = new QHBoxLayout;
+        for (const char* k : {"roiX", "roiY", "roiW", "roiH"}) {
+            auto* sp = spin(draft.params.value(QString::fromLatin1(k), 0).toInt(), 0, 100000);
+            sp->setPrefix(QString::fromLatin1(k).mid(3) + QLatin1Char(':'));
+            draft.params[QString::fromLatin1(k)] = sp->value();
+            connect(sp, &QSpinBox::valueChanged, this, [this, k](int v) { draft.params[QString::fromLatin1(k)] = v; });
+            roiBox->addWidget(sp);
+        }
+        form->addRow(T("Region (0 = full)", "Область (0 = вся)", "Bereich (0 = voll)"), roiBox);
+        if (type == A::ClickText) {
+            mouseButton();
+            check("doubleClick", T("Double-click", "Двойной", "Doppelt"));
+            auto* offRow = new QHBoxLayout;
+            for (const char* k : {"offsetX", "offsetY"}) {
+                auto* sp = spin(draft.params.value(QString::fromLatin1(k), 0).toInt(), -5000, 5000);
+                sp->setPrefix(QString::fromLatin1(k).mid(6) + QLatin1Char(':'));
+                draft.params[QString::fromLatin1(k)] = sp->value();
+                connect(sp, &QSpinBox::valueChanged, this, [this, k](int v) { draft.params[QString::fromLatin1(k)] = v; });
+                offRow->addWidget(sp);
+            }
+            form->addRow(T("Click offset:", "Смещение клика:", "Klickversatz:"), offRow);
+            auto* tout = spin(draft.params.value("timeoutMs", 3000).toInt(), 0, 86400000);
+            tout->setSuffix(" ms");
+            draft.params["timeoutMs"] = tout->value();
+            connect(tout, &QSpinBox::valueChanged, this, [this](int v) { draft.params["timeoutMs"] = v; });
+            form->addRow(L("dlg.search_pic.timeout"), tout);
+            check("neverTimeout", T("Never time out", "Ждать до совпадения", "Ohne Zeitlimit"));
+            auto* miss = new QComboBox;
+            miss->addItem(T("Report error / Stop", "Остановить с ошибкой", "Fehler melden"), "stop");
+            miss->addItem(T("Continue", "Продолжить", "Fortsetzen"), "continue");
+            miss->setCurrentIndex(draft.params.value("onNotFound", "stop").toString() == "continue" ? 1 : 0);
+            draft.params["onNotFound"] = miss->currentData();
+            connect(miss, &QComboBox::currentIndexChanged, this, [this, miss] { draft.params["onNotFound"] = miss->currentData(); });
+            form->addRow(L("dlg.search_pic.on_not_found"), miss);
+            auto* vars = new QHBoxLayout;
+            vars->addWidget(field("varX"));
+            vars->addWidget(field("varY"));
+            form->addRow(L("dlg.search_pic.save_vars"), vars);
+        }
+        break;
+    }
+    case A::ClickUiElement:
+    case A::GetUiElementText:
+    case A::WaitUiElement: {
+        windowField(true, false);
+        auto* nameEdit = field("name", {});
+        auto* idEdit = field("automationId", {});
+        form->addRow(T("Element name", "Имя элемента", "Elementname"), nameEdit);
+        form->addRow(T("Automation ID", "Automation ID", "Automation-ID"), idEdit);
+        choices(T("Control type", "Тип элемента", "Steuerelementtyp"), "controlType",
+                {QString(), "Button", "Edit", "Text", "CheckBox", "RadioButton", "ComboBox",
+                 "ListItem", "MenuItem", "TabItem", "Hyperlink", "Window", "Document", "TreeItem"},
+                QString(), true);
+        auto* pickBtn = push(T("Pick UI Element (3s)…", "Выбрать элемент на экране (3с)…", "UI-Element erfassen (3s)…"));
+        form->addRow(pickBtn);
+        connect(pickBtn, &QPushButton::clicked, this, [this, pickBtn, nameEdit, idEdit] {
+            pickBtn->setEnabled(false);
+            pickBtn->setText(T("Hover target UI element…", "Наведите курсор на элемент UI…", "Maus auf UI-Element bewegen…"));
+            QTimer::singleShot(3000, pickBtn, [this, pickBtn, nameEdit, idEdit] {
+                QString err;
+                const UiElementInfo info = UiAutomation::inspectAtCursor(&err);
+                pickBtn->setText(T("Pick UI Element (3s)…", "Выбрать элемент на экране (3с)…", "UI-Element erfassen (3s)…"));
+                pickBtn->setEnabled(true);
+                if (!info.valid) {
+                    if (!err.isEmpty()) QMessageBox::warning(this, windowTitle(), err);
+                    return;
+                }
+                if (!info.windowTitle.isEmpty()) {
+                    if (auto* wField = findChild<QLineEdit*>("windowTitle")) wField->setText(info.windowTitle);
+                }
+                nameEdit->setText(info.name);
+                idEdit->setText(info.automationId);
+                if (auto* ctField = findChild<QLineEdit*>("controlType")) ctField->setText(info.controlType);
+            });
+        });
+        if (type == A::GetUiElementText) {
+            variable("uiText");
+        } else if (type == A::ClickUiElement) {
+            check("useMouseClick", T("Click with mouse instead of UI Invoke", "Кликать мышью вместо UI Invoke", "Per Maus klicken statt UI Invoke"));
+            mouseButton();
+            check("doubleClick", T("Double-click", "Двойной", "Doppelt"));
+        } else if (type == A::WaitUiElement) {
+            check("disappear", T("Wait until element disappears", "Ждать исчезновения элемента", "Warten bis Element verschwindet"));
+            check("neverTimeout", T("Never time out", "Ждать до совпадения", "Ohne Zeitlimit"));
+        }
+        auto* tout = spin(draft.params.value("timeoutMs", type == A::WaitUiElement ? 5000 : 3000).toInt(), 0, 86400000);
+        tout->setSuffix(" ms");
+        draft.params["timeoutMs"] = tout->value();
+        connect(tout, &QSpinBox::valueChanged, this, [this](int v) { draft.params["timeoutMs"] = v; });
+        form->addRow(L("dlg.search_pic.timeout"), tout);
+        break;
+    }
+    case A::HttpRequest: {
+        auto* methodBox = new QComboBox;
+        methodBox->addItems({"GET", "POST", "PUT", "DELETE", "PATCH"});
+        const QString curMethod = draft.params.value("method", "GET").toString().toUpper();
+        const int mIdx = methodBox->findText(curMethod);
+        methodBox->setCurrentIndex(mIdx >= 0 ? mIdx : 0);
+        draft.params["method"] = methodBox->currentText();
+        connect(methodBox, &QComboBox::currentTextChanged, this, [this](const QString& m) { draft.params["method"] = m; });
+        form->addRow(T("Method", "Метод", "Methode"), methodBox);
+        form->addRow("URL", field("url", "https://", Input::Required));
+        auto* hdrs = new QPlainTextEdit(draft.params.value("headers").toString());
+        hdrs->setPlaceholderText(QStringLiteral("Authorization: Bearer ${SECRET:api_token}\nAccept: application/json"));
+        hdrs->setMaximumHeight(72);
+        connect(hdrs, &QPlainTextEdit::textChanged, this, [this, hdrs] { draft.params["headers"] = hdrs->toPlainText(); });
+        form->addRow(T("Headers (Key: Value or JSON)", "Заголовки (Ключ: Значение или JSON)", "Header (Schlüssel: Wert oder JSON)"), hdrs);
+        auto* bodyEdit = new QPlainTextEdit(draft.params.value("body").toString());
+        bodyEdit->setMaximumHeight(88);
+        connect(bodyEdit, &QPlainTextEdit::textChanged, this, [this, bodyEdit] { draft.params["body"] = bodyEdit->toPlainText(); });
+        form->addRow(T("Request body", "Тело запроса", "Anfragetext"), bodyEdit);
+        form->addRow("Content-Type", field("contentType", {}));
+        form->addRow(L("dlg.search_pic.timeout"), field("timeoutMs", "15000", Input::Integer));
+        variable("httpBody");
+        auto* statusField = field("statusVar", "httpStatus");
+        statusField->setValidator(new QRegularExpressionValidator(QRegularExpression("[A-Za-z0-9_]*"), statusField));
+        form->addRow(T("Status code variable", "Переменная кода ответа", "Statuscode-Variable"), statusField);
+        check("ignoreHttpStatus", T("Do not fail on HTTP 4xx/5xx", "Не останавливать при HTTP 4xx/5xx", "Bei HTTP 4xx/5xx nicht abbrechen"));
+        break;
+    }
+    case A::SendNotification: {
+        auto* chBox = new QComboBox;
+        chBox->addItem(T("System tray toast", "Системное уведомление", "Systembenachrichtigung"), "system");
+        chBox->addItem(QStringLiteral("Telegram Bot"), "telegram");
+        chBox->addItem(T("Webhook (Discord / Slack / HTTP)", "Webhook (Discord / Slack / HTTP)", "Webhook (Discord / Slack / HTTP)"), "webhook");
+        const int cIdx = chBox->findData(draft.params.value("channel", "system").toString());
+        chBox->setCurrentIndex(cIdx >= 0 ? cIdx : 0);
+        draft.params["channel"] = chBox->currentData();
+        connect(chBox, &QComboBox::currentIndexChanged, this, [this, chBox] { draft.params["channel"] = chBox->currentData(); });
+        form->addRow(T("Channel", "Канал", "Kanal"), chBox);
+        form->addRow(T("Title", "Заголовок", "Titel"), field("title", "OpenAMK"));
+        auto* msgEdit = new QPlainTextEdit(draft.params.value("text", "Notification").toString());
+        msgEdit->setMaximumHeight(88);
+        draft.params["text"] = msgEdit->toPlainText();
+        connect(msgEdit, &QPlainTextEdit::textChanged, this, [this, msgEdit] { draft.params["text"] = msgEdit->toPlainText(); });
+        form->addRow(T("Message", "Сообщение", "Nachricht"), msgEdit);
+        auto* tgtEdit = field("target", {});
+        tgtEdit->setPlaceholderText(T("Telegram Chat ID or Webhook URL", "Chat ID для Telegram или URL вебхука", "Telegram Chat-ID oder Webhook-URL"));
+        form->addRow(T("Target (Chat ID / URL)", "Получатель (Chat ID / URL)", "Ziel (Chat-ID / URL)"), tgtEdit);
+        auto* tokEdit = field("token", {});
+        tokEdit->setPlaceholderText(QStringLiteral("${SECRET:tg_token}"));
+        form->addRow(T("Token / Auth header", "Токен / Auth-заголовок", "Token / Auth-Header"), tokEdit);
+        supportsExpressions = true;
+        break;
+    }
     case A::PlayRecord:
         recording();
         break;
+    case A::Try:
+    case A::EndTry:
     case A::Comment:
     case A::Delay:
     case A::Beep:
@@ -1149,9 +1333,9 @@ ActionEditor::ActionEditor(QWidget* parent, const Action& act, Script& owner, Pl
     form->setVerticalSpacing(5);
     parameters();
     if (supportsExpressions) {
-        auto* hint = new QLabel(T("Use ${name} for variables or ${= a + b} for math expressions.",
-                                  "Используйте ${name} для переменных или ${= a + b} для формул.",
-                                  "Mit ${name} Variablen oder mit ${= a + b} Ausdrücke einsetzen."));
+        auto* hint = new QLabel(T("Use ${name} for variables, ${SECRET:key} for secrets, or ${= a + b} for math.",
+                                  "Используйте ${name} для переменных, ${SECRET:key} для секретов или ${= a + b} для формул.",
+                                  "Mit ${name} Variablen, ${SECRET:key} Geheimnisse oder ${= a + b} Formeln nutzen."));
         hint->setWordWrap(true);
         hint->setObjectName("caption");
         form->addRow(hint);
@@ -1221,6 +1405,35 @@ ActionEditor::ActionEditor(QWidget* parent, const Action& act, Script& owner, Pl
     form->addRow(wait ? L("tbl.delay") : T("Delay after step (ms)", "Задержка после шага (мс)", "Wartezeit danach (ms)"), row);
     connect(enabled, &QCheckBox::toggled, this, [this](bool on) { draft.enabled = on; });
     connect(breakpoint, &QCheckBox::toggled, this, [this](bool on) { draft.breakpoint = on; });
+
+    const bool structural = (act.type == ActionType::Comment || act.type == ActionType::Label ||
+                             act.type == ActionType::Else || act.type == ActionType::EndIf ||
+                             act.type == ActionType::Try || act.type == ActionType::Catch || act.type == ActionType::EndTry ||
+                             act.type == ActionType::EndFor || act.type == ActionType::EndWhile ||
+                             act.type == ActionType::EndSwitch || act.type == ActionType::Default);
+    if (!structural) {
+        auto* retryRow = new QHBoxLayout;
+        auto* retrySpin = spin(act.retryCount, 0, 20);
+        retrySpin->setObjectName("retryCount");
+        retrySpin->setSpecialValueText(T("Off", "Выкл.", "Aus"));
+        retrySpin->setSuffix(T(" retries", " повт.", " Wdh."));
+        auto* retryDelaySpin = spin(act.retryDelayMs, 0, 60000);
+        retryDelaySpin->setObjectName("retryDelayMs");
+        retryDelaySpin->setSuffix(" ms");
+        retryDelaySpin->setEnabled(act.retryCount > 0);
+        retryRow->addWidget(retrySpin);
+        retryRow->addWidget(new QLabel(T("Pause:", "Пауза:", "Pause:")));
+        retryRow->addWidget(retryDelaySpin);
+        retryRow->addStretch();
+        connect(retrySpin, &QSpinBox::valueChanged, this, [this, retryDelaySpin](int n) {
+            draft.retryCount = n;
+            retryDelaySpin->setEnabled(n > 0);
+        });
+        connect(retryDelaySpin, &QSpinBox::valueChanged, this, [this](int ms) {
+            draft.retryDelayMs = ms;
+        });
+        form->addRow(T("Retry on error", "Повтор при ошибке", "Bei Fehler wiederholen"), retryRow);
+    }
 
     auto* area = new QScrollArea;
     area->setFrameShape(QFrame::NoFrame);

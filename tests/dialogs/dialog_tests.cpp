@@ -23,11 +23,15 @@
 #include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QScreen>
 #include <QSpinBox>
+#include <QTabBar>
 #include <QTabWidget>
+#include <QTemporaryDir>
 #include <QTextBrowser>
 #include <QTimer>
+#include <QToolButton>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -235,6 +239,18 @@ int main(int argc, char** argv) {
         check(rows[2].number=="1.1.1" && rows[3].number=="1.2" && rows[0].last==3,"Nested loop numbering");
         check(rows[4].number=="2" && rows[7].number=="2.1.1.1" && rows[9].number=="2.1.2.1" &&
               rows[10].number=="2.2" && rows[11].number=="3","Else and switch numbering");
+    }
+    {
+        // Try / Catch / EndTry outline folding & numbering
+        using A = ActionType;
+        QVector<Action> steps;
+        for (auto t : {A::Try, A::Delay, A::Catch, A::Delay, A::EndTry}) {
+            Action a; a.type = t; steps.append(a);
+        }
+        auto rows = stepOutline(steps);
+        check(rows[0].number == "1" && rows[0].last == 1 && rows[1].number == "1.1" &&
+              rows[2].number == "2" && rows[2].last == 3 && rows[3].number == "2.1" &&
+              rows[4].number == "3", "Try/Catch/EndTry outline numbering");
     }
     app.setQuitOnLastWindowClosed(false);
     applyTheme();
@@ -451,6 +467,43 @@ int main(int argc, char** argv) {
         });
         showSmartClickHelp(&editor);
         check(ruHelpConcise, "Russian Smart Click help is concise and clean");
+
+        // v1.5.0 GUI checks: PlayOptions round-trip in MainWindow, Multi-Tab & Dark/Light Theme switching
+        QTemporaryDir tmpDir;
+        check(tmpDir.isValid(), "Temp dir for PlayOptions GUI test");
+        Script poScript;
+        poScript.name = "SavedOpts";
+        poScript.hasPlayOptions = true;
+        poScript.playOptions.repeatMode = 2;
+        poScript.playOptions.repeatTimeValue = 5;
+        poScript.playOptions.repeatTimeUnit = 1;
+        poScript.playOptions.repeatSeconds = 300;
+        poScript.playOptions.repeatMinutes = 5;
+        poScript.playOptions.speedPercent = 150;
+        poScript.playOptions.humanizeMouse = true;
+        poScript.playOptions.clickJitterPx = 4;
+        poScript.playOptions.delayJitterPercent = 15;
+        Action d; d.type = ActionType::Delay; d.params["ms"] = 10;
+        poScript.actions.append(d);
+        const QString poFile = tmpDir.path() + "/saved_opts.oamk";
+        check(ScriptIO::saveToFile(poFile, poScript), "Save script with playOptions");
+        MainWindow poEditor(poFile, true);
+        poEditor.show();
+        app.processEvents();
+        auto* tabBar = poEditor.findChild<QTabBar*>("scriptTabs");
+        auto* newTabBtn = poEditor.findChild<QToolButton*>("newTabBtn");
+        check(tabBar && tabBar->count() == 1 && newTabBtn, "Tab bar initialized");
+        newTabBtn->click();
+        app.processEvents();
+        check(tabBar->count() == 2 && tabBar->currentIndex() == 1, "New tab added and activated");
+        tabBar->setCurrentIndex(0);
+        app.processEvents();
+        check(tabBar->currentIndex() == 0, "Switched back to tab 0");
+        // Verify Dark and Light theme switching succeeds cleanly
+        applyTheme(UiTheme::Dark);
+        check(isDarkThemeActive(), "Dark theme activated");
+        applyTheme(UiTheme::Light);
+        check(!isDarkThemeActive(), "Light theme restored");
     }
     std::puts("Action editors, cancellation, snipping and position check passed.");
 }

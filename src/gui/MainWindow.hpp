@@ -8,6 +8,8 @@
 #include <QElapsedTimer>
 #include <QPointer>
 #include <QRect>
+#include <QSystemTrayIcon>
+#include <memory>
 
 class QCheckBox;
 class QComboBox;
@@ -15,24 +17,44 @@ class QLabel;
 class QPlainTextEdit;
 class QRadioButton;
 class QSpinBox;
+class QTabBar;
 class QTableWidget;
 class QTabWidget;
 class QToolButton;
 
 namespace openamk {
+class DebugOverlay;
 Script buildExampleScript();
 class MainWindow final : public QMainWindow {
 public:
     explicit MainWindow(const QString& path = {}, bool renderOnly = false);
     ~MainWindow() override;
     bool load(const QString& file);
+    void startMinimized();
 protected:
     void closeEvent(QCloseEvent* event) override;
+    void changeEvent(QEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
 private:
+    struct TabDocument {
+        Script script;
+        CommandStack history{200};
+        QString filename;
+        QByteArray saved;
+        bool dirty = false;
+        QSet<QString> collapsed;
+        int currentRow = -1;
+    };
+
     void buildUi();
     void setupPlayback();
+    void setupTray();
     void resetDocument(Script next, const QString& file);
+    void saveCurrentTabState();
+    void loadTabState(int index);
+    void updateTabBar();
+    void newTab();
+    void closeTab(int index);
     void rememberFile();
     void insert(ActionType type, bool snip = false);
     void insertWithParams(ActionType type, const QVariantMap& initialParams);
@@ -51,7 +73,9 @@ private:
     void paste();
     void erase();
     void move(int direction);
+    void moveRowsTo(const QList<int>& rows, int insertBeforeRow);
     void find(bool next);
+    void findReplace();
     void batchDelay();
     void batchSteps();
     void dumpLog();
@@ -69,7 +93,12 @@ private:
     void showError(const QString& message);
     void showLog(bool debug = false);
     PlayOptions playOptions() const;
-    void start(bool debug = false, const QString& externalFile = {});
+    void applyPlayOptionsToUi(const PlayOptions& o);
+    void syncPlayOptionsToScript();
+    void refreshVariablesTable(const QMap<QString, QString>& vars, const QMap<QString, QStringList>& arrays);
+    void start(bool debug = false, const QString& externalFile = {}, int startIndex = 0);
+    void runSelectedSteps();
+    void startScript(Script target, bool debug, const QString& baseFile, int startIndex, bool isExternal);
     void pause();
     void runStep(bool manual = false, bool stepInto = false);
     void updatePlayback();
@@ -97,20 +126,28 @@ private:
     AppOptions options = AppSettingsStore::load();
     QVector<HotkeyBinding> bindings = AppSettingsStore::loadHotkeyBindings();
     SchedulerService scheduler;
+    TriggerService triggers;
     UpdateManager updater;
     PlatformBackend native;
     ScriptEngine engine;
+    std::unique_ptr<DebugOverlay> overlay;
+    QSystemTrayIcon* tray = nullptr;
     QTimer tick;
     QTimer recordCountdownTimer;
     int recordCountdownLeft = 0;
+    QVector<TabDocument> tabs;
+    int activeTab = 0;
     Script script, copied;
     CommandStack history;
     QString filename, search;
     bool caseSensitive=false,stepNamesOnly=false,searchUp=false;
     QByteArray saved;
     bool dirty = false, external = false, playing = false, utility = false;
-    bool recording = false, editing = false;
+    bool recording = false, editing = false, syncingPlayOptions = false;
     bool showRepeatRemaining = false, debugPlayback = false, pendingClose = false;
+    QSet<QString> watchVars;
+    QMap<QString, QString> lastVars;
+    QMap<QString, QStringList> lastArrays;
     QElapsedTimer recordingClock;
     qint64 lastEventMs = 0;
     bool pillAtLeft = false;
@@ -120,16 +157,19 @@ private:
     QVector<RecordedEvent> buffer;
 
     QToolBar* bar = nullptr;
-    QToolButton *recBtn = nullptr, *smartBtn = nullptr;
-    QTableWidget* table = nullptr;
+    QToolButton *recBtn = nullptr, *smartBtn = nullptr, *newTabBtn = nullptr;
+    QTabBar* tabBar = nullptr;
+    QTableWidget *table = nullptr, *varTable = nullptr;
     QTabWidget* details = nullptr;
-    QPlainTextEdit *log = nullptr, *variables = nullptr;
+    QPlainTextEdit* log = nullptr;
+    QCheckBox* watchOnlyCheck = nullptr;
     QWidget *empty = nullptr, *rail = nullptr, *playPanel = nullptr;
     QRadioButton *once = nullptr, *countMode = nullptr, *timeMode = nullptr;
-    QSpinBox *count = nullptr, *minutes = nullptr, *speed = nullptr;
+    QSpinBox *count = nullptr, *minutes = nullptr, *speed = nullptr,
+             *clickJitter = nullptr, *delayJitter = nullptr;
     QComboBox* timeUnit = nullptr;
     QCheckBox *dry = nullptr, *stopOnError = nullptr, *background = nullptr,
-              *returnFocus = nullptr, *shutdownAfter = nullptr;
+              *returnFocus = nullptr, *shutdownAfter = nullptr, *humanizeMouse = nullptr;
     QLabel *stats = nullptr, *status = nullptr, *stopRemainLabel = nullptr;
     QAction *exportRecord = nullptr, *exportPicAct = nullptr, *expandRecord = nullptr, *undo = nullptr, *redo = nullptr, *pasteAction = nullptr, *playAction = nullptr,
             *recAction = nullptr, *smartAction = nullptr, *stopAction = nullptr, *stopRemainAction = nullptr, *pauseAction = nullptr, *stepAction = nullptr, *stepIntoAction = nullptr;

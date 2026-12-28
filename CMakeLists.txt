@@ -16,7 +16,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(OpenAMK
-    VERSION 1.4.6
+    VERSION 1.5.0
     DESCRIPTION "Clean-Room Cross-Platform Mouse & Keyboard Automation Suite"
     LANGUAGES CXX
 )
@@ -85,12 +85,20 @@ set(OPENAMK_CORE_SOURCES
     src/core/WinExtras.cpp
     src/core/Tools.hpp
     src/core/Tools.cpp
+    src/core/SecretsStore.hpp
+    src/core/SecretsStore.cpp
+    src/core/OcrEngine.hpp
+    src/core/OcrEngine.cpp
+    src/core/UiAutomation.hpp
+    src/core/UiAutomation.cpp
 )
 
 if(WIN32)
     list(APPEND OPENAMK_CORE_SOURCES src/core/PlatformWin.cpp)
 elseif(APPLE)
-    list(APPEND OPENAMK_CORE_SOURCES src/core/PlatformMac.cpp)
+    enable_language(OBJCXX)
+    list(APPEND OPENAMK_CORE_SOURCES src/core/PlatformMac.cpp src/core/OcrMac.mm)
+    set_source_files_properties(src/core/OcrMac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 elseif(UNIX)
     list(APPEND OPENAMK_CORE_SOURCES src/core/PlatformLinux.cpp)
 endif()
@@ -115,7 +123,7 @@ endif()
 
 # Platform-specific linking
 if(WIN32)
-    target_link_libraries(openamk_core PUBLIC user32 gdi32 shell32 psapi ole32 oleaut32 uuid winmm)
+    target_link_libraries(openamk_core PUBLIC user32 gdi32 shell32 psapi ole32 oleaut32 uuid winmm crypt32 runtimeobject)
     target_compile_definitions(openamk_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     if(MSVC)
         target_compile_options(openamk_core PUBLIC /W4 /utf-8 /permissive-)
@@ -125,11 +133,15 @@ elseif(APPLE)
     find_library(COREFOUNDATION_FW CoreFoundation REQUIRED)
     find_library(APPLICATIONSERVICES_FW ApplicationServices REQUIRED)
     find_library(CARBON_FW Carbon REQUIRED)
+    find_library(VISION_FW Vision REQUIRED)
+    find_library(FOUNDATION_FW Foundation REQUIRED)
     target_link_libraries(openamk_core PUBLIC
         ${COREGRAPHICS_FW}
         ${COREFOUNDATION_FW}
         ${APPLICATIONSERVICES_FW}
         ${CARBON_FW}
+        ${VISION_FW}
+        ${FOUNDATION_FW}
     )
 elseif(UNIX)
     find_package(Threads REQUIRED)
@@ -164,7 +176,7 @@ if(NOT MSVC)
     if(CMAKE_CXX_COMPILER MATCHES "(^|/|-)l\\+\\+$|lcc")
         target_compile_options(openamk_core PUBLIC -Wall -Wextra)
     else()
-        target_compile_options(openamk_core PUBLIC -Wall -Wextra -Wpedantic)
+        target_compile_options(openamk_core PUBLIC -Wall -Wextra $<$<COMPILE_LANGUAGE:CXX>:-Wpedantic>)
     endif()
 endif()
 

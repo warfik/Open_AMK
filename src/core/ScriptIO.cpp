@@ -128,6 +128,18 @@ constexpr ActionMeta kActionMeta[] = {
     {ActionType::CsvWriteCell,        "CsvWriteCell",        ActionCategory::File},
     {ActionType::CallScript,          "CallScript",          ActionCategory::System},
 
+    {ActionType::Try,                 "Try",                 ActionCategory::ControlFlow},
+    {ActionType::Catch,               "Catch",               ActionCategory::ControlFlow},
+    {ActionType::EndTry,              "EndTry",              ActionCategory::ControlFlow},
+    {ActionType::ReadScreenText,      "ReadScreenText",      ActionCategory::Picture},
+    {ActionType::IfTextOnScreen,      "IfTextOnScreen",      ActionCategory::Picture},
+    {ActionType::ClickText,           "ClickText",           ActionCategory::Picture},
+    {ActionType::ClickUiElement,      "ClickUiElement",      ActionCategory::Window},
+    {ActionType::GetUiElementText,    "GetUiElementText",    ActionCategory::Window},
+    {ActionType::WaitUiElement,       "WaitUiElement",       ActionCategory::Window},
+    {ActionType::HttpRequest,         "HttpRequest",         ActionCategory::System},
+    {ActionType::SendNotification,    "SendNotification",    ActionCategory::System},
+
 #define AMK_ACTION(id, schema) {ActionType::id, #id, ActionCategory::System},
 #include "core/DataActions.inc"
 #undef AMK_ACTION
@@ -418,6 +430,30 @@ QString Action::formatDescription() const {
         case ActionType::CallScript:
             return QStringLiteral("CALL SCRIPT \"%1\"").arg(s("path"));
 
+        case ActionType::Try:
+            return QStringLiteral("TRY");
+        case ActionType::Catch:
+            return QStringLiteral("CATCH -> %1").arg(s("var", "lastError"));
+        case ActionType::EndTry:
+            return QStringLiteral("END TRY");
+        case ActionType::ReadScreenText:
+            return QStringLiteral("Read Screen Text -> %1").arg(s("var", "ocrText"));
+        case ActionType::IfTextOnScreen:
+            return QStringLiteral("IF Text On Screen \"%1\"").arg(s("search"));
+        case ActionType::ClickText:
+            return QStringLiteral("Click Text \"%1\"").arg(s("search"));
+        case ActionType::ClickUiElement:
+            return QStringLiteral("Click UI Element \"%1\"").arg(s("name").isEmpty() ? s("automationId") : s("name"));
+        case ActionType::GetUiElementText:
+            return QStringLiteral("Get UI Element Text \"%1\" -> %2")
+                .arg(s("name").isEmpty() ? s("automationId") : s("name"), s("var", "uiText"));
+        case ActionType::WaitUiElement:
+            return QStringLiteral("Wait UI Element \"%1\"").arg(s("name").isEmpty() ? s("automationId") : s("name"));
+        case ActionType::HttpRequest:
+            return QStringLiteral("HTTP %1 %2 -> %3").arg(s("method", "GET"), s("url"), s("var", "httpBody"));
+        case ActionType::SendNotification:
+            return QStringLiteral("Notify [%1] \"%2\"").arg(s("channel", "system"), s("title", "OpenAMK"));
+
 #define AMK_ACTION(id, schema) case ActionType::id: return QStringLiteral(#id);
 #include "core/DataActions.inc"
 #undef AMK_ACTION
@@ -444,6 +480,10 @@ QByteArray ScriptIO::serializeToJson(const Script& script) {
         obj.insert(QStringLiteral("enabled"), act.enabled);
         obj.insert(QStringLiteral("breakpoint"), act.breakpoint);
         obj.insert(QStringLiteral("delayMs"), act.delayMs);
+        if (act.retryCount > 0) {
+            obj.insert(QStringLiteral("retryCount"), act.retryCount);
+            obj.insert(QStringLiteral("retryDelayMs"), act.retryDelayMs);
+        }
         if (!act.comment.isEmpty()) {
             obj.insert(QStringLiteral("comment"), act.comment);
         }
@@ -475,6 +515,26 @@ QByteArray ScriptIO::serializeToJson(const Script& script) {
     }
     root.insert(QStringLiteral("images"), imgObj);
 
+    if (script.hasPlayOptions) {
+        const auto& po = script.playOptions;
+        QJsonObject poObj;
+        poObj.insert(QStringLiteral("repeatMode"), po.repeatMode);
+        poObj.insert(QStringLiteral("repeatCount"), po.repeatCount);
+        poObj.insert(QStringLiteral("repeatMinutes"), po.repeatMinutes);
+        poObj.insert(QStringLiteral("repeatSeconds"), po.repeatSeconds);
+        poObj.insert(QStringLiteral("repeatTimeValue"), po.repeatTimeValue);
+        poObj.insert(QStringLiteral("repeatTimeUnit"), po.repeatTimeUnit);
+        poObj.insert(QStringLiteral("speedPercent"), po.speedPercent);
+        poObj.insert(QStringLiteral("backgroundMode"), po.backgroundMode);
+        poObj.insert(QStringLiteral("stopOnError"), po.stopOnError);
+        poObj.insert(QStringLiteral("returnFocus"), po.returnFocus);
+        poObj.insert(QStringLiteral("shutdownAfter"), po.shutdownAfter);
+        poObj.insert(QStringLiteral("humanizeMouse"), po.humanizeMouse);
+        poObj.insert(QStringLiteral("clickJitterPx"), po.clickJitterPx);
+        poObj.insert(QStringLiteral("delayJitterPercent"), po.delayJitterPercent);
+        root.insert(QStringLiteral("playOptions"), poObj);
+    }
+
     return QJsonDocument(root).toJson(QJsonDocument::Indented);
 }
 
@@ -495,7 +555,8 @@ bool ScriptIO::deserializeFromJson(const QByteArray& jsonBytes, Script& outScrip
     if (root.value("format") != "openamk" || root.value("version").toInt() != 1)
         return fail(QStringLiteral("Expected an OpenAMK version 1 script."));
     if (!root.value("actions").isArray() || (root.contains("images") && !root.value("images").isObject()) ||
-        (root.contains("name") && !root.value("name").isString()))
+        (root.contains("name") && !root.value("name").isString()) ||
+        (root.contains("playOptions") && !root.value("playOptions").isObject()))
         return fail(QStringLiteral("Invalid OpenAMK document structure."));
     Script result;
     result.version = root.value(QStringLiteral("version")).toInt(1);
@@ -510,6 +571,8 @@ bool ScriptIO::deserializeFromJson(const QByteArray& jsonBytes, Script& outScrip
             (obj.contains("enabled") && !obj.value("enabled").isBool()) ||
             (obj.contains("breakpoint") && !obj.value("breakpoint").isBool()) ||
             (obj.contains("delayMs") && obj.value("delayMs").toInt(-1) < 0) ||
+            (obj.contains("retryCount") && (!isInteger(obj.value("retryCount")) || obj.value("retryCount").toInt(-1) < 0 || obj.value("retryCount").toInt(-1) > 100)) ||
+            (obj.contains("retryDelayMs") && (!isInteger(obj.value("retryDelayMs")) || obj.value("retryDelayMs").toInt(-1) < 0 || obj.value("retryDelayMs").toInt(-1) > 3600000)) ||
             (obj.contains("comment") && !obj.value("comment").isString()) ||
             (obj.contains("params") && !obj.value("params").isObject()) ||
             (obj.contains("events") && !obj.value("events").isArray()))
@@ -540,6 +603,8 @@ bool ScriptIO::deserializeFromJson(const QByteArray& jsonBytes, Script& outScrip
         act.enabled = obj.value(QStringLiteral("enabled")).toBool(true);
         act.breakpoint = obj.value(QStringLiteral("breakpoint")).toBool(false);
         act.delayMs = obj.value(QStringLiteral("delayMs")).toInt(act.delayMs);
+        act.retryCount = obj.value(QStringLiteral("retryCount")).toInt(0);
+        act.retryDelayMs = obj.value(QStringLiteral("retryDelayMs")).toInt(500);
         act.comment = obj.value(QStringLiteral("comment")).toString();
         act.params = obj.value(QStringLiteral("params")).toObject().toVariantMap();
 
@@ -582,6 +647,58 @@ bool ScriptIO::deserializeFromJson(const QByteArray& jsonBytes, Script& outScrip
         if (it.key().isEmpty() || bytes.isEmpty() || !reader.canRead() || reader.size().isEmpty())
             return fail(QStringLiteral("Invalid PNG template '%1'.").arg(it.key()));
         result.embeddedImages.insert(it.key(), bytes);
+    }
+
+    if (root.contains(QStringLiteral("playOptions"))) {
+        const QJsonObject poObj = root.value(QStringLiteral("playOptions")).toObject();
+        PlayOptions po;
+        auto checkInt = [&](const char* key, int lo, int hi, int def, int& dst) -> bool {
+            const QString k = QString::fromLatin1(key);
+            if (!poObj.contains(k)) { dst = def; return true; }
+            if (!isInteger(poObj.value(k))) return false;
+            const int v = poObj.value(k).toInt();
+            if (v < lo || v > hi) return false;
+            dst = v;
+            return true;
+        };
+        auto checkBool = [&](const char* key, bool def, bool& dst) -> bool {
+            const QString k = QString::fromLatin1(key);
+            if (!poObj.contains(k)) { dst = def; return true; }
+            if (!poObj.value(k).isBool()) return false;
+            dst = poObj.value(k).toBool();
+            return true;
+        };
+        if (!checkInt("repeatCount", 0, 99999999, 1, po.repeatCount) ||
+            !checkInt("repeatMinutes", 0, 525600, 0, po.repeatMinutes) ||
+            !checkInt("repeatSeconds", 0, 86400 * 30, 0, po.repeatSeconds) ||
+            !checkInt("speedPercent", 10, 1000, 100, po.speedPercent) ||
+            !checkBool("backgroundMode", false, po.backgroundMode) ||
+            !checkBool("stopOnError", true, po.stopOnError) ||
+            !checkBool("returnFocus", true, po.returnFocus) ||
+            !checkBool("shutdownAfter", false, po.shutdownAfter) ||
+            !checkBool("humanizeMouse", false, po.humanizeMouse) ||
+            !checkInt("clickJitterPx", 0, 50, 0, po.clickJitterPx) ||
+            !checkInt("delayJitterPercent", 0, 80, 0, po.delayJitterPercent)) {
+            return fail(QStringLiteral("Invalid playOptions in OpenAMK script."));
+        }
+        const int inferredMode = (po.repeatSeconds > 0 || po.repeatMinutes > 0) ? 2 : (po.repeatCount != 1 ? 1 : 0);
+        int inferredUnit = 1;
+        int inferredVal = 1;
+        if (po.repeatSeconds > 0) {
+            if (po.repeatSeconds % 3600 == 0) { inferredUnit = 2; inferredVal = std::max(1, po.repeatSeconds / 3600); }
+            else if (po.repeatSeconds % 60 == 0) { inferredUnit = 1; inferredVal = std::max(1, po.repeatSeconds / 60); }
+            else { inferredUnit = 0; inferredVal = po.repeatSeconds; }
+        } else if (po.repeatMinutes > 0) {
+            inferredUnit = 1;
+            inferredVal = po.repeatMinutes;
+        }
+        if (!checkInt("repeatMode", 0, 2, inferredMode, po.repeatMode) ||
+            !checkInt("repeatTimeValue", 1, 99999, inferredVal, po.repeatTimeValue) ||
+            !checkInt("repeatTimeUnit", 0, 2, inferredUnit, po.repeatTimeUnit)) {
+            return fail(QStringLiteral("Invalid repeat mode or time unit in playOptions."));
+        }
+        result.hasPlayOptions = true;
+        result.playOptions = po;
     }
 
     outScript = std::move(result);
@@ -639,7 +756,8 @@ int ScriptIO::renameVariable(Script& script, const QString& oldName, const QStri
             QString v = it.value().toString();
             if ((k == QStringLiteral("var") || k == QStringLiteral("varX") ||
                  k == QStringLiteral("varY") || k == QStringLiteral("varCount") ||
-                 k == QStringLiteral("varLen") || k == QStringLiteral("varAngle")) &&
+                 k == QStringLiteral("varLen") || k == QStringLiteral("varAngle") ||
+                 k == QStringLiteral("statusVar")) &&
                 v == oldName) {
                 it.value() = newName;
                 ++count;

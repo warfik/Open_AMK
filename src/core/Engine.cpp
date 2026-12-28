@@ -1,6 +1,9 @@
 #include "core/Engine.hpp"
 #include "core/Expression.hpp"
+#include "core/OcrEngine.hpp"
 #include "core/ScriptIO.hpp"
+#include "core/SecretsStore.hpp"
+#include "core/UiAutomation.hpp"
 #include "core/Vision.hpp"
 #include "core/TargetFinder.hpp"
 
@@ -12,6 +15,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QSaveFile>
 #include <QScopedValueRollback>
 #include <QDateTime>
@@ -453,6 +459,33 @@ QString ScriptEngine::expandVariables(const QString& input) const {
                         i = close + 1;
                         continue;
                     }
+                } else if (text.mid(i + 2, 7) == QLatin1String("SECRET:")) {
+                    qsizetype end = i + 9;
+                    while (end < n) {
+                        const QChar sc = text.at(end);
+                        if (sc.isLetterOrNumber() || sc == QLatin1Char('_') || sc == QLatin1Char('-') || sc == QLatin1Char('.')) {
+                            ++end;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (end > i + 9 && end < n && text.at(end) == QLatin1Char('}')) {
+                        const QString secretName = text.mid(i + 9, end - (i + 9));
+                        const QString mockKey = QStringLiteral("secret://") + secretName;
+                        if (m_platform.isDryRun && m_mockFiles.contains(mockKey)) {
+                            out += m_mockFiles.value(mockKey);
+                            i = end + 1;
+                            continue;
+                        }
+                        if (auto val = SecretsStore::get(secretName)) {
+                            out += *val;
+                            i = end + 1;
+                            continue;
+                        }
+                        out += text.mid(i, end + 1 - i);
+                        i = end + 1;
+                        continue;
+                    }
                 } else {
                     qsizetype end = i + 2;
                     while (end < n && isNameChar(text.at(end))) ++end;
@@ -527,7 +560,128 @@ bool ScriptEngine::serviceEvents() {
 }
 
 bool ScriptEngine::waitScaled(int baseMs) {
-    return waitInterval(scaleDelay(baseMs, m_options.speedPercent));
+    int ms = scaleDelay(baseMs, m_options.speedPercent);
+    if (!m_platform.isDryRun && m_options.delayJitterPercent > 0 && ms > 10) {
+        const int pct = std::clamp(m_options.delayJitterPercent, 0, 80);
+        const double factor = 1.0 + (QRandomGenerator::global()->generateDouble() * 2.0 - 1.0) * (pct / 100.0);
+        ms = std::max(1, int(std::lround(ms * factor)));
+    }
+    return waitInterval(ms);
+}
+
+QPoint ScriptEngine::applyClickJitter(QPoint pt, const QRect& clampRect) const {
+    const int r = std::clamp(m_options.clickJitterPx, 0, 50);
+    if (r <= 0) return pt;
+    const int jx = QRandomGenerator::global()->bounded(-r, r + 1);
+    const int jy = QRandomGenerator::global()->bounded(-r, r + 1);
+    QPoint out(pt.x() + jx, pt.y() + jy);
+    if (!clampRect.isEmpty()) {
+        out.setX(std::clamp(out.x(), clampRect.left(), clampRect.right()));
+        out.setY(std::clamp(out.y(), clampRect.top(), clampRect.bottom()));
+    }
+    return out;
+}
+
+bool ScriptEngine::moveMouseHumanized(QPoint target, int durationMs) {
+    if (!m_platform.input) return false;
+    if (m_platform.isDryRun || !m_options.humanizeMouse) {
+        return m_platform.input->moveMouse(target.x(), target.y());
+    }
+    const QPoint from = m_platform.input->cursorPos();
+    const double dx = double(target.x() - from.x());
+    const double dy = double(target.y() - from.y());
+    const double dist = std::hypot(dx, dy);
+    if (dist < 3.0) {
+        return m_platform.input->moveMouse(target.x(), target.y());
+    }
+    const int dur = durationMs > 0
+        ? std::clamp(durationMs, 10, 60000)
+        : std::clamp(int(std::lround(110.0 + dist * 0.28)), 90, 650);
+    const int steps = std::clamp(dur / 10, 6, 200);
+    const int stepDelay = std::max(1, dur / steps);
+
+    // Perpendicular unit vector for natural lateral Bézier curvature
+    const double nx = -dy / dist;
+    const double ny = dx / dist;
+    const double maxSpread = std::min(dist * 0.18, 65.0);
+    const auto randSpread = [&] {
+        return (QRandomGenerator::global()->generateDouble() * 2.0 - 1.0) * maxSpread;
+    };
+    const double s1 = randSpread();
+    const double s2 = randSpread();
+    const QPointF p0(from);
+    const QPointF p3(target);
+    const QPointF p1(from.x() + dx * 0.30 + nx * s1, from.y() + dy * 0.30 + ny * s1);
+    const QPointF p2(from.x() + dx * 0.72 + nx * s2, from.y() + dy * 0.72 + ny * s2);
+
+    for (int s = 1; s <= steps; ++s) {
+        const double t = double(s) / double(steps);
+        const double u = t * t * (3.0 - 2.0 * t); // smoothstep ease-in-out
+        const double omt = 1.0 - u;
+        double bx = omt * omt * omt * p0.x() + 3.0 * omt * omt * u * p1.x()
+                  + 3.0 * omt * u * u * p2.x() + u * u * u * p3.x();
+        double by = omt * omt * omt * p0.y() + 3.0 * omt * omt * u * p1.y()
+                  + 3.0 * omt * u * u * p2.y() + u * u * u * p3.y();
+        if (s < steps) {
+            bx += (QRandomGenerator::global()->generateDouble() - 0.5) * 1.4;
+            by += (QRandomGenerator::global()->generateDouble() - 0.5) * 1.4;
+        }
+        if (!m_platform.input->moveMouse(int(std::lround(bx)), int(std::lround(by)))) return false;
+        if (s < steps && !waitScaled(stepDelay)) return false;
+    }
+    return true;
+}
+
+QRect ScriptEngine::resolveCaptureBounds(const Action& act, QString* errorOut) const {
+    if (!m_platform.screen) {
+        if (errorOut) *errorOut = QStringLiteral("No screen backend");
+        return {};
+    }
+    const QRect full = m_platform.screen->virtualScreenGeometry();
+    const auto& p = act.params;
+    const int rx = p.value(QStringLiteral("roiX"), 0).toInt();
+    const int ry = p.value(QStringLiteral("roiY"), 0).toInt();
+    const int rw = p.value(QStringLiteral("roiW"), 0).toInt();
+    const int rh = p.value(QStringLiteral("roiH"), 0).toInt();
+    const bool hasRoi = (rw > 0 && rh > 0);
+    const QString winTitle = expandVariables(p.value(QStringLiteral("windowTitle")).toString()).trimmed();
+    if (!winTitle.isEmpty() && m_platform.windows) {
+        const uint64_t hwnd = windowTarget(act, winTitle);
+        QRect winGeom;
+        if (hwnd != 0) {
+            for (const auto& w : m_platform.windows->listWindows()) {
+                if (w.handle == hwnd) { winGeom = w.geometry; break; }
+            }
+        }
+        if (winGeom.isEmpty()) {
+            if (errorOut) *errorOut = QStringLiteral("Target window not found: %1").arg(winTitle);
+            return {};
+        }
+        const QRect clippedWin = winGeom.intersected(full);
+        if (!hasRoi) return clippedWin;
+        return QRect(winGeom.left() + rx, winGeom.top() + ry, rw, rh).intersected(clippedWin);
+    }
+    return hasRoi ? QRect(rx, ry, rw, rh).intersected(full) : full;
+}
+
+bool ScriptEngine::tryCatchFailure(const QString& errText) {
+    if (m_tryStack.isEmpty()) return false;
+    releaseInputs();
+    m_lastError = errText;
+    const TryFrame tf = m_tryStack.takeLast();
+    if (m_loopStack.size() > tf.loopDepth) {
+        m_loopStack.resize(tf.loopDepth);
+    }
+    if (tf.catchIndex >= 0 && tf.catchIndex < m_script.actions.size()) {
+        const QString errVar = m_script.actions.at(tf.catchIndex).params.value(QStringLiteral("var"), QStringLiteral("lastError")).toString().trimmed();
+        if (!errVar.isEmpty()) setVariable(errVar, m_lastError);
+        emitLog(QStringLiteral("[CATCH] Caught error -> %1").arg(m_lastError));
+        m_pc = tf.catchIndex + 1;
+    } else {
+        emitLog(QStringLiteral("[TRY] Ignored error -> %1").arg(m_lastError));
+        m_pc = tf.endIndex + 1;
+    }
+    return true;
 }
 
 bool ScriptEngine::waitInterval(int ms) {
@@ -551,10 +705,15 @@ bool ScriptEngine::buildJumpMaps(QString* errorOut) {
     m_switchEnd.clear();
     m_forToEndFor.clear();
     m_endForToFor.clear();
+    m_tryToCatch.clear();
+    m_tryToEndTry.clear();
+    m_catchToEndTry.clear();
     m_labels.clear();
 
     QVector<int> ifStack;
     QVector<int> elseStack;
+    QVector<int> tryStack;
+    QVector<int> catchStack;
     struct OpenLoop { int index; bool isWhile; };
     QVector<OpenLoop> forStack;
     struct OpenSwitch {
@@ -570,8 +729,10 @@ bool ScriptEngine::buildJumpMaps(QString* errorOut) {
     for (int i = 0; i < n; ++i) {
         const Action& act = m_script.actions.at(i);
         const int switchIndex = switches.isEmpty() ? -1 : switches.last().index;
-        const int inner = std::max({switchIndex, ifStack.isEmpty() ? -1 : ifStack.last(),
-                                   forStack.isEmpty() ? -1 : forStack.last().index});
+        const int inner = std::max({switchIndex,
+                                    ifStack.isEmpty() ? -1 : ifStack.last(),
+                                    tryStack.isEmpty() ? -1 : tryStack.last(),
+                                    forStack.isEmpty() ? -1 : forStack.last().index});
         // Even a disabled CASE ends the preceding branch. Its own body must
         // never be executed as a continuation of that preceding branch.
         if (!act.enabled && !(isSwitchBranch(act.type) && switchIndex >= 0 && inner == switchIndex)) continue;
@@ -597,9 +758,37 @@ bool ScriptEngine::buildJumpMaps(QString* errorOut) {
             case ActionType::IfPictureExists:
             case ActionType::IfStringContains:
             case ActionType::IfPixelColor:
+            case ActionType::IfTextOnScreen:
                 ifStack.append(i);
                 elseStack.append(-1);
                 break;
+            case ActionType::Try:
+                tryStack.append(i);
+                catchStack.append(-1);
+                break;
+            case ActionType::Catch:
+                if (tryStack.isEmpty() || inner != tryStack.last()) {
+                    if (errorOut) *errorOut = QStringLiteral("CATCH without matching TRY at step %1").arg(i + 1);
+                    return false;
+                }
+                if (catchStack.last() != -1) {
+                    if (errorOut) *errorOut = QStringLiteral("Duplicate CATCH at step %1").arg(i + 1);
+                    return false;
+                }
+                m_tryToCatch.insert(tryStack.last(), i);
+                catchStack.last() = i;
+                break;
+            case ActionType::EndTry: {
+                if (tryStack.isEmpty() || inner != tryStack.last()) {
+                    if (errorOut) *errorOut = QStringLiteral("END TRY without matching TRY at step %1").arg(i + 1);
+                    return false;
+                }
+                const int tryIdx = tryStack.takeLast();
+                const int catchIdx = catchStack.takeLast();
+                m_tryToEndTry.insert(tryIdx, i);
+                if (catchIdx >= 0) m_catchToEndTry.insert(catchIdx, i);
+                break;
+            }
             case ActionType::Else:
                 if (ifStack.isEmpty() || inner != ifStack.last()) {
                     if (errorOut) *errorOut = QStringLiteral("ELSE without matching IF at step %1").arg(i + 1);
@@ -726,6 +915,10 @@ bool ScriptEngine::buildJumpMaps(QString* errorOut) {
         if (errorOut) *errorOut = QStringLiteral("Unclosed IF block at step %1").arg(ifStack.last() + 1);
         return false;
     }
+    if (!tryStack.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Unclosed TRY block at step %1").arg(tryStack.last() + 1);
+        return false;
+    }
     if (!forStack.isEmpty()) {
         if (errorOut) *errorOut = QStringLiteral("Unclosed %1 loop at step %2")
                                       .arg(forStack.last().isWhile ? QStringLiteral("WHILE") : QStringLiteral("FOR"))
@@ -735,7 +928,7 @@ bool ScriptEngine::buildJumpMaps(QString* errorOut) {
     return true;
 }
 
-void ScriptEngine::prepare(const Script& script, const PlayOptions& options, bool debugMode) {
+void ScriptEngine::prepare(const Script& script, const PlayOptions& options, bool debugMode, int startIndex) {
     if (m_busy) return;
     QScopedValueRollback guard(m_busy, true);
     releaseInputs();
@@ -756,11 +949,13 @@ void ScriptEngine::prepare(const Script& script, const PlayOptions& options, boo
     m_subCallPc = -1;
     m_debugMode = debugMode;
     m_pc = 0;
+    m_startPc = 0;
     m_iteration = 1;
     m_returnValue.clear();
     m_stepsExecuted = 0;
     m_lastError.clear();
     m_loopStack.clear();
+    m_tryStack.clear();
     m_stopRequested.store(false);
     m_pauseRequested.store(false);
     m_pauseStartMs = -1;
@@ -777,7 +972,22 @@ void ScriptEngine::prepare(const Script& script, const PlayOptions& options, boo
         emitLog(QStringLiteral("[ERROR] %1").arg(mapErr));
         return;
     }
-    if (std::none_of(m_script.actions.cbegin(), m_script.actions.cend(), [](const Action& action) {
+    if (startIndex < 0 || (!m_script.actions.isEmpty() && startIndex >= m_script.actions.size()) ||
+        (m_script.actions.isEmpty() && startIndex > 0)) {
+        m_lastError = QStringLiteral("Invalid start step index");
+        setState(EngineState::Error);
+        emitLog(QStringLiteral("[ERROR] %1").arg(m_lastError));
+        return;
+    }
+    if (startIndex > 0 && m_parentLoop.value(startIndex, -1) >= 0) {
+        m_lastError = QStringLiteral("Cannot start execution inside a FOR/WHILE loop");
+        setState(EngineState::Error);
+        emitLog(QStringLiteral("[ERROR] %1").arg(m_lastError));
+        return;
+    }
+    m_startPc = startIndex;
+    m_pc = startIndex;
+    if (std::none_of(m_script.actions.cbegin() + m_startPc, m_script.actions.cend(), [](const Action& action) {
             return action.enabled;
         })) {
         setState(EngineState::Completed);
@@ -912,6 +1122,13 @@ bool ScriptEngine::evaluateCondition(const Action& act, bool& outResult, QString
             outResult = VisionEngine::matchColor(sample.pixelColor(0, 0), target, tol);
             return true;
         }
+        case ActionType::IfTextOnScreen: {
+            QString detail;
+            const bool ok = executeOcrAction(act, outResult, detail);
+            if (!ok && errorDetail) *errorDetail = detail;
+            else if (ok && outResult && errorDetail && !detail.isEmpty()) *errorDetail = detail;
+            return ok;
+        }
         default:
             return false;
     }
@@ -942,9 +1159,10 @@ bool ScriptEngine::executeSearchPicture(const Action& act, bool clickIfFound, bo
     }
 
     const bool condition = act.type == ActionType::IfPictureExists;
-    const bool allowClick = clickIfFound && (!condition || p.value("conditionClick").toBool());
-    const int trackMs = condition ? 0 : std::clamp(p.value("trackMs").toInt(),0,60000);
-    const bool point = allowClick || (!condition && (trackMs>0 || p.value("moveOnFound").toBool()));
+    const bool waitDisappear = p.value("disappear").toBool();
+    const bool allowClick = !waitDisappear && clickIfFound && (!condition || p.value("conditionClick").toBool());
+    const int trackMs = (condition || waitDisappear) ? 0 : std::clamp(p.value("trackMs").toInt(),0,60000);
+    const bool point = allowClick || (!condition && !waitDisappear && (trackMs>0 || p.value("moveOnFound").toBool()));
     if(m_options.backgroundMode && point){
         outDetail="Pointer movement is unavailable in background mode";
         return false;
@@ -962,8 +1180,7 @@ bool ScriptEngine::executeSearchPicture(const Action& act, bool clickIfFound, bo
         if (!key.isEmpty()) m_vars.insert(key,QString::number(value));
     };
     const QRect full = m_platform.screen->virtualScreenGeometry();
-    const QRect bounds = query.primary.roi.isEmpty() ? full : query.primary.roi.intersected(full);
-    if (bounds.isEmpty() || (point && !m_platform.input)) {
+    if (point && !m_platform.input) {
         outDetail = QStringLiteral("No visible search area or input device");
         return false;
     }
@@ -981,18 +1198,18 @@ bool ScriptEngine::executeSearchPicture(const Action& act, bool clickIfFound, bo
         outDetail = reason;
         return condition || p.value("onNotFound").toString() != "stop";
     };
-    auto move = [&](const TemplateMatch& m) {
-        const auto pos = target(m);
+    auto moveToPoint = [&](const QPoint& pos) {
         if (!full.contains(pos)) {
             outDetail = QStringLiteral("Target offset is outside the virtual screen");
             return false;
         }
-        if (!serviceEvents() || !freshSample() || !m_platform.input->moveMouse(pos.x(), pos.y())) {
+        if (!serviceEvents() || !freshSample() || !moveMouseHumanized(pos)) {
             outDetail = QStringLiteral("Failed to move cursor to target");
             return false;
         }
         return true;
     };
+    auto move = [&](const TemplateMatch& m) { return moveToPoint(target(m)); };
     // Only the acquisition stage may temporarily move a cursor out of the way.
     // Park once for the entire retry loop instead of bouncing back and forth on every frame.
     const bool park = !m_options.backgroundMode && (!condition || allowClick) && m_platform.input && !m_platform.isDryRun &&
@@ -1012,9 +1229,35 @@ bool ScriptEngine::executeSearchPicture(const Action& act, bool clickIfFound, bo
         }
         parked = true;
     }
+    QRect bounds;
+    QString winErr;
+    int dryRunAttempts = 0;
     TargetResult result;
     do {
         if (!serviceEvents()) { restoreCursor(); return false; }
+        winErr.clear();
+        bounds = resolveCaptureBounds(act, &winErr);
+        if (bounds.isEmpty()) {
+            if (!winErr.isEmpty() && waitDisappear) {
+                restoreCursor();
+                outFound = true;
+                setOutput("varCount", 0);
+                emit variablesChanged(m_vars);
+                outDetail = QStringLiteral("Target window absent; template '%1' considered gone").arg(imageId);
+                return true;
+            }
+            if (winErr.isEmpty()) {
+                restoreCursor();
+                outDetail = QStringLiteral("No visible search area or input device");
+                return false;
+            }
+            if ((!timeout && !waitForever) || expired() || m_platform.isDryRun) {
+                restoreCursor();
+                return miss(winErr, 0);
+            }
+            if (!waitInterval(80)) { restoreCursor(); return false; }
+            continue;
+        }
         if (sampleEpoch != owner->m_pauseEpoch && park && !m_platform.input->cursorPos().isNull()) {
             m_platform.input->moveMouse(0, 0);
             QThread::msleep(25);
@@ -1037,9 +1280,24 @@ bool ScriptEngine::executeSearchPicture(const Action& act, bool clickIfFound, bo
         result = locateTarget(frame,bounds,image,marker,query,{},previous,keep);
         if (m_state == EngineState::Completed || m_stopRequested.load()) { restoreCursor(); return false; }
         if (!freshSample()) result = {};
-        if (result.match.found || (!timeout && !waitForever) || expired() || m_platform.isDryRun) break;
+        const bool goalMet = waitDisappear ? !result.match.found : result.match.found;
+        if (goalMet || (!timeout && !waitForever) || expired()) break;
+        ++dryRunAttempts;
+        if (m_platform.isDryRun && (!waitDisappear || dryRunAttempts >= 16)) break;
         if (!waitInterval(80)) { restoreCursor(); return false; }
     } while (!expired());
+
+    if (waitDisappear) {
+        restoreCursor();
+        if (!result.match.found) {
+            outFound = true;
+            setOutput("varCount", 0);
+            emit variablesChanged(m_vars);
+            outDetail = QStringLiteral("Template '%1' disappeared").arg(imageId);
+            return true;
+        }
+        return miss(QStringLiteral("Template '%1' did not disappear").arg(imageId), result.count);
+    }
 
     if (!result.match.found) {
         restoreCursor();
@@ -1047,6 +1305,9 @@ bool ScriptEngine::executeSearchPicture(const Action& act, bool clickIfFound, bo
     }
     if (!point) restoreCursor();
     auto match = result.match;
+    const QRect hitRect(match.topLeft, match.matchSize);
+    emit visualHighlight(hitRect, imageId);
+    QPoint finalPos = target(match);
     if (trackMs > 0) {
         // Reconfirm in a small area before moving or clicking. The acquisition
         // frame can already be stale after a large or multi-angle search.
@@ -1063,16 +1324,22 @@ bool ScriptEngine::executeSearchPicture(const Action& act, bool clickIfFound, bo
             if (m_state == EngineState::Completed || m_stopRequested.load()) return false;
             if (!fresh.match.found) return miss(QStringLiteral("Target or neighbor condition lost during tracking"));
             match = fresh.match;
+            finalPos = target(match);
             if (!move(match)) return false;
             elapsed = m_platform.isDryRun ? elapsed+delay : int(activeTimeMs()-tracking);
         } while (elapsed < trackMs);
-    } else if (point && !move(match)) return false;
+    } else if (point) {
+        if (allowClick && m_options.clickJitterPx > 0) {
+            const QRect jitterBounds = hitRect.translated(dx, dy).intersected(full);
+            finalPos = applyClickJitter(finalPos, jitterBounds.isEmpty() ? full : jitterBounds);
+        }
+        if (!moveToPoint(finalPos)) return false;
+    }
 
-    const auto pos = target(match);
     if (allowClick) {
         const auto button = mouseButtonFromString(p.value("button","left").toString());
         if (!serviceEvents() || (!trackMs && !waitInterval(25))) return false;
-        if (!freshSample() || m_platform.input->cursorPos()!=pos)
+        if (!freshSample() || m_platform.input->cursorPos()!=finalPos)
             return miss(QStringLiteral("Click cancelled after pause or cursor displacement"));
         if (!m_platform.input->mouseClick(button,p.value("doubleClick").toBool())) {
             outDetail = QStringLiteral("Failed to click target");
@@ -1080,14 +1347,14 @@ bool ScriptEngine::executeSearchPicture(const Action& act, bool clickIfFound, bo
         }
     }
     outFound = true;
-    setOutput("varX",pos.x());
-    setOutput("varY",pos.y());
+    setOutput("varX",finalPos.x());
+    setOutput("varY",finalPos.y());
     setOutput("varCount",result.count);
     m_lastBmpRegion=QRect(match.topLeft,match.matchSize);
     setOutput("varAngle",match.angle);
     emit variablesChanged(m_vars);
     outDetail = QStringLiteral("Found '%1' at (%2,%3) sim=%4% angle=%5°")
-                    .arg(imageId).arg(pos.x()).arg(pos.y()).arg(match.similarity*100.,0,'f',1).arg(match.angle);
+                    .arg(imageId).arg(finalPos.x()).arg(finalPos.y()).arg(match.similarity*100.,0,'f',1).arg(match.angle);
     return true;
 }
 
@@ -1210,6 +1477,536 @@ bool ScriptEngine::executePlayRecord(const Action& act, QString& outDetail) {
     return true;
 }
 
+bool ScriptEngine::executeOcrAction(const Action& act, bool& outCondResult, QString& outDetail) {
+    outCondResult = false;
+    const auto& p = act.params;
+    const QString language = expandVariables(p.value(QStringLiteral("language")).toString()).trimmed();
+    QString boundsErr;
+    QRect bounds;
+
+    auto recognizeOnce = [&](const QRect& capBounds, OcrResult& outOcr, double& outDpr) -> bool {
+        outDpr = 1.0;
+        if (m_platform.isDryRun) {
+            outOcr.ok = true;
+            outOcr.words.clear();
+            if (!m_mockFiles.contains(QStringLiteral("ocr://screen"))) {
+                outOcr.fullText.clear();
+                return true;
+            }
+            const QString mockText = m_mockFiles.value(QStringLiteral("ocr://screen"));
+            outOcr.fullText = mockText;
+            const QStringList tokens = mockText.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+            for (int i = 0; i < tokens.size(); ++i) {
+                OcrWord ow;
+                ow.text = tokens.at(i);
+                ow.bounds = QRect(10 + i * 50, 10, 40, 16);
+                outOcr.words.append(ow);
+            }
+            return true;
+        }
+        const QImage frame = m_platform.screen->capture(capBounds);
+        if (frame.isNull()) {
+            outDetail = QStringLiteral("Screen capture failed for OCR");
+            return false;
+        }
+        outDpr = std::max(1.0, double(frame.width()) / std::max(1, capBounds.width()));
+        outOcr = OcrEngine::recognizeImage(frame, language);
+        if (!outOcr.ok) {
+            outDetail = outOcr.error.isEmpty() ? QStringLiteral("OCR failed") : outOcr.error;
+            return false;
+        }
+        return true;
+    };
+
+    if (act.type == ActionType::ReadScreenText) {
+        bounds = resolveCaptureBounds(act, &boundsErr);
+        if (bounds.isEmpty()) {
+            outDetail = boundsErr.isEmpty() ? QStringLiteral("Empty OCR capture area") : boundsErr;
+            return false;
+        }
+        const QString var = p.value(QStringLiteral("var"), QStringLiteral("ocrText")).toString().trimmed();
+        if (var.isEmpty()) { outDetail = QStringLiteral("Output variable required"); return false; }
+        OcrResult ocr;
+        double dpr = 1.0;
+        if (!recognizeOnce(bounds, ocr, dpr)) return false;
+        setVariable(var, ocr.fullText);
+        emit visualHighlight(bounds, QStringLiteral("OCR"));
+        outDetail = QStringLiteral("OCR read %1 chars").arg(ocr.fullText.size());
+        return true;
+    }
+
+    const QString search = expandVariables(p.value(QStringLiteral("search")).toString());
+    if (search.trimmed().isEmpty()) {
+        outDetail = QStringLiteral("Search text cannot be empty");
+        return false;
+    }
+    const bool caseSens = p.value(QStringLiteral("caseSensitive"), false).toBool();
+    const bool useRegex = p.value(QStringLiteral("useRegex"), false).toBool();
+    const Qt::CaseSensitivity cs = caseSens ? Qt::CaseSensitive : Qt::CaseInsensitive;
+
+    if (act.type == ActionType::IfTextOnScreen) {
+        bounds = resolveCaptureBounds(act, &boundsErr);
+        if (bounds.isEmpty()) {
+            outDetail = boundsErr.isEmpty() ? QStringLiteral("Empty OCR capture area") : boundsErr;
+            return false;
+        }
+        OcrResult ocr;
+        double dpr = 1.0;
+        if (!recognizeOnce(bounds, ocr, dpr)) return false;
+        const QString var = p.value(QStringLiteral("var")).toString().trimmed();
+        if (!var.isEmpty()) setVariable(var, ocr.fullText);
+        bool matched = false;
+        QString cmpErr;
+        if (!evaluateComparison(ocr.fullText, useRegex ? QStringLiteral("regex") : QStringLiteral("contains"),
+                                search, caseSens, matched, &cmpErr)) {
+            outDetail = cmpErr;
+            return false;
+        }
+        outCondResult = matched;
+        if (matched) emit visualHighlight(bounds, QStringLiteral("OCR: ") + search);
+        outDetail = matched ? QStringLiteral("OCR text matched") : QStringLiteral("OCR text not found");
+        return true;
+    }
+
+    // ClickText
+    if (!m_platform.input || !m_platform.screen) { outDetail = QStringLiteral("No input or screen backend"); return false; }
+    const bool waitForever = p.value(QStringLiteral("neverTimeout")).toBool();
+    const int timeoutMs = waitForever ? 0 : std::clamp(p.value(QStringLiteral("timeoutMs"), 3000).toInt(), 0, 86400000);
+    const qint64 started = activeTimeMs();
+    auto expired = [&] { return timeoutMs > 0 && activeTimeMs() - started >= timeoutMs; };
+    const QStringList searchWords = search.trimmed().split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+
+    auto findWordsRect = [&](const OcrResult& ocr, QRect& outImgRect) -> bool {
+        if (searchWords.isEmpty()) return false;
+        if (searchWords.size() == 1) {
+            const QString needle = searchWords.first();
+            for (const auto& w : ocr.words) {
+                if (w.text.contains(needle, cs)) {
+                    outImgRect = w.bounds;
+                    return true;
+                }
+            }
+            return false;
+        }
+        const int m = int(searchWords.size());
+        for (int i = 0; i + m <= ocr.words.size(); ++i) {
+            bool allMatch = true;
+            QRect combined;
+            for (int j = 0; j < m; ++j) {
+                if (!ocr.words.at(i + j).text.contains(searchWords.at(j), cs)) {
+                    allMatch = false;
+                    break;
+                }
+                combined = combined.isEmpty() ? ocr.words.at(i + j).bounds : combined.united(ocr.words.at(i + j).bounds);
+            }
+            if (allMatch) {
+                outImgRect = combined;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    QRect matchedImgRect;
+    double matchedDpr = 1.0;
+    bool found = false;
+    do {
+        if (!serviceEvents()) return false;
+        boundsErr.clear();
+        bounds = resolveCaptureBounds(act, &boundsErr);
+        if (bounds.isEmpty()) {
+            if (boundsErr.isEmpty()) {
+                outDetail = QStringLiteral("Empty OCR capture area");
+                return false;
+            }
+            if ((!timeoutMs && !waitForever) || expired() || m_platform.isDryRun) {
+                outDetail = boundsErr;
+                return p.value(QStringLiteral("onNotFound"), QStringLiteral("stop")).toString() != QStringLiteral("stop");
+            }
+            if (!waitInterval(150)) return false;
+            continue;
+        }
+        OcrResult ocr;
+        if (!recognizeOnce(bounds, ocr, matchedDpr)) return false;
+        if (findWordsRect(ocr, matchedImgRect)) {
+            found = true;
+            break;
+        }
+        if ((!timeoutMs && !waitForever) || expired() || m_platform.isDryRun) break;
+        if (!waitInterval(150)) return false;
+    } while (!expired());
+
+    if (!found) {
+        outDetail = QStringLiteral("Text '%1' not found on screen").arg(search);
+        return p.value(QStringLiteral("onNotFound"), QStringLiteral("stop")).toString() != QStringLiteral("stop");
+    }
+
+    const QRect full = m_platform.screen->virtualScreenGeometry();
+    const QRect screenRect(
+        bounds.x() + int(std::lround(matchedImgRect.x() / matchedDpr)),
+        bounds.y() + int(std::lround(matchedImgRect.y() / matchedDpr)),
+        std::max(1, int(std::lround(matchedImgRect.width() / matchedDpr))),
+        std::max(1, int(std::lround(matchedImgRect.height() / matchedDpr))));
+    const int ox = p.value(QStringLiteral("offsetX"), 0).toInt();
+    const int oy = p.value(QStringLiteral("offsetY"), 0).toInt();
+    QPoint clickPt = screenRect.center() + QPoint(ox, oy);
+    const QRect jitterBounds = screenRect.translated(ox, oy).intersected(full);
+    clickPt = applyClickJitter(clickPt, jitterBounds.isEmpty() ? full : jitterBounds);
+    emit visualHighlight(screenRect, QStringLiteral("OCR: ") + search);
+    if (!moveMouseHumanized(clickPt) || !waitScaled(20)) return false;
+    const MouseButton btn = mouseButtonFromString(p.value(QStringLiteral("button"), QStringLiteral("left")).toString());
+    if (!m_platform.input->mouseClick(btn, p.value(QStringLiteral("doubleClick"), false).toBool())) {
+        outDetail = QStringLiteral("Failed to click OCR target");
+        return false;
+    }
+    const QString varX = p.value(QStringLiteral("varX")).toString().trimmed();
+    const QString varY = p.value(QStringLiteral("varY")).toString().trimmed();
+    if (!varX.isEmpty()) m_vars.insert(varX, QString::number(clickPt.x()));
+    if (!varY.isEmpty()) m_vars.insert(varY, QString::number(clickPt.y()));
+    if (!varX.isEmpty() || !varY.isEmpty()) emit variablesChanged(m_vars);
+    outDetail = QStringLiteral("Clicked text '%1' at (%2, %3)").arg(search).arg(clickPt.x()).arg(clickPt.y());
+    return true;
+}
+
+bool ScriptEngine::executeUiAutomationAction(const Action& act, QString& outDetail) {
+    const auto& p = act.params;
+    const QString winTitle = expandVariables(p.value(QStringLiteral("windowTitle")).toString()).trimmed();
+    const QString name = expandVariables(p.value(QStringLiteral("name")).toString()).trimmed();
+    const QString autoId = expandVariables(p.value(QStringLiteral("automationId")).toString()).trimmed();
+    const QString ctrlType = expandVariables(p.value(QStringLiteral("controlType")).toString()).trimmed();
+    if (name.isEmpty() && autoId.isEmpty() && ctrlType.isEmpty()) {
+        outDetail = QStringLiteral("Specify at least Name, AutomationId, or ControlType");
+        return false;
+    }
+    const QString mockKey = QStringLiteral("uia://") + (!autoId.isEmpty() ? autoId : name);
+
+    if (m_platform.isDryRun) {
+        const bool exists = !m_mockFiles.contains(mockKey + QStringLiteral("::missing"));
+        const bool disappear = act.type == ActionType::WaitUiElement && p.value(QStringLiteral("disappear")).toBool();
+        if (act.type == ActionType::WaitUiElement) {
+            const bool ok = disappear ? !exists : exists;
+            outDetail = ok ? QStringLiteral("[dry] UI element condition met") : QStringLiteral("[dry] UI element timeout");
+            return ok;
+        }
+        if (!exists) { outDetail = QStringLiteral("[dry] UI element not found"); return false; }
+        const QRect mockRect(100, 100, 80, 28);
+        emit visualHighlight(mockRect, QStringLiteral("UI: ") + (!name.isEmpty() ? name : autoId));
+        if (act.type == ActionType::GetUiElementText) {
+            const QString var = p.value(QStringLiteral("var"), QStringLiteral("uiText")).toString().trimmed();
+            if (var.isEmpty()) { outDetail = QStringLiteral("Output variable required"); return false; }
+            setVariable(var, m_mockFiles.value(mockKey, name));
+            outDetail = QStringLiteral("[dry] UI text read");
+            return true;
+        }
+        outDetail = QStringLiteral("[dry] Invoked UI element '%1'").arg(!name.isEmpty() ? name : autoId);
+        return true;
+    }
+
+    const bool waitForever = p.value(QStringLiteral("neverTimeout")).toBool();
+    const int defaultTimeout = (act.type == ActionType::WaitUiElement) ? 5000 : 3000;
+    const int timeoutMs = waitForever ? 0 : std::clamp(p.value(QStringLiteral("timeoutMs"), defaultTimeout).toInt(), 0, 86400000);
+    const qint64 started = activeTimeMs();
+    auto expired = [&] { return timeoutMs > 0 && activeTimeMs() - started >= timeoutMs; };
+
+    if (act.type == ActionType::WaitUiElement) {
+        const bool disappear = p.value(QStringLiteral("disappear")).toBool();
+        do {
+            if (!serviceEvents()) return false;
+            const UiElementInfo info = UiAutomation::findElement(winTitle, name, autoId, ctrlType);
+            if (info.valid != disappear) {
+                if (info.valid && !info.bounds.isEmpty()) {
+                    emit visualHighlight(info.bounds, QStringLiteral("UI: ") + (!info.name.isEmpty() ? info.name : autoId));
+                }
+                outDetail = disappear ? QStringLiteral("UI element disappeared") : QStringLiteral("UI element appeared");
+                return true;
+            }
+            if ((!timeoutMs && !waitForever) || expired()) break;
+            if (!waitInterval(100)) return false;
+        } while (!expired());
+        outDetail = QStringLiteral("Timeout waiting for UI element");
+        return false;
+    }
+
+    if (act.type == ActionType::GetUiElementText) {
+        const QString var = p.value(QStringLiteral("var"), QStringLiteral("uiText")).toString().trimmed();
+        if (var.isEmpty()) { outDetail = QStringLiteral("Output variable required"); return false; }
+        QString err;
+        QString text;
+        QRect bounds;
+        do {
+            if (!serviceEvents()) return false;
+            if (UiAutomation::getElementText(winTitle, name, autoId, ctrlType, text, &bounds, &err)) {
+                setVariable(var, text);
+                if (!bounds.isEmpty()) emit visualHighlight(bounds, QStringLiteral("UI: ") + (!name.isEmpty() ? name : autoId));
+                outDetail = QStringLiteral("UI text (%1 chars)").arg(text.size());
+                return true;
+            }
+            if ((!timeoutMs && !waitForever) || expired()) break;
+            if (!waitInterval(100)) return false;
+        } while (!expired());
+        outDetail = err.isEmpty() ? QStringLiteral("UI element not found") : err;
+        return false;
+    }
+
+    // ClickUiElement
+    const bool useMouseClick = p.value(QStringLiteral("useMouseClick"), false).toBool();
+    QString err;
+    do {
+        if (!serviceEvents()) return false;
+        bool invokedByPattern = false;
+        QRect bounds;
+        bool found = false;
+        if (useMouseClick) {
+            const UiElementInfo info = UiAutomation::findElement(winTitle, name, autoId, ctrlType, &err);
+            found = info.valid;
+            bounds = info.bounds;
+        } else {
+            found = UiAutomation::invokeElement(winTitle, name, autoId, ctrlType, &invokedByPattern, &bounds, &err);
+        }
+        if (found) {
+            if (!bounds.isEmpty()) emit visualHighlight(bounds, QStringLiteral("UI: ") + (!name.isEmpty() ? name : autoId));
+            if (!invokedByPattern) {
+                if (m_options.backgroundMode || !m_platform.input || bounds.isEmpty()) {
+                    outDetail = QStringLiteral("UI element has no invoke pattern and mouse click is unavailable");
+                    return false;
+                }
+                const QPoint pt = applyClickJitter(bounds.center(), bounds);
+                const MouseButton btn = mouseButtonFromString(p.value(QStringLiteral("button"), QStringLiteral("left")).toString());
+                if (!moveMouseHumanized(pt) || !waitScaled(20) ||
+                    !m_platform.input->mouseClick(btn, p.value(QStringLiteral("doubleClick"), false).toBool())) {
+                    outDetail = QStringLiteral("Failed to click UI element bounds");
+                    return false;
+                }
+            }
+            outDetail = invokedByPattern
+                ? QStringLiteral("Invoked UI element '%1'").arg(!name.isEmpty() ? name : autoId)
+                : QStringLiteral("Clicked UI element '%1'").arg(!name.isEmpty() ? name : autoId);
+            return true;
+        }
+        if ((!timeoutMs && !waitForever) || expired()) break;
+        if (!waitInterval(100)) return false;
+    } while (!expired());
+    outDetail = err.isEmpty() ? QStringLiteral("UI element not found") : err;
+    return false;
+}
+
+bool ScriptEngine::executeHttpRequest(const Action& act, QString& outDetail) {
+    const auto& p = act.params;
+    const QString method = expandVariables(p.value(QStringLiteral("method"), QStringLiteral("GET")).toString()).trimmed().toUpper();
+    if (method != QLatin1String("GET") && method != QLatin1String("POST") && method != QLatin1String("PUT") &&
+        method != QLatin1String("DELETE") && method != QLatin1String("PATCH")) {
+        outDetail = QStringLiteral("Unsupported HTTP method: %1").arg(method);
+        return false;
+    }
+    const QString urlStr = expandVariables(p.value(QStringLiteral("url")).toString()).trimmed();
+    const QUrl url(urlStr);
+    if (!url.isValid() ||
+        (url.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) != 0 &&
+         url.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) != 0) ||
+        url.host().isEmpty()) {
+        outDetail = QStringLiteral("HttpRequest requires a valid http:// or https:// URL");
+        return false;
+    }
+    bool timeoutOk = false;
+    const int timeout = expandVariables(p.value(QStringLiteral("timeoutMs"), QStringLiteral("15000")).toString()).toInt(&timeoutOk);
+    if (!timeoutOk || timeout < 100 || timeout > 300000) {
+        outDetail = QStringLiteral("Invalid HTTP timeout (100..300000 ms)");
+        return false;
+    }
+    const QString outVar = p.value(QStringLiteral("var"), QStringLiteral("httpBody")).toString().trimmed();
+    const QString statusVar = p.value(QStringLiteral("statusVar")).toString().trimmed();
+    const bool ignoreStatus = p.value(QStringLiteral("ignoreHttpStatus"), false).toBool();
+
+    if (m_platform.isDryRun) {
+        const QString mockBody = m_mockFiles.contains(method + QLatin1Char(' ') + urlStr)
+            ? m_mockFiles.value(method + QLatin1Char(' ') + urlStr)
+            : m_mockFiles.value(urlStr);
+        const QString mockStatus = m_mockFiles.value(QStringLiteral("status://") + urlStr, QStringLiteral("200"));
+        if (!outVar.isEmpty()) setVariable(outVar, mockBody);
+        if (!statusVar.isEmpty()) setVariable(statusVar, mockStatus);
+        outDetail = QStringLiteral("[dry] HTTP %1 -> %2").arg(method, mockStatus);
+        return true;
+    }
+
+    QNetworkAccessManager nam;
+    QNetworkRequest req(url);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(timeout);
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("OpenAMK/" OPENAMK_VERSION));
+
+    bool hasContentType = false;
+    const QString rawHeaders = expandVariables(p.value(QStringLiteral("headers")).toString()).trimmed();
+    if (!rawHeaders.isEmpty()) {
+        const QJsonDocument hDoc = QJsonDocument::fromJson(rawHeaders.toUtf8());
+        if (hDoc.isObject()) {
+            const QJsonObject obj = hDoc.object();
+            for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+                if (it.key().compare(QLatin1String("Content-Type"), Qt::CaseInsensitive) == 0) hasContentType = true;
+                req.setRawHeader(it.key().toUtf8(), it.value().toVariant().toString().toUtf8());
+            }
+        } else {
+            for (const QString& line : rawHeaders.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                const qsizetype colon = line.indexOf(QLatin1Char(':'));
+                if (colon <= 0) continue;
+                const QString hk = line.left(colon).trimmed();
+                const QString hv = line.mid(colon + 1).trimmed();
+                if (hk.compare(QLatin1String("Content-Type"), Qt::CaseInsensitive) == 0) hasContentType = true;
+                req.setRawHeader(hk.toUtf8(), hv.toUtf8());
+            }
+        }
+    }
+    const QString bodyStr = expandVariables(p.value(QStringLiteral("body")).toString());
+    const QByteArray bodyBytes = bodyStr.toUtf8();
+    const QString ct = expandVariables(p.value(QStringLiteral("contentType")).toString()).trimmed();
+    if (!ct.isEmpty()) {
+        req.setHeader(QNetworkRequest::ContentTypeHeader, ct);
+    } else if (!hasContentType && !bodyBytes.isEmpty()) {
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    }
+
+    QNetworkReply* reply = nam.sendCustomRequest(req, method.toUtf8(), bodyBytes);
+    constexpr qint64 kMaxBytes = 8LL * 1024 * 1024;
+    QByteArray respBody;
+    bool tooLarge = false;
+    bool interrupted = false;
+    const auto drain = [&] {
+        if (tooLarge) return;
+        const QByteArray chunk = reply->readAll();
+        if (chunk.isEmpty()) return;
+        if (respBody.size() + chunk.size() > kMaxBytes) { tooLarge = true; return; }
+        respBody.append(chunk);
+    };
+    QObject::connect(reply, &QNetworkReply::readyRead, reply, [&] {
+        drain();
+        if (tooLarge) reply->abort();
+    });
+    while (!reply->isFinished() && !tooLarge) {
+        drain();
+        if (tooLarge) break;
+        if (!waitInterval(25)) { interrupted = true; break; }
+    }
+    QObject::disconnect(reply, &QNetworkReply::readyRead, nullptr, nullptr);
+    const auto netErr = reply->error();
+    const QString netErrStr = reply->errorString();
+    const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (!tooLarge) drain();
+    if (!reply->isFinished()) reply->abort();
+    reply->deleteLater();
+
+    if (interrupted || m_stopRequested.load() || playbackExpired()) return false;
+    if (tooLarge) { outDetail = QStringLiteral("HTTP response exceeded 8 MiB limit"); return false; }
+
+    if (!statusVar.isEmpty()) setVariable(statusVar, QString::number(httpStatus));
+    if (!outVar.isEmpty()) setVariable(outVar, QString::fromUtf8(respBody));
+    outDetail = QStringLiteral("HTTP %1 -> %2 (%3 bytes)").arg(method).arg(httpStatus).arg(respBody.size());
+    if (httpStatus >= 400 && !ignoreStatus) {
+        outDetail = QStringLiteral("HTTP %1 error (status %2)").arg(method).arg(httpStatus);
+        return false;
+    }
+    if (netErr != QNetworkReply::NoError && !(httpStatus > 0 && ignoreStatus)) {
+        const bool urlHasSecret = p.value(QStringLiteral("url")).toString().contains(QStringLiteral("${SECRET:"));
+        outDetail = urlHasSecret
+            ? QStringLiteral("HTTP %1 failed (network error %2)").arg(method).arg(int(netErr))
+            : QStringLiteral("HTTP %1 failed: %2").arg(method, netErrStr);
+        return false;
+    }
+    return true;
+}
+
+bool ScriptEngine::executeSendNotification(const Action& act, QString& outDetail) {
+    const auto& p = act.params;
+    const QString channel = expandVariables(p.value(QStringLiteral("channel"), QStringLiteral("system")).toString()).trimmed().toLower();
+    const QString title = expandVariables(p.value(QStringLiteral("title"), QStringLiteral("OpenAMK")).toString());
+    const QString text = expandVariables(p.value(QStringLiteral("text")).toString());
+    const QString target = expandVariables(p.value(QStringLiteral("target")).toString()).trimmed();
+    const QString token = expandVariables(p.value(QStringLiteral("token")).toString()).trimmed();
+
+    if (channel == QLatin1String("system")) {
+        emit notificationRequested(title.isEmpty() ? QStringLiteral("OpenAMK") : title, text);
+        outDetail = QStringLiteral("System notification: %1").arg(title);
+        return true;
+    }
+    if (channel == QLatin1String("telegram")) {
+        if (token.isEmpty() || target.isEmpty()) {
+            outDetail = QStringLiteral("Telegram requires Bot Token and Chat ID");
+            return false;
+        }
+        if (m_platform.isDryRun) {
+            outDetail = QStringLiteral("[dry] Telegram notification to chat %1").arg(target);
+            return true;
+        }
+        const QUrl url(QStringLiteral("https://api.telegram.org/bot%1/sendMessage").arg(token));
+        QJsonObject payload;
+        payload.insert(QStringLiteral("chat_id"), target);
+        payload.insert(QStringLiteral("text"), title.isEmpty() ? text : (title + QStringLiteral("\n") + text));
+        QNetworkAccessManager nam;
+        QNetworkRequest req(url);
+        req.setTransferTimeout(15000);
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        QNetworkReply* reply = nam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+        bool interrupted = false;
+        while (!reply->isFinished()) {
+            if (!waitInterval(25)) { interrupted = true; break; }
+        }
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const auto err = reply->error();
+        if (!reply->isFinished()) reply->abort();
+        reply->deleteLater();
+        if (interrupted || m_stopRequested.load() || playbackExpired()) return false;
+        if (err != QNetworkReply::NoError || status >= 400) {
+            outDetail = QStringLiteral("Telegram API failed (status %1)").arg(status);
+            return false;
+        }
+        outDetail = QStringLiteral("Telegram sent to chat %1").arg(target);
+        return true;
+    }
+    if (channel == QLatin1String("webhook")) {
+        const QUrl url(target);
+        if (!url.isValid() ||
+            (url.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) != 0 &&
+             url.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) != 0) ||
+            url.host().isEmpty()) {
+            outDetail = QStringLiteral("Webhook requires a valid http:// or https:// URL");
+            return false;
+        }
+        if (m_platform.isDryRun) {
+            outDetail = QStringLiteral("[dry] Webhook notification to %1").arg(url.host());
+            return true;
+        }
+        const QString combined = title.isEmpty() ? text : (title + QStringLiteral(": ") + text);
+        QJsonObject payload;
+        payload.insert(QStringLiteral("content"), combined);
+        payload.insert(QStringLiteral("text"), combined);
+        payload.insert(QStringLiteral("title"), title);
+        payload.insert(QStringLiteral("message"), text);
+        QNetworkAccessManager nam;
+        QNetworkRequest req(url);
+        req.setTransferTimeout(15000);
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        if (!token.isEmpty()) {
+            req.setRawHeader("Authorization", token.contains(QLatin1Char(' ')) ? token.toUtf8() : (QByteArray("Bearer ") + token.toUtf8()));
+        }
+        QNetworkReply* reply = nam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+        bool interrupted = false;
+        while (!reply->isFinished()) {
+            if (!waitInterval(25)) { interrupted = true; break; }
+        }
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const auto err = reply->error();
+        if (!reply->isFinished()) reply->abort();
+        reply->deleteLater();
+        if (interrupted || m_stopRequested.load() || playbackExpired()) return false;
+        if (err != QNetworkReply::NoError || status >= 400) {
+            outDetail = QStringLiteral("Webhook failed (status %1)").arg(status);
+            return false;
+        }
+        outDetail = QStringLiteral("Webhook sent to %1").arg(url.host());
+        return true;
+    }
+    outDetail = QStringLiteral("Unknown notification channel: %1").arg(channel);
+    return false;
+}
+
 bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nextPcOverride) {
     nextPcOverride = -1;
     auto sp = [this, &act](const char* k, const QString& def = {}) {
@@ -1245,7 +2042,8 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
           act.type != ActionType::MouseDoubleClick && act.type != ActionType::KeyPress &&
           act.type != ActionType::TypeText && act.type != ActionType::PasteText) ||
          act.type == ActionType::PlayRecord || act.type == ActionType::SearchPicture ||
-         act.type == ActionType::IfPictureExists || act.type == ActionType::MouseMoveSmooth ||
+         act.type == ActionType::IfPictureExists || act.type == ActionType::ClickText ||
+         act.type == ActionType::MouseMoveSmooth ||
          (act.type == ActionType::SearchPixelColor && act.params.value("clickOnFound").toBool()))) {
         outDetail = QStringLiteral("This input action does not support background mode");
         return false;
@@ -1309,8 +2107,14 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                 return m_platform.input->postBackgroundClick(hwnd, ip("x"), ip("y"), btn)
                     && (!dbl || m_platform.input->postBackgroundClick(hwnd, ip("x"), ip("y"), btn));
             }
-            if (!sx.isEmpty() && (!m_platform.input->moveMouse(ip("x"), ip("y")) || !waitScaled(10)))
-                return false;
+            if (!sx.isEmpty()) {
+                const QPoint pt = applyClickJitter(QPoint(ip("x"), ip("y")));
+                if (!moveMouseHumanized(pt) || !waitScaled(10)) return false;
+                emit visualHighlight(QRect(pt.x() - 14, pt.y() - 14, 28, 28), dbl ? QStringLiteral("DblClick") : QStringLiteral("Click"));
+            } else {
+                const QPoint cur = m_platform.input->cursorPos();
+                emit visualHighlight(QRect(cur.x() - 14, cur.y() - 14, 28, 28), dbl ? QStringLiteral("DblClick") : QStringLiteral("Click"));
+            }
             return m_platform.input->mouseClick(btn, dbl);
         }
         case ActionType::MouseDown:
@@ -1482,7 +2286,8 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
         case ActionType::IfWindowExists:
         case ActionType::IfPictureExists:
         case ActionType::IfStringContains:
-        case ActionType::IfPixelColor: {
+        case ActionType::IfPixelColor:
+        case ActionType::IfTextOnScreen: {
             bool cond = false;
             QString condErr;
             if (!evaluateCondition(act, cond, &condErr)) {
@@ -1506,6 +2311,27 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
         case ActionType::Else:
             // Only reached when the IF branch executed; jump past END IF
             nextPcOverride = m_elseToEndIf.value(m_pc, m_pc) + 1;
+            return true;
+        case ActionType::Try: {
+            TryFrame tf;
+            tf.tryIndex = m_pc;
+            tf.catchIndex = m_tryToCatch.value(m_pc, -1);
+            tf.endIndex = m_tryToEndTry.value(m_pc, m_pc);
+            tf.loopDepth = int(m_loopStack.size());
+            m_tryStack.append(tf);
+            return true;
+        }
+        case ActionType::Catch:
+            // Only reached when TRY body succeeded without error; jump past END TRY
+            if (!m_tryStack.isEmpty() && m_tryStack.last().catchIndex == m_pc) {
+                m_tryStack.removeLast();
+            }
+            nextPcOverride = m_catchToEndTry.value(m_pc, m_pc) + 1;
+            return true;
+        case ActionType::EndTry:
+            if (!m_tryStack.isEmpty() && m_tryStack.last().endIndex == m_pc) {
+                m_tryStack.removeLast();
+            }
             return true;
         case ActionType::Switch: {
             // A failed conversion also skips the entire block in continue-on-error mode.
@@ -1608,6 +2434,9 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
         case ActionType::ExitLoop: {
             if (m_loopStack.isEmpty()) return true;
             const LoopFrame f = m_loopStack.takeLast();
+            while (!m_tryStack.isEmpty() && m_tryStack.last().tryIndex > f.startIndex) {
+                m_tryStack.removeLast();
+            }
             nextPcOverride = f.endIndex + 1;
             return true;
         }
@@ -1632,6 +2461,9 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                 return false;
             }
             m_loopStack.resize(depth);
+            while (!m_tryStack.isEmpty() && (dest < m_tryStack.last().tryIndex || dest > m_tryStack.last().endIndex)) {
+                m_tryStack.removeLast();
+            }
             nextPcOverride = dest;
             return true;
         }
@@ -1940,9 +2772,12 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
         // Extended Mouse & Pixel Vision
         case ActionType::MouseMoveSmooth: {
             if (!m_platform.input) return false;
-            const QPoint from = m_platform.input->cursorPos();
             const QPoint to(ip("x"), ip("y"));
             const int dur = std::clamp(ip("durationMs", 250), 0, 60000);
+            if (m_options.humanizeMouse && !m_platform.isDryRun) {
+                return moveMouseHumanized(to, dur);
+            }
+            const QPoint from = m_platform.input->cursorPos();
             const int steps = m_platform.isDryRun ? 4 : std::clamp(dur / 12, 1, 240);
             const int stepDelay = steps > 0 ? (dur / steps) : 0;
             for (int s = 1; s <= steps; ++s) {
@@ -2308,6 +3143,20 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                                 m_debugMode && m_stepIntoRequested, outDetail);
         }
 
+        case ActionType::ReadScreenText:
+        case ActionType::ClickText: {
+            bool ignoredCond = false;
+            return executeOcrAction(act, ignoredCond, outDetail);
+        }
+        case ActionType::ClickUiElement:
+        case ActionType::GetUiElementText:
+        case ActionType::WaitUiElement:
+            return executeUiAutomationAction(act, outDetail);
+        case ActionType::HttpRequest:
+            return executeHttpRequest(act, outDetail);
+        case ActionType::SendNotification:
+            return executeSendNotification(act, outDetail);
+
 #define AMK_ACTION(id, schema) case ActionType::id:
 #include "core/DataActions.inc"
 #undef AMK_ACTION
@@ -2376,6 +3225,8 @@ bool ScriptEngine::runSubscript(const QString& rawPath, const QString& argument,
             emitLog(QStringLiteral("[%1] %2").arg(subName, msg));
         });
         connect(subPtr.get(), &ScriptEngine::beepRequested, this, &ScriptEngine::beepRequested);
+        connect(subPtr.get(), &ScriptEngine::visualHighlight, this, &ScriptEngine::visualHighlight);
+        connect(subPtr.get(), &ScriptEngine::notificationRequested, this, &ScriptEngine::notificationRequested);
         subPtr->prepare(subScript, subOpts, true);
         if (subPtr->state() == EngineState::Error) {
             outDetail = QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subPtr->lastError());
@@ -2393,6 +3244,8 @@ bool ScriptEngine::runSubscript(const QString& rawPath, const QString& argument,
     configureSub(sub);
     connect(&sub, &ScriptEngine::logMessage, this, &ScriptEngine::logMessage);
     connect(&sub, &ScriptEngine::beepRequested, this, &ScriptEngine::beepRequested);
+    connect(&sub, &ScriptEngine::visualHighlight, this, &ScriptEngine::visualHighlight);
+    connect(&sub, &ScriptEngine::notificationRequested, this, &ScriptEngine::notificationRequested);
     const ExecutionResult subRes = sub.executeSync(subScript, subOpts);
 
     m_vars = sub.m_vars;
@@ -2475,7 +3328,11 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
             return false;
         }
         if (!subOk) {
-            m_lastError = QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subErr);
+            const QString errMsg = QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subErr);
+            if (tryCatchFailure(errMsg)) {
+                return advance(m_pc);
+            }
+            m_lastError = errMsg;
             if (m_options.stopOnError) {
                 setState(EngineState::Error);
                 emitLog(QStringLiteral("[ERROR] %1").arg(m_lastError));
@@ -2499,8 +3356,9 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
         // A recording may have ended while a button was still down.
         releaseInputs();
         ++m_iteration;
-        m_pc = 0;
+        m_pc = m_startPc;
         m_loopStack.clear();
+        m_tryStack.clear();
         emitLog(QStringLiteral("[LOOP] Iteration #%1").arg(m_iteration));
     }
 
@@ -2524,7 +3382,22 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
     QString detail;
     int nextPcOverride = -1;
     m_skipStepDelay = false;
-    const bool ok = executeAction(act, detail, nextPcOverride);
+    const int maxRetries = std::clamp(act.retryCount, 0, 100);
+    int attempt = 0;
+    bool ok = false;
+    while (true) {
+        detail.clear();
+        nextPcOverride = -1;
+        m_skipStepDelay = false;
+        ok = executeAction(act, detail, nextPcOverride);
+        if (ok || attempt >= maxRetries || m_stopRequested.load() || m_state == EngineState::Completed) break;
+        ++attempt;
+        emitLog(QStringLiteral("   [RETRY %1/%2] %3").arg(attempt).arg(maxRetries).arg(detail));
+        if (act.retryDelayMs > 0 && !waitScaled(act.retryDelayMs)) {
+            ok = false;
+            break;
+        }
+    }
     ++m_stepsExecuted;
     emit stepFinished(curIdx, ok, detail);
 
@@ -2535,7 +3408,11 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
     if (m_stopRequested.load() || m_state == EngineState::Completed) return false;
     if (!ok) {
         releaseInputs();
-        m_lastError = detail.isEmpty() ? QStringLiteral("Action failed at step %1").arg(curIdx + 1) : detail;
+        const QString errMsg = detail.isEmpty() ? QStringLiteral("Action failed at step %1").arg(curIdx + 1) : detail;
+        if (tryCatchFailure(errMsg)) {
+            return advance(m_pc);
+        }
+        m_lastError = errMsg;
         // A failed IF is not a successful match. Never run its body simply
         // because "continue on error" was selected.
         if (m_ifToEndIf.contains(curIdx)) nextPcOverride = m_ifToEndIf.value(curIdx) + 1;

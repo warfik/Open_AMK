@@ -1,8 +1,10 @@
 #include "gui/ToolsDialogs.hpp"
 
 #include "core/Localization.hpp"
+#include "core/SecretsStore.hpp"
 #include "core/Tools.hpp"
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
 #include <QCursor>
 #include <QDialog>
@@ -13,11 +15,13 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QHeaderView>
 #include <QKeySequenceEdit>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QSet>
 #include <QSignalBlocker>
@@ -161,6 +165,18 @@ bool editOptions(QWidget* parent, AppOptions& options) {
     general->addRow(compact);
     auto* updates=check(T("Check for updates on startup","Проверять обновления при запуске","Beim Start nach Updates suchen"),options.checkUpdatesOnStartup);
     general->addRow(updates);
+    auto* themeBox = new QComboBox;
+    themeBox->addItem(T("Light", "Светлая", "Hell"), int(UiTheme::Light));
+    themeBox->addItem(T("Dark", "Тёмная", "Dunkel"), int(UiTheme::Dark));
+    themeBox->addItem(T("System", "Системная", "System"), int(UiTheme::System));
+    themeBox->setCurrentIndex(qBound(0, int(options.theme), 2));
+    general->addRow(T("Theme:", "Тема оформления:", "Design:"), themeBox);
+    auto* minTray = check(T("Minimize to system tray", "Сворачивать в системный трей", "In den Systemtray minimieren"), options.minimizeToTray);
+    general->addRow(minTray);
+    auto* autoRun = check(T("Start automatically with OS (minimized)", "Автозапуск вместе с системой (свёрнутым)", "Automatisch mit dem System starten (minimiert)"), options.autoStart);
+    general->addRow(autoRun);
+    auto* visOverlay = check(T("Show visual debug overlay during playback", "Визуальная подсветка кликов и находок", "Visuelle Hervorhebung bei Wiedergabe"), options.showVisualOverlay);
+    general->addRow(visOverlay);
 
     auto* hotkeys = page("dlg.options.tab_hotkeys");
     const QStringList labels { L("tools.run"), L("tools.stop"), L("tools.pause"), L("tools.record"),
@@ -241,6 +257,10 @@ bool editOptions(QWidget* parent, AppOptions& options) {
         options.enableLog = log->isChecked();
         options.autoLoadLastFile = reopen->isChecked();
         options.checkUpdatesOnStartup = updates->isChecked();
+        options.theme = static_cast<UiTheme>(themeBox->currentData().toInt());
+        options.minimizeToTray = minTray->isChecked();
+        options.autoStart = autoRun->isChecked();
+        options.showVisualOverlay = visOverlay->isChecked();
         options.defaultDelayMs = delay->value();
         options.record.spyMode = minimize->isChecked();
         options.record.spyAutoSave = spySave->isChecked();
@@ -414,6 +434,77 @@ QString validateItems(const QVector<HotkeyBinding>& entries) {
 }
 
 QString validateItems(const QVector<ScheduledTask>&) { return {}; }
+QString validateItems(const QVector<EventTrigger>&) { return {}; }
+
+bool editTrigger(QWidget* parent, EventTrigger& tr) {
+    SettingsDialog dialog(parent, T("Event Trigger", "Триггер события", "Ereignisauslöser"));
+    auto* form = new QFormLayout;
+    dialog.layoutBox->addLayout(form);
+    auto* name = new QLineEdit(tr.name);
+    name->setPlaceholderText(T("Defaults to file name", "По умолчанию — имя файла", "Standardmäßig der Dateiname"));
+    form->addRow(T("Name", "Название", "Name"), name);
+    auto* kind = new QComboBox;
+    kind->addItem(T("Window appeared", "Появление окна", "Fenster erschienen"), "window");
+    kind->addItem(T("File / folder changed", "Изменение файла / папки", "Datei / Ordner geändert"), "file");
+    kind->addItem(T("Clipboard changed", "Изменение буфера обмена", "Zwischenablage geändert"), "clipboard");
+    kind->addItem(T("System idle", "Простой системы", "System inaktiv"), "idle");
+    kind->setCurrentIndex(qMax(0, kind->findData(tr.kind)));
+    form->addRow(T("Event type", "Тип события", "Ereignistyp"), kind);
+
+    auto* targetEdit = new QLineEdit(tr.target);
+    auto* browseTarget = new QPushButton(L("dlg.compile.browse"));
+    browseTarget->setAutoDefault(false);
+    auto* targetRow = new QHBoxLayout;
+    targetRow->addWidget(targetEdit, 1);
+    targetRow->addWidget(browseTarget);
+    form->addRow(T("Target (title / path / text)", "Цель (окно / путь / текст)", "Ziel (Fenster / Pfad / Text)"), targetRow);
+    QObject::connect(browseTarget, &QPushButton::clicked, &dialog, [targetEdit] {
+        const QString f = QFileDialog::getOpenFileName(targetEdit, T("Select file", "Выберите файл", "Datei wählen"), targetEdit->text());
+        if (!f.isEmpty()) targetEdit->setText(QDir::toNativeSeparators(f));
+    });
+    auto* regexBox = check(T("Use regular expression", "Использовать регулярное выражение", "Regulären Ausdruck verwenden"), tr.useRegex);
+    form->addRow(regexBox);
+    auto* idleSpin = number(tr.idleSeconds, 5, 86400, sec());
+    form->addRow(T("Idle threshold", "Время простоя", "Leerlaufzeit"), idleSpin);
+    auto* cooldownSpin = number(tr.cooldownSec, 0, 86400, sec());
+    form->addRow(T("Cooldown", "Пауза между срабатываниями", "Abklingzeit"), cooldownSpin);
+    auto* path = addScriptField(form, tr.scriptPath);
+    auto* enabled = check(enabledLabel(), tr.enabled);
+    form->addRow(enabled);
+
+    auto syncFields = [=] {
+        const QString k = kind->currentData().toString();
+        const bool isIdle = (k == QLatin1String("idle"));
+        const bool isFile = (k == QLatin1String("file"));
+        targetEdit->setEnabled(!isIdle);
+        browseTarget->setVisible(isFile);
+        regexBox->setEnabled(!isIdle && !isFile);
+        idleSpin->setEnabled(isIdle);
+    };
+    QObject::connect(kind, &QComboBox::currentIndexChanged, &dialog, syncFields);
+    syncFields();
+
+    return dialog.run([&]() -> QString {
+        const QString k = kind->currentData().toString();
+        if (k == QLatin1String("file") && targetEdit->text().trimmed().isEmpty()) {
+            return T("Specify a file or folder path to watch.", "Укажите путь к файлу или папке.", "Datei- oder Ordnerpfad angeben.");
+        }
+        if (k == QLatin1String("window") && targetEdit->text().trimmed().isEmpty()) {
+            return T("Specify a window title pattern.", "Укажите заголовок окна.", "Fenstertitel angeben.");
+        }
+        const auto err = checkPath(path, tr.scriptPath);
+        if (!err.isEmpty()) return err;
+        tr.name = name->text().trimmed();
+        if (tr.name.isEmpty()) tr.name = QFileInfo(tr.scriptPath).completeBaseName();
+        tr.kind = k;
+        tr.target = targetEdit->text().trimmed();
+        tr.useRegex = regexBox->isChecked();
+        tr.idleSeconds = idleSpin->value();
+        tr.cooldownSec = cooldownSpin->value();
+        tr.enabled = enabled->isChecked();
+        return {};
+    });
+}
 
 template<class Item, class Columns>
 bool editTable(QWidget* parent, const QString& title, const QStringList& headers,
@@ -533,6 +624,131 @@ bool editTasks(QWidget* parent, QVector<ScheduledTask>& tasks) {
         return QStringList{t.name,t.triggerTime.toString("HH:mm"),t.startDate.toString("dd.MM.yyyy"),mode,
             QString::number(t.runCount)+"/"+(t.runLimit?QString::number(t.runLimit):QString("∞"))};
     }, editTask);
+}
+
+bool editEventTriggers(QWidget* parent, QVector<EventTrigger>& triggers) {
+    return editTable(parent, T("Event Triggers", "Триггеры событий", "Ereignisauslöser"),
+                     { T("Name", "Название", "Name"), T("Event", "Событие", "Ereignis"), T("Target", "Цель", "Ziel") },
+                     triggers,
+                     [](const EventTrigger& tr) {
+        QString k = tr.kind;
+        if (tr.kind == QLatin1String("window")) k = T("Window", "Окно", "Fenster");
+        else if (tr.kind == QLatin1String("file")) k = T("File", "Файл", "Datei");
+        else if (tr.kind == QLatin1String("clipboard")) k = T("Clipboard", "Буфер", "Zwischenablage");
+        else if (tr.kind == QLatin1String("idle")) k = T("Idle %1s", "Простой %1с", "Inaktiv %1s").arg(tr.idleSeconds);
+        return QStringList{tr.name, k, tr.kind == QLatin1String("idle") ? QStringLiteral("—") : tr.target};
+    }, editTrigger);
+}
+
+void editSecrets(QWidget* parent) {
+    QDialog dlg(parent);
+    dlg.setWindowTitle(T("Secrets Manager", "Хранилище секретов", "Geheimnisverwaltung"));
+    dlg.resize(520, 340);
+    auto* lay = new QVBoxLayout(&dlg);
+    lay->addWidget(note(T(
+        "Secrets are encrypted by your OS keychain/DPAPI. Reference them in scripts as ${SECRET:name}.",
+        "Секреты шифруются средствами ОС (DPAPI / Keychain). В сценариях используйте ${SECRET:имя}.",
+        "Geheimnisse werden vom Betriebssystem verschlüsselt. Im Skript als ${SECRET:name} verwenden.")));
+
+    auto* tbl = new QTableWidget(0, 2);
+    tbl->setHorizontalHeaderLabels({T("Secret name", "Имя секрета", "Geheimnisname"),
+                                    T("Placeholder", "Подстановка", "Platzhalter")});
+    tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tbl->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tbl->setSelectionMode(QAbstractItemView::SingleSelection);
+    tbl->verticalHeader()->hide();
+    tbl->horizontalHeader()->setStretchLastSection(true);
+    lay->addWidget(tbl, 1);
+
+    auto* btnRow = new QHBoxLayout;
+    auto* addBtn = new QPushButton(L("dlg.common.add"));
+    auto* editBtn = new QPushButton(T("Edit", "Изменить", "Bearbeiten"));
+    auto* copyBtn = new QPushButton(T("Copy ${SECRET:...}", "Копировать ${SECRET:...}", "${SECRET:...} kopieren"));
+    auto* delBtn = new QPushButton(L("dlg.common.remove"));
+    auto* closeBtn = new QPushButton(L("dlg.common.close"));
+    for (auto* b : {addBtn, editBtn, copyBtn, delBtn, closeBtn}) b->setAutoDefault(false);
+    btnRow->addWidget(addBtn);
+    btnRow->addWidget(editBtn);
+    btnRow->addWidget(copyBtn);
+    btnRow->addWidget(delBtn);
+    btnRow->addStretch();
+    btnRow->addWidget(closeBtn);
+    lay->addLayout(btnRow);
+
+    auto refresh = [&] {
+        const QStringList names = SecretsStore::listNames();
+        tbl->setRowCount(int(names.size()));
+        for (int i = 0; i < names.size(); ++i) {
+            tbl->setItem(i, 0, new QTableWidgetItem(names.at(i)));
+            tbl->setItem(i, 1, new QTableWidgetItem(QStringLiteral("${SECRET:%1}").arg(names.at(i))));
+        }
+        const bool hasSel = tbl->currentRow() >= 0;
+        editBtn->setEnabled(hasSel);
+        copyBtn->setEnabled(hasSel);
+        delBtn->setEnabled(hasSel);
+    };
+    QObject::connect(tbl, &QTableWidget::itemSelectionChanged, &dlg, [&] {
+        const bool hasSel = tbl->currentRow() >= 0;
+        editBtn->setEnabled(hasSel);
+        copyBtn->setEnabled(hasSel);
+        delBtn->setEnabled(hasSel);
+    });
+
+    auto promptSecret = [&](const QString& initialName) {
+        SettingsDialog box(&dlg, initialName.isEmpty()
+            ? T("Add Secret", "Новый секрет", "Geheimnis hinzufügen")
+            : T("Edit Secret", "Изменить секрет", "Geheimnis bearbeiten"));
+        auto* f = new QFormLayout;
+        box.layoutBox->addLayout(f);
+        auto* nameEdit = new QLineEdit(initialName);
+        nameEdit->setReadOnly(!initialName.isEmpty());
+        nameEdit->setPlaceholderText(QStringLiteral("tg_token"));
+        auto* valEdit = new QLineEdit(initialName.isEmpty() ? QString() : SecretsStore::get(initialName).value_or(QString()));
+        valEdit->setEchoMode(QLineEdit::Password);
+        auto* showChk = check(T("Show value", "Показать значение", "Wert anzeigen"), false);
+        QObject::connect(showChk, &QCheckBox::toggled, &box, [valEdit](bool on) {
+            valEdit->setEchoMode(on ? QLineEdit::Normal : QLineEdit::Password);
+        });
+        f->addRow(T("Name", "Имя", "Name"), nameEdit);
+        f->addRow(T("Value", "Значение", "Wert"), valEdit);
+        f->addRow(showChk);
+        if (box.run([&]() -> QString {
+                const QString n = nameEdit->text().trimmed();
+                if (!SecretsStore::isValidName(n)) {
+                    return T("Use letters, digits, _, -, . (1..64 chars).",
+                             "Допустимы латинские буквы, цифры, _, -, . (1..64 симв.).",
+                             "Nur Buchstaben, Ziffern, _, -, . (1..64 Zeichen).");
+                }
+                QString err;
+                if (!SecretsStore::set(n, valEdit->text(), &err)) return err.isEmpty() ? QStringLiteral("Failed to store secret") : err;
+                return {};
+            })) {
+            refresh();
+        }
+    };
+
+    QObject::connect(addBtn, &QPushButton::clicked, &dlg, [&] { promptSecret({}); });
+    QObject::connect(editBtn, &QPushButton::clicked, &dlg, [&] {
+        if (tbl->currentRow() >= 0) promptSecret(tbl->item(tbl->currentRow(), 0)->text());
+    });
+    QObject::connect(tbl, &QTableWidget::cellDoubleClicked, &dlg, [&](int r, int) {
+        if (r >= 0) promptSecret(tbl->item(r, 0)->text());
+    });
+    QObject::connect(copyBtn, &QPushButton::clicked, &dlg, [&] {
+        if (tbl->currentRow() < 0) return;
+        if (auto* cb = QGuiApplication::clipboard()) {
+            cb->setText(tbl->item(tbl->currentRow(), 1)->text());
+        }
+    });
+    QObject::connect(delBtn, &QPushButton::clicked, &dlg, [&] {
+        if (tbl->currentRow() < 0) return;
+        SecretsStore::remove(tbl->item(tbl->currentRow(), 0)->text());
+        refresh();
+    });
+    QObject::connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+
+    refresh();
+    dlg.exec();
 }
 
 namespace {

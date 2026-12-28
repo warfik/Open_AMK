@@ -152,6 +152,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "Failed to load script: " << err.toStdString() << std::endl;
             return 2;
         }
+        if (script.hasPlayOptions) options = script.playOptions;
         loaded = true;
     } else if (auto payload = openamk::Packager::extractForExecutable(QCoreApplication::applicationFilePath(), &err)) {
         script = std::move(payload->script);
@@ -171,6 +172,9 @@ int main(int argc, char* argv[]) {
             std::cerr << "Invalid --repeat count (expected a nonnegative integer)." << std::endl;
             return 2;
         }
+        options.repeatSeconds = 0;
+        options.repeatMinutes = 0;
+        options.repeatMode = (options.repeatCount == 1) ? 0 : 1;
     }
     if (parser.isSet(speedOpt)) {
         bool ok = false;

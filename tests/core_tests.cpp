@@ -1,5 +1,8 @@
 #include "core/Engine.hpp"
+#include "core/OcrEngine.hpp"
+#include "core/SecretsStore.hpp"
 #include "core/Tools.hpp"
+#include "core/UiAutomation.hpp"
 #include "core/Expression.hpp"
 #include "core/PlatformDryRun.hpp"
 #include "core/ScriptIO.hpp"
@@ -1767,6 +1770,423 @@ int main(int argc, char** argv) {
                     CHECK(T("Cannot create temporary update directory.", "Не удалось создать временную папку обновления.", "Temporärer Update-Ordner konnte nicht erstellt werden.") != QStringLiteral("Cannot create temporary update directory."));
                 }
                 Localization::instance().setFollowSystemLanguage(false);
+
+                // --- v1.5.0 Feature Suite Unit Tests ---
+                // 1. .oamk PlayOptions persistence & backward compatibility
+                {
+                    Script poScr = script({act(A::SetVariable, {{"var", "x"}, {"value", "1"}})});
+                    poScr.hasPlayOptions = true;
+                    poScr.playOptions.repeatMode = 2;
+                    poScr.playOptions.repeatCount = 0;
+                    poScr.playOptions.repeatTimeValue = 5;
+                    poScr.playOptions.repeatTimeUnit = 1;
+                    poScr.playOptions.repeatSeconds = 300;
+                    poScr.playOptions.repeatMinutes = 5;
+                    poScr.playOptions.speedPercent = 180;
+                    poScr.playOptions.stopOnError = false;
+                    poScr.playOptions.returnFocus = false;
+                    poScr.playOptions.shutdownAfter = true;
+                    poScr.playOptions.humanizeMouse = true;
+                    poScr.playOptions.clickJitterPx = 6;
+                    poScr.playOptions.delayJitterPercent = 20;
+
+                    const QByteArray bytes = ScriptIO::serializeToJson(poScr);
+                    CHECK(bytes.contains("\"playOptions\""));
+                    Script loadedPo;
+                    QString poErr;
+                    CHECK(ScriptIO::deserializeFromJson(bytes, loadedPo, &poErr));
+                    CHECK(loadedPo.hasPlayOptions);
+                    CHECK(loadedPo.playOptions.repeatMode == 2);
+                    CHECK(loadedPo.playOptions.repeatTimeValue == 5);
+                    CHECK(loadedPo.playOptions.repeatTimeUnit == 1);
+                    CHECK(loadedPo.playOptions.repeatSeconds == 300);
+                    CHECK(loadedPo.playOptions.speedPercent == 180);
+                    CHECK(!loadedPo.playOptions.stopOnError);
+                    CHECK(!loadedPo.playOptions.returnFocus);
+                    CHECK(loadedPo.playOptions.shutdownAfter);
+                    CHECK(loadedPo.playOptions.humanizeMouse);
+                    CHECK(loadedPo.playOptions.clickJitterPx == 6);
+                    CHECK(loadedPo.playOptions.delayJitterPercent == 20);
+
+                    // Backward compatibility: scripts without playOptions load cleanly with hasPlayOptions=false
+                    Script legacyPo = script({act(A::Delay, {{"ms", 5}})});
+                    const QByteArray legacyBytes = ScriptIO::serializeToJson(legacyPo);
+                    CHECK(!legacyBytes.contains("\"playOptions\""));
+                    Script legacyLoaded;
+                    CHECK(ScriptIO::deserializeFromJson(legacyBytes, legacyLoaded));
+                    CHECK(!legacyLoaded.hasPlayOptions);
+                }
+
+                // 2. Try / Catch / EndTry (error caught + inner loop unwound + no-error skips Catch + validation)
+                {
+                    ScriptEngine tcEng(createDryRunPlatform());
+                    const Script tcScr = script({
+                        act(A::SetVariable, {{"var", "reached"}, {"value", "start"}}),
+                        act(A::Try),
+                        act(A::ForLoop, {{"var", "k"}, {"start", "1"}, {"end", "5"}, {"step", "1"}}),
+                        act(A::DivVariable, {{"var", "k"}, {"value", "0"}}), // triggers error inside loop
+                        act(A::EndFor),
+                        act(A::SetVariable, {{"var", "reached"}, {"value", "bad"}}),
+                        act(A::Catch, {{"var", "myErr"}}),
+                        act(A::SetVariable, {{"var", "reached"}, {"value", "caught"}}),
+                        act(A::EndTry),
+                        act(A::SetVariable, {{"var", "after"}, {"value", "ok"}})
+                    });
+                    const auto tcRes = tcEng.executeSync(tcScr);
+                    CHECK(tcRes.success);
+                    CHECK(tcRes.finalVariables.value("reached") == "caught");
+                    CHECK(tcRes.finalVariables.value("myErr").contains("Division by zero"));
+                    CHECK(tcRes.finalVariables.value("after") == "ok");
+
+                    // No error path skips Catch
+                    const Script okTry = script({
+                        act(A::Try),
+                        act(A::SetVariable, {{"var", "v"}, {"value", "good"}}),
+                        act(A::Catch, {{"var", "e"}}),
+                        act(A::SetVariable, {{"var", "v"}, {"value", "wrong"}}),
+                        act(A::EndTry)
+                    });
+                    const auto okRes = tcEng.executeSync(okTry);
+                    CHECK(okRes.success && okRes.finalVariables.value("v") == "good" && !okRes.finalVariables.contains("e"));
+
+                    // Unclosed Try and stray Catch rejected
+                    CHECK(!tcEng.executeSync(script({act(A::Try), act(A::Delay, {{"ms", 1}})})).success);
+                    CHECK(!tcEng.executeSync(script({act(A::Catch, {{"var", "e"}})})).success);
+                }
+
+                // 3. Per-step retryCount / retryDelayMs (JSON round-trip + succeeds on retry + fails after exhaustion)
+                {
+                    class FlakyScreen final : public IScreenCapturer {
+                    public:
+                        int calls = 0;
+                        QRect virtualScreenGeometry() const override { return QRect(0, 0, 10, 10); }
+                        double devicePixelRatio() const override { return 1.0; }
+                        QImage capture(const QRect& = QRect()) override {
+                            ++calls;
+                            QImage img(10, 10, QImage::Format_ARGB32);
+                            img.fill(calls >= 2 ? QColor("#00FF00") : QColor("#000000"));
+                            return img;
+                        }
+                    };
+                    auto flakyPlat = createDryRunPlatform();
+                    auto flakyScr = std::make_shared<FlakyScreen>();
+                    flakyPlat.screen = flakyScr;
+                    ScriptEngine rEng(flakyPlat);
+
+                    Action searchGreen = act(A::SearchPixelColor, {{"color", "#00FF00"}, {"colorTolerance", 2},
+                                                                   {"timeoutMs", 0}, {"onNotFound", "stop"},
+                                                                   {"varX", "gx"}, {"varY", "gy"}});
+                    searchGreen.retryCount = 2;
+                    searchGreen.retryDelayMs = 1;
+                    Script rScript = script({searchGreen});
+                    Script rLoaded;
+                    CHECK(ScriptIO::deserializeFromJson(ScriptIO::serializeToJson(rScript), rLoaded));
+                    CHECK(rLoaded.actions.first().retryCount == 2 && rLoaded.actions.first().retryDelayMs == 1);
+                    const auto rRes = rEng.executeSync(rLoaded);
+                    CHECK(rRes.success && flakyScr->calls == 2 && rRes.finalVariables.value("gx") == "0");
+
+                    // Exhausted retries fail cleanly
+                    Action alwaysBad = act(A::DivVariable, {{"var", "x"}, {"value", "0"}});
+                    alwaysBad.retryCount = 2;
+                    alwaysBad.retryDelayMs = 1;
+                    CHECK(!rEng.executeSync(script({alwaysBad})).success);
+                }
+
+                // 4. OCR actions (dry-run mock + Windows live OcrEngine smoke check)
+                {
+                    auto ocrPlat = createDryRunPlatform();
+                    ScriptEngine ocrEng(ocrPlat);
+                    const Script ocrScr = script({
+                        act(A::WriteFile, {{"path", "ocr://screen"}, {"text", "Welcome Login Submit"}}),
+                        act(A::ReadScreenText, {{"var", "screenTxt"}}),
+                        act(A::IfTextOnScreen, {{"search", "Login"}}),
+                        act(A::SetVariable, {{"var", "sawLogin"}, {"value", "yes"}}),
+                        act(A::ClickText, {{"search", "Submit"}, {"varX", "tx"}, {"varY", "ty"}}),
+                        act(A::EndIf)
+                    });
+                    const auto ocrRes = ocrEng.executeSync(ocrScr);
+                    CHECK(ocrRes.success);
+                    CHECK(ocrRes.finalVariables.value("screenTxt") == "Welcome Login Submit");
+                    CHECK(ocrRes.finalVariables.value("sawLogin") == "yes");
+                    CHECK(!ocrRes.finalVariables.value("tx").isEmpty() && !ocrRes.finalVariables.value("ty").isEmpty());
+
+#if defined(Q_OS_WIN)
+                    // Smoke check native WinRT OCR if an OS OCR language pack is available
+                    // (draw pure pixel blocks — no QFont/QPainter since core_tests uses QCoreApplication)
+                    if (!OcrEngine::availableLanguages().isEmpty()) {
+                        QImage banner(240, 80, QImage::Format_ARGB32);
+                        banner.fill(Qt::white);
+                        for (int y = 20; y < 60; ++y) {
+                            for (int x = 30; x < 38; ++x) banner.setPixelColor(x, y, Qt::black);
+                            for (int x = 60; x < 68; ++x) banner.setPixelColor(x, y, Qt::black);
+                        }
+                        for (int x = 30; x < 68; ++x) {
+                            for (int y = 36; y < 44; ++y) banner.setPixelColor(x, y, Qt::black);
+                        }
+                        const OcrResult liveOcr = OcrEngine::recognizeImage(banner);
+                        CHECK(liveOcr.ok);
+                    }
+#endif
+                }
+
+                // 5. UI Automation actions (dry-run mock)
+                {
+                    ScriptEngine uiEng(createDryRunPlatform());
+                    const Script uiScr = script({
+                        act(A::WriteFile, {{"path", "uia://btnSave"}, {"text", "Save Document"}}),
+                        act(A::WaitUiElement, {{"automationId", "btnSave"}}),
+                        act(A::GetUiElementText, {{"automationId", "btnSave"}, {"var", "btnLbl"}}),
+                        act(A::ClickUiElement, {{"automationId", "btnSave"}})
+                    });
+                    const auto uiRes = uiEng.executeSync(uiScr);
+                    CHECK(uiRes.success && uiRes.finalVariables.value("btnLbl") == "Save Document");
+                }
+
+                // 6. SearchPicture window-relative ROI + disappear mode
+                {
+                    class DisappearScreen final : public IScreenCapturer {
+                    public:
+                        int frame = 0;
+                        QImage withBadge, withoutBadge;
+                        DisappearScreen() {
+                            withoutBadge = QImage(800, 600, QImage::Format_ARGB32);
+                            withoutBadge.fill(Qt::white);
+                            withBadge = withoutBadge;
+                            for (int y = 20; y < 32; ++y)
+                                for (int x = 20; x < 32; ++x)
+                                    withBadge.setPixelColor(x, y, QColor("#e11d48"));
+                        }
+                        QRect virtualScreenGeometry() const override { return QRect(0, 0, 800, 600); }
+                        double devicePixelRatio() const override { return 1.0; }
+                        QImage capture(const QRect& region = QRect()) override {
+                            const QImage& src = (++frame == 1) ? withBadge : withoutBadge;
+                            return region.isEmpty() ? src : src.copy(region.intersected(src.rect()));
+                        }
+                    };
+                    auto dispPlat = createDryRunPlatform();
+                    auto dispScr = std::make_shared<DisappearScreen>();
+                    dispPlat.screen = dispScr;
+                    ScriptEngine dispEng(dispPlat);
+                    Script dScript = script({
+                        act(A::SearchPicture, {{"imageId", "badge"}, {"windowTitle", "DryRun"},
+                                               {"roiX", 10}, {"roiY", 10}, {"roiW", 50}, {"roiH", 50},
+                                               {"similarity", 95}, {"disappear", true}, {"timeoutMs", 2000}})
+                    });
+                    dScript.embeddedImages["badge"] = VisionEngine::encodePng(dispScr->withBadge.copy(20, 20, 12, 12));
+                    const auto dispRes = dispEng.executeSync(dScript);
+                    CHECK(dispRes.success && dispScr->frame >= 2);
+                }
+
+                // 7. HttpRequest & SendNotification (dry-run)
+                {
+                    ScriptEngine netEng(createDryRunPlatform());
+                    QString notifTitle, notifMsg;
+                    QObject::connect(&netEng, &ScriptEngine::notificationRequested, [&](const QString& t, const QString& m) {
+                        notifTitle = t;
+                        notifMsg = m;
+                    });
+                    const Script netScr = script({
+                        act(A::WriteFile, {{"path", "POST https://api.example.com/v1"}, {"text", "{\"ok\":true}"}}),
+                        act(A::WriteFile, {{"path", "status://https://api.example.com/v1"}, {"text", "201"}}),
+                        act(A::HttpRequest, {{"method", "POST"}, {"url", "https://api.example.com/v1"},
+                                             {"body", "{\"hello\":1}"}, {"var", "resp"}, {"statusVar", "code"}}),
+                        act(A::SendNotification, {{"channel", "system"}, {"title", "Done"}, {"text", "All set"}}),
+                        act(A::SendNotification, {{"channel", "telegram"}, {"target", "12345"}, {"token", "tok"}, {"text", "Hi"}}),
+                        act(A::SendNotification, {{"channel", "webhook"}, {"target", "https://hooks.example.com/1"}, {"text", "Hi"}})
+                    });
+                    const auto netRes = netEng.executeSync(netScr);
+                    CHECK(netRes.success);
+                    CHECK(netRes.finalVariables.value("resp") == "{\"ok\":true}");
+                    CHECK(netRes.finalVariables.value("code") == "201");
+                    CHECK(notifTitle == "Done" && notifMsg == "All set");
+                    CHECK(!netEng.executeSync(script({act(A::HttpRequest, {{"method", "GET"}, {"url", "file:///etc/passwd"}})})).success);
+                }
+
+                // 8. SecretsStore round-trip + ${SECRET:name} expansion
+                {
+                    const QString testKey = QStringLiteral("openamk_unit_test_secret");
+                    QString secErr;
+                    CHECK(SecretsStore::set(testKey, QStringLiteral("s3cr3t_val!"), &secErr));
+                    CHECK(SecretsStore::listNames().contains(testKey));
+                    const auto got = SecretsStore::get(testKey);
+                    CHECK(got.has_value() && *got == QStringLiteral("s3cr3t_val!"));
+
+                    ScriptEngine secEng(createDryRunPlatform());
+                    const auto secRes = secEng.executeSync(script({
+                        act(A::SetVariable, {{"var", "expanded"}, {"value", "Bearer ${SECRET:openamk_unit_test_secret}"}})
+                    }));
+                    CHECK(secRes.success && secRes.finalVariables.value("expanded") == "Bearer s3cr3t_val!");
+                    CHECK(SecretsStore::remove(testKey));
+                    CHECK(!SecretsStore::get(testKey).has_value());
+                }
+
+                // 9. Run from selected step (prepare with startIndex) + reject start inside loop
+                {
+                    ScriptEngine fromEng(createDryRunPlatform());
+                    const Script fromScr = script({
+                        act(A::SetVariable, {{"var", "s0"}, {"value", "yes"}}),
+                        act(A::SetVariable, {{"var", "s1"}, {"value", "yes"}}),
+                        act(A::SetVariable, {{"var", "s2"}, {"value", "yes"}})
+                    });
+                    fromEng.prepare(fromScr, {}, false, 1);
+                    while (fromEng.stepOnce()) {}
+                    CHECK(fromEng.state() == EngineState::Completed);
+                    CHECK(!fromEng.variables().contains("s0"));
+                    CHECK(fromEng.variables().value("s1") == "yes" && fromEng.variables().value("s2") == "yes");
+
+                    const Script loopScr = script({
+                        act(A::ForLoop, {{"var", "i"}, {"start", "1"}, {"end", "2"}}),
+                        act(A::Delay, {{"ms", 1}}),
+                        act(A::EndFor)
+                    });
+                    fromEng.prepare(loopScr, {}, false, 1);
+                    CHECK(fromEng.state() == EngineState::Error);
+                }
+
+                // 10. EventTrigger settings round-trip
+                {
+                    const auto savedTriggers = AppSettingsStore::loadEventTriggers();
+                    EventTrigger tr;
+                    tr.name = QStringLiteral("UnitTrigger");
+                    tr.kind = QStringLiteral("clipboard");
+                    tr.target = QStringLiteral("invoice");
+                    tr.cooldownSec = 12;
+                    tr.scriptPath = tmp.path() + QStringLiteral("/t.oamk");
+                    AppSettingsStore::saveEventTriggers({tr});
+                    const auto loadedTr = AppSettingsStore::loadEventTriggers();
+                    CHECK(loadedTr.size() == 1 && loadedTr.first().name == "UnitTrigger" &&
+                          loadedTr.first().kind == "clipboard" && loadedTr.first().cooldownSec == 12);
+                    AppSettingsStore::saveEventTriggers(savedTriggers);
+                }
+
+                // 11. Humanized options execute cleanly
+                {
+                    ScriptEngine humEng(createDryRunPlatform());
+                    PlayOptions humOpts;
+                    humOpts.humanizeMouse = true;
+                    humOpts.clickJitterPx = 5;
+                    humOpts.delayJitterPercent = 25;
+                    const auto humRes = humEng.executeSync(script({
+                        act(A::MouseMoveSmooth, {{"x", "200"}, {"y", "150"}, {"durationMs", "50"}}),
+                        act(A::MouseClick, {{"x", "210"}, {"y", "160"}, {"button", "left"}})
+                    }), humOpts);
+                    CHECK(humRes.success);
+                }
+
+                // 12. OpenAMKRunner respects saved PlayOptions and lets --repeat override it
+                if (argc > 1) {
+                    const QString runnerBin = app.arguments().at(1);
+                    Script runPo = script({act(A::AddVariable, {{"var", "n"}, {"value", "1"}})});
+                    runPo.hasPlayOptions = true;
+                    runPo.playOptions.repeatMode = 1;
+                    runPo.playOptions.repeatCount = 3;
+                    const QString runFile = tmp.path() + QStringLiteral("/runner_po.oamk");
+                    CHECK(ScriptIO::saveToFile(runFile, runPo));
+
+                    QProcess p1;
+                    p1.start(runnerBin, {QStringLiteral("--dry-run"), runFile});
+                    CHECK(p1.waitForFinished(10000) && p1.exitCode() == 0);
+                    CHECK(QString::fromUtf8(p1.readAllStandardOutput()).contains(QStringLiteral("Steps executed: 3")));
+
+                    QProcess p2;
+                    p2.start(runnerBin, {QStringLiteral("--dry-run"), QStringLiteral("--repeat"), QStringLiteral("2"), runFile});
+                    CHECK(p2.waitForFinished(10000) && p2.exitCode() == 0);
+                    CHECK(QString::fromUtf8(p2.readAllStandardOutput()).contains(QStringLiteral("Steps executed: 2")));
+                }
+
+                // 13. v1.5.0 audit regression tests:
+                // 13a. Click jitter preserves non-zero offsetX/offsetY in SearchPicture & ClickText
+                {
+                    QImage screenImg(400, 300, QImage::Format_ARGB32);
+                    screenImg.fill(Qt::white);
+                    for (int y = 50; y < 66; ++y)
+                        for (int x = 60; x < 76; ++x)
+                            screenImg.setPixelColor(x, y, QColor("#2563eb"));
+                    auto jPlat = createDryRunPlatform(screenImg);
+                    ScriptEngine jEng(jPlat);
+                    Script jScr = script({
+                        act(A::SearchPicture, {{"imageId", "box"}, {"similarity", 95}, {"clickOnFound", true},
+                                               {"offsetX", 40}, {"offsetY", 25}, {"varX", "px"}, {"varY", "py"}}),
+                        act(A::WriteFile, {{"path", "ocr://screen"}, {"text", "Alpha"}}),
+                        act(A::ClickText, {{"search", "Alpha"}, {"offsetX", 40}, {"offsetY", 25},
+                                           {"varX", "ox"}, {"varY", "oy"}})
+                    });
+                    jScr.embeddedImages["box"] = VisionEngine::encodePng(screenImg.copy(60, 50, 16, 16));
+                    PlayOptions jOpts;
+                    jOpts.clickJitterPx = 3;
+                    const auto jRes = jEng.executeSync(jScr, jOpts);
+                    CHECK(jRes.success);
+                    // SearchPicture center is around (68, 58) + offset (40, 25) = (108, 83) ± 3
+                    const int px = jRes.finalVariables.value("px").toInt();
+                    const int py = jRes.finalVariables.value("py").toInt();
+                    CHECK(px >= 104 && px <= 112 && py >= 79 && py <= 87);
+                    // Mock ClickText word rect is QRect(10, 10, 40, 16) -> center (29, 17) + (40, 25) = (69, 42) ± 3
+                    const int ox = jRes.finalVariables.value("ox").toInt();
+                    const int oy = jRes.finalVariables.value("oy").toInt();
+                    CHECK(ox >= 65 && ox <= 74 && oy >= 38 && oy <= 47);
+                }
+
+                // 13b. Dry-run ReadScreenText without ocr://screen mock succeeds cleanly without OS OCR
+                {
+                    ScriptEngine dryOcrEng(createDryRunPlatform());
+                    const auto dryOcrRes = dryOcrEng.executeSync(script({
+                        act(A::ReadScreenText, {{"var", "ocrOut"}})
+                    }));
+                    CHECK(dryOcrRes.success && dryOcrRes.finalVariables.contains("ocrOut") && dryOcrRes.finalVariables.value("ocrOut").isEmpty());
+                }
+
+                // 13c. Dry-run static SearchPicture disappear + neverTimeout terminates cleanly
+                {
+                    QImage staticImg(200, 200, QImage::Format_ARGB32);
+                    staticImg.fill(Qt::white);
+                    for (int y = 20; y < 32; ++y)
+                        for (int x = 20; x < 32; ++x)
+                            staticImg.setPixelColor(x, y, QColor("#10b981"));
+                    ScriptEngine statEng(createDryRunPlatform(staticImg));
+                    Script sCont = script({
+                        act(A::SearchPicture, {{"imageId", "dot"}, {"similarity", 95}, {"disappear", true},
+                                               {"neverTimeout", true}, {"onNotFound", "continue"}})
+                    });
+                    sCont.embeddedImages["dot"] = VisionEngine::encodePng(staticImg.copy(20, 20, 12, 12));
+                    CHECK(statEng.executeSync(sCont).success);
+                    sCont.actions[0].params["onNotFound"] = "stop";
+                    CHECK(!statEng.executeSync(sCont).success);
+                }
+
+                // 13d. SecretsStore empty value & Unicode round-trip
+                {
+                    const QString kEmpty = QStringLiteral("openamk_unit_empty_secret");
+                    const QString kUni = QStringLiteral("openamk_unit_unicode_secret");
+                    const QString uniVal = QString::fromUtf8("секрет🔑\nline2");
+                    QString err;
+                    CHECK(SecretsStore::set(kEmpty, QString(), &err));
+                    const auto gotEmpty = SecretsStore::get(kEmpty);
+                    CHECK(gotEmpty.has_value() && gotEmpty->isEmpty());
+                    CHECK(SecretsStore::remove(kEmpty));
+
+                    CHECK(SecretsStore::set(kUni, uniVal, &err));
+                    const auto gotUni = SecretsStore::get(kUni);
+                    CHECK(gotUni.has_value() && *gotUni == uniVal);
+                    CHECK(SecretsStore::remove(kUni));
+                }
+
+                // 13e. HttpRequest redacts ${SECRET:...} from network error messages
+                {
+                    const QString kRedact = QStringLiteral("openamk_unit_redact_secret");
+                    const QString secretToken = QStringLiteral("TopSecretToken987654");
+                    CHECK(SecretsStore::set(kRedact, secretToken));
+                    auto liveNetPlat = createDryRunPlatform();
+                    liveNetPlat.isDryRun = false;
+                    ScriptEngine netRedEng(liveNetPlat);
+                    const auto redRes = netRedEng.executeSync(script({
+                        act(A::HttpRequest, {{"method", "GET"},
+                                             {"url", "http://127.0.0.1:1/${SECRET:openamk_unit_redact_secret}"},
+                                             {"timeoutMs", "1500"}, {"var", "out"}})
+                    }));
+                    CHECK(!redRes.success);
+                    CHECK(!redRes.errorMessage.contains(secretToken));
+                    CHECK(SecretsStore::remove(kRedact));
+                }
             }
         }
     }

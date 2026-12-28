@@ -1,12 +1,17 @@
 #pragma once
 #include "core/Types.hpp"
-#include <QTableWidget>
-#include <QStyledItemDelegate>
+#include "gui/Icons.hpp"
+#include <QDropEvent>
 #include <QMouseEvent>
-#include <QPainter>
-#include <QToolButton>
 #include <QMenu>
+#include <QPainter>
 #include <QScreen>
+#include <QSet>
+#include <QStyledItemDelegate>
+#include <QTableWidget>
+#include <QToolButton>
+#include <algorithm>
+#include <functional>
 
 namespace openamk {
 struct StepNode {
@@ -23,7 +28,7 @@ inline QVector<StepNode> stepOutline(const QVector<Action>& actions){
         auto top=[&]{return levels.last().row<0?A::Comment:actions[levels.last().row].type;};
         auto pop=[&]{if(levels.size()>1)rows[levels.takeLast().row].last=i-1;};
         if((isSwitchBranch(type)||type==A::EndSwitch) && isSwitchBranch(top()))pop();
-        if(type==A::Else || isBlockCloseAction(type))pop();
+        if(type==A::Else || type==A::Catch || isBlockCloseAction(type))pop();
         auto& scope=levels.last();
         StepNode node;
         node.parent=scope.row;
@@ -31,7 +36,7 @@ inline QVector<StepNode> stepOutline(const QVector<Action>& actions){
         if(scope.row>=0)node.number=rows[scope.row].number+'.';
         node.number+=QString::number(++scope.count);
         rows.append(node);
-        if(isBlockOpenAction(type)||type==A::Else||isSwitchBranch(type))levels.append(Level{i,0});
+        if(isBlockOpenAction(type)||type==A::Else||type==A::Catch||isSwitchBranch(type))levels.append(Level{i,0});
     }
     while(levels.size()>1)rows[levels.takeLast().row].last=int(actions.size())-1;
     return rows;
@@ -51,10 +56,11 @@ public:
         painter->save();
         if(opt.state&QStyle::State_Selected)painter->fillRect(QRect(item.rect.right()+1,opt.rect.y(),16,opt.rect.height()),opt.palette.highlight());
         const auto r=marker(opt.rect);
-        painter->setPen(QColor("#8194ab"));
-        painter->setBrush(QColor("#f5faff"));
+        const bool dark = isDarkThemeActive();
+        painter->setPen(dark ? QColor("#536785") : QColor("#8194ab"));
+        painter->setBrush(dark ? QColor("#262e3d") : QColor("#f5faff"));
         painter->drawRect(r.adjusted(0,0,-1,-1));
-        painter->setPen(QColor("#153353"));
+        painter->setPen(dark ? QColor("#e6edf7") : QColor("#153353"));
         painter->drawLine(r.center()-QPoint(3,0),r.center()+QPoint(3,0));
         if(state.toBool())painter->drawLine(r.center()-QPoint(0,3),r.center()+QPoint(0,3));
         painter->restore();
@@ -66,6 +72,60 @@ public:
         if(toggle)toggle(idx.row());
         return true;
     }
+};
+
+class StepsTableWidget final : public QTableWidget {
+public:
+    using QTableWidget::QTableWidget;
+    std::function<void(const QList<int>& rows, int insertBeforeRow)> onRowsMoved;
+
+protected:
+    void mousePressEvent(QMouseEvent* e) override {
+        m_pressedFoldMarker = false;
+        if (e->button() == Qt::LeftButton) {
+            const QModelIndex idx = indexAt(e->position().toPoint());
+            if (idx.isValid() && idx.column() == 0 && idx.data(Qt::UserRole).isValid()) {
+                const QRect rect = visualRect(idx);
+                if (StepDelegate::marker(rect).adjusted(-2, -2, 2, 2).contains(e->position().toPoint())) {
+                    m_pressedFoldMarker = true;
+                }
+            }
+        }
+        QTableWidget::mousePressEvent(e);
+    }
+
+    void startDrag(Qt::DropActions supportedActions) override {
+        if (m_pressedFoldMarker) return;
+        QTableWidget::startDrag(supportedActions);
+    }
+
+    void dropEvent(QDropEvent* e) override {
+        if (e->source() != this || !onRowsMoved) {
+            e->ignore();
+            return;
+        }
+        QSet<int> selSet;
+        for (const auto& idx : selectionModel()->selectedRows()) selSet.insert(idx.row());
+        if (selSet.isEmpty()) {
+            e->ignore();
+            return;
+        }
+        QList<int> rows = selSet.values();
+        std::sort(rows.begin(), rows.end());
+
+        const QModelIndex targetIdx = indexAt(e->position().toPoint());
+        int insertRow = rowCount();
+        if (targetIdx.isValid()) {
+            const auto pos = dropIndicatorPosition();
+            if (pos == QAbstractItemView::BelowItem) insertRow = targetIdx.row() + 1;
+            else insertRow = targetIdx.row();
+        }
+        e->ignore();
+        onRowsMoved(rows, insertRow);
+    }
+
+private:
+    bool m_pressedFoldMarker = false;
 };
 
 class RailButton final:public QToolButton {

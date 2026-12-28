@@ -12,6 +12,7 @@ namespace openamk {
 bool captureScreenTemplate(QWidget* parent, PlatformBackend& platform, QImage& outImage);
 void measureScreenDistance(QWidget* parent, PlatformBackend& platform);
 void showSmartClickHelp(QWidget* parent);
+QRect physicalToLogicalRect(const QRect& physicalRect);
 
 class PictureEditor : public QWidget {
 public:

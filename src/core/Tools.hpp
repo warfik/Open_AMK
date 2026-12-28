@@ -3,7 +3,10 @@
 
 #include "core/Platform.hpp"
 #include "core/Types.hpp"
+#include <QFileSystemWatcher>
+#include <QHash>
 #include <QObject>
+#include <QSet>
 #include <QTimer>
 #include <QVector>
 #include <atomic>
@@ -16,12 +19,16 @@ public:
     static AppOptions load();
     static void save(const AppOptions& opts);
     static void addRecentFile(const QString& path);
+    static bool setAutoStart(bool enabled, QString* errorOut = nullptr);
 
     static QVector<HotkeyBinding> loadHotkeyBindings();
     static void saveHotkeyBindings(const QVector<HotkeyBinding>& list);
 
     static QVector<ScheduledTask> loadScheduledTasks();
     static void saveScheduledTasks(const QVector<ScheduledTask>& list);
+
+    static QVector<EventTrigger> loadEventTriggers();
+    static void saveEventTriggers(const QVector<EventTrigger>& list);
 };
 
 class MouseClickerWorker : public QObject {
@@ -87,6 +94,44 @@ private slots:
 private:
     QTimer m_timer;
     QVector<ScheduledTask> m_tasks;
+};
+
+class TriggerService : public QObject {
+    Q_OBJECT
+public:
+    explicit TriggerService(QObject* parent = nullptr);
+
+    void setTriggers(const QVector<EventTrigger>& triggers);
+    const QVector<EventTrigger>& triggers() const { return m_triggers; }
+    std::function<bool()> canStart;
+    std::function<QVector<WindowInfo>()> listWindows;
+
+    void start();
+    void stop();
+
+signals:
+    void triggerFired(const openamk::EventTrigger& trigger);
+
+private slots:
+    void pollTriggers();
+    void onFileOrDirChanged(const QString& path);
+    void onClipboardChanged();
+
+private:
+    void rebuildFileWatches();
+    bool matchesTarget(const EventTrigger& tr, const QString& text) const;
+    bool canFireTrigger(const EventTrigger& tr, const QDateTime& now) const;
+    void fire(int index, const QDateTime& now);
+
+    QTimer m_timer;
+    QFileSystemWatcher m_watcher;
+    QVector<EventTrigger> m_triggers;
+    QSet<uint64_t> m_seenWindows;
+    bool m_windowsInitialized = false;
+    QHash<QString, bool> m_idleFired;
+    QString m_lastClipboardText;
+    bool m_running = false;
+    bool m_clipboardConnected = false;
 };
 
 } // namespace openamk

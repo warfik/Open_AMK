@@ -1,4 +1,5 @@
 #include "gui/MainWindow.hpp"
+#include "gui/DebugOverlay.hpp"
 #include "gui/ScriptForm.hpp"
 #include "gui/Dialogs.hpp"
 #include "gui/Icons.hpp"
@@ -12,6 +13,7 @@
 #include "core/Vision.hpp"
 
 #include <QImageReader>
+#include <QScopedValueRollback>
 #include <QtWidgets>
 #include "gui/StepOutline.hpp"
 #include <algorithm>
@@ -136,6 +138,7 @@ bool isBlockClose(A t) {
 std::optional<A> matchingBlockEnd(A t) {
     if (isIfAction(t)) return A::EndIf;
     if (t == A::Switch) return A::EndSwitch;
+    if (t == A::Try) return A::EndTry;
     if (t == A::ForLoop) return A::EndFor;
     if (t == A::WhileLoop) return A::EndWhile;
     return std::nullopt;
@@ -150,6 +153,12 @@ int insertStep(Script& draft, int pos, const Action& action) {
             first.params["value"] = "1";
             first.delayMs = 0;
             draft.actions.insert(++pos, first);
+        } else if (action.type == A::Try) {
+            Action catchAct;
+            catchAct.type = A::Catch;
+            catchAct.params["var"] = "lastError";
+            catchAct.delayMs = 0;
+            draft.actions.insert(++pos, catchAct);
         }
         Action endAct;
         endAct.type = *closer;
@@ -194,6 +203,8 @@ QString describeStep(const Action& a) {
         if (a.type==A::IfPictureExists && p.value("conditionClick").toBool()) details << T("Click", "Клик", "Klick");
         int count=p.value("variants").toList().size();
         if(count) details << T("%1 pictures","Образцов %1","%1 Bilder").arg(count+1);
+        if(p.value("disappear").toBool()) details << T("Until gone", "До исчезновения", "Bis weg");
+        if(!p.value("windowTitle").toString().trimmed().isEmpty()) details << p.value("windowTitle").toString().trimmed();
         if(p.value("neverTimeout").toBool()) details << T("Wait until found","Ждать до совпадения","Bis zum Treffer warten");
         if (p.value("rotation360").toBool()) details << QStringLiteral("360°");
         if (p.value("circularMask").toBool()) details << T("Circle", "Круг", "Kreis");
@@ -228,7 +239,7 @@ QString describeStep(const Action& a) {
         if (p.value("neverTimeout").toBool()) details << T("No timeout","Без тайм-аута","Ohne Zeitlimit");
         if (p.value("activate").toBool()) details << T("Activate","Активировать","Aktivieren");
         if (p.value("scanCode").toBool()) details << T("Scan code","Скан-код","Scancode");
-        for (const char* k : {"object","progId","member","form","id","message","var", "expr", "op", "value", "name", "index", "delimiter", "row", "col",
+        for (const char* k : {"object","progId","member","form","id","message","var", "statusVar", "expr", "op", "value", "name", "automationId", "controlType", "method", "channel", "target", "language", "index", "delimiter", "row", "col",
                               "title", "path", "mask", "pattern", "group", "src", "dst", "url", "text", "search", "color",
                               "command", "argument", "key", "button", "windowTitle", "childPath", "x", "y", "dx", "dy", "x1", "y1", "x2",
                               "y2", "delta", "durationMs", "start", "end", "step", "ms", "similarity", "timeoutMs"}) {
@@ -239,6 +250,9 @@ QString describeStep(const Action& a) {
             }
         }
         if (!details.isEmpty()) text += QStringLiteral("    ") + details.join(QStringLiteral("   "));
+    }
+    if (a.retryCount > 0) {
+        text += QStringLiteral("   ·   retry ×%1").arg(a.retryCount);
     }
     return text.simplified();
 }
@@ -379,20 +393,122 @@ Script buildExampleScript() {
     return s;
 }
 
+void MainWindow::setupTray() {
+    if (!QSystemTrayIcon::isSystemTrayAvailable() || QGuiApplication::platformName() == QLatin1String("offscreen")) return;
+    tray = new QSystemTrayIcon(qApp->windowIcon(), this);
+    tray->setToolTip(QStringLiteral("OpenAMK"));
+    auto* trayMenu = new QMenu(this);
+    trayMenu->addAction(T("Show / Hide OpenAMK", "Показать / Скрыть OpenAMK", "OpenAMK anzeigen / ausblenden"), this, [this] {
+        if (isVisible() && !isMinimized()) {
+            hide();
+        } else {
+            showNormal();
+            raise();
+            activateWindow();
+        }
+    });
+    trayMenu->addSeparator();
+    trayMenu->addAction(L("tools.run"), this, [this] { if (!busy()) start(); });
+    trayMenu->addAction(L("tools.pause"), this, [this] { pause(); });
+    trayMenu->addAction(L("tools.stop"), this, [this] { stop(); });
+    trayMenu->addSeparator();
+    trayMenu->addAction(L("file.exit"), this, [this] { close(); });
+    tray->setContextMenu(trayMenu);
+    connect(tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+            showNormal();
+            raise();
+            activateWindow();
+        }
+    });
+    tray->show();
+}
+
+void MainWindow::startMinimized() {
+    if (options.minimizeToTray && tray && tray->isVisible()) {
+        hide();
+    } else {
+        showMinimized();
+    }
+}
+
+void MainWindow::changeEvent(QEvent* event) {
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::WindowStateChange && isMinimized() &&
+        options.minimizeToTray && tray && tray->isVisible() && !playing && !capturing()) {
+        QTimer::singleShot(0, this, [this] { if (isMinimized()) hide(); });
+    }
+}
+
+void MainWindow::refreshVariablesTable(const QMap<QString, QString>& vars, const QMap<QString, QStringList>& arrays) {
+    lastVars = vars;
+    lastArrays = arrays;
+    if (!varTable) return;
+    const bool watchOnly = watchOnlyCheck && watchOnlyCheck->isChecked();
+    QStringList pinned, normal;
+    for (const QString& w : std::as_const(watchVars)) pinned << w;
+    pinned.sort(Qt::CaseInsensitive);
+    if (!watchOnly) {
+        for (auto it = vars.constBegin(); it != vars.constEnd(); ++it) {
+            if (!watchVars.contains(it.key())) normal << it.key();
+        }
+        normal.sort(Qt::CaseInsensitive);
+    }
+    QStringList arrayKeys;
+    if (!watchOnly) {
+        arrayKeys = arrays.keys();
+        arrayKeys.sort(Qt::CaseInsensitive);
+    }
+
+    QSignalBlocker block(varTable);
+    varTable->setRowCount(int(pinned.size() + normal.size() + arrayKeys.size()));
+    int r = 0;
+    auto addVarRow = [&](const QString& name, bool isPinned) {
+        auto* pinItem = new QTableWidgetItem(isPinned ? QStringLiteral("★") : QStringLiteral("☆"));
+        pinItem->setTextAlignment(Qt::AlignCenter);
+        if (isPinned) pinItem->setForeground(QColor(QStringLiteral("#eab308")));
+        auto* nameItem = new QTableWidgetItem(name);
+        nameItem->setData(Qt::UserRole, name);
+        const bool exists = vars.contains(name);
+        auto* valItem = new QTableWidgetItem(exists ? vars.value(name) : QStringLiteral("<unset>"));
+        if (!exists) valItem->setForeground(QColor(QStringLiteral("#64748b")));
+        varTable->setItem(r, 0, pinItem);
+        varTable->setItem(r, 1, nameItem);
+        varTable->setItem(r, 2, valItem);
+        ++r;
+    };
+    for (const QString& k : pinned) addVarRow(k, true);
+    for (const QString& k : normal) addVarRow(k, false);
+    for (const QString& ak : arrayKeys) {
+        const auto& list = arrays.value(ak);
+        auto* pinItem = new QTableWidgetItem(QString());
+        auto* nameItem = new QTableWidgetItem(QStringLiteral("%1[%2]").arg(ak).arg(list.size()));
+        auto* valItem = new QTableWidgetItem(QStringLiteral("[%1]").arg(list.join(QStringLiteral(", "))));
+        varTable->setItem(r, 0, pinItem);
+        varTable->setItem(r, 1, nameItem);
+        varTable->setItem(r, 2, valItem);
+        ++r;
+    }
+}
+
 void MainWindow::setupPlayback() {
     connect(&engine, &ScriptEngine::logMessage, this, [this](const QString& msg) {
         if (options.enableLog && log) log->appendPlainText(msg);
     });
     connect(&engine, &ScriptEngine::variablesChanged, this, [this](const QMap<QString, QString>& vars) {
-        if (!variables) return;
-        QStringList lines;
-        for (auto it = vars.constBegin(); it != vars.constEnd(); ++it) {
-            lines << QStringLiteral("%1 = %2").arg(it.key(), it.value());
+        refreshVariablesTable(vars, engine.arrays());
+    });
+    connect(&engine, &ScriptEngine::visualHighlight, this, [this](const QRect& rect, const QString& label) {
+        if (!options.showVisualOverlay || (dry && dry->isChecked()) || testAttribute(Qt::WA_DontShowOnScreen)) return;
+        if (!overlay) overlay = std::make_unique<DebugOverlay>(nullptr);
+        overlay->flash(rect, label);
+    });
+    connect(&engine, &ScriptEngine::notificationRequested, this, [this](const QString& title, const QString& message) {
+        if (tray && tray->isVisible()) {
+            tray->showMessage(title, message, QSystemTrayIcon::Information, 5000);
+        } else if (status) {
+            status->setText(QStringLiteral("%1: %2").arg(title, message));
         }
-        for (auto it = engine.arrays().constBegin(); it != engine.arrays().constEnd(); ++it) {
-            lines << QStringLiteral("%1[%2] = [%3]").arg(it.key()).arg(it.value().size()).arg(it.value().join(QStringLiteral(", ")));
-        }
-        variables->setPlainText(lines.join(QLatin1Char('\n')));
     });
     connect(&engine, &ScriptEngine::beepRequested, this, [] {
         QApplication::beep();
@@ -453,6 +569,21 @@ void MainWindow::setupPlayback() {
         start(false, task.scriptPath);
     });
     scheduler.start();
+
+    triggers.canStart = [this] {
+        return !busy() && !QApplication::activeModalWidget() && !QApplication::activePopupWidget();
+    };
+    triggers.listWindows = [this] {
+        return native.windows ? native.windows->listWindows() : QVector<WindowInfo>{};
+    };
+    triggers.setTriggers(AppSettingsStore::loadEventTriggers());
+    connect(&triggers, &TriggerService::triggerFired, this, [this](const EventTrigger& tr) {
+        AppSettingsStore::saveEventTriggers(triggers.triggers());
+        if (busy() || tr.scriptPath.isEmpty() || QApplication::activeModalWidget() ||
+            QApplication::activePopupWidget()) return;
+        start(false, tr.scriptPath);
+    });
+    triggers.start();
 
     recordCountdownTimer.setInterval(1000);
     connect(&recordCountdownTimer, &QTimer::timeout, this, [this] {
@@ -561,19 +692,96 @@ bool MainWindow::capturing() const {
     return recording || recordCountdownTimer.isActive();
 }
 
+void MainWindow::saveCurrentTabState() {
+    if (tabs.isEmpty()) tabs.append(TabDocument{});
+    activeTab = qBound(0, activeTab, int(tabs.size()) - 1);
+    auto& doc = tabs[activeTab];
+    doc.script = script;
+    doc.history = history;
+    doc.filename = filename;
+    doc.saved = saved;
+    doc.dirty = dirty;
+    doc.collapsed = collapsed;
+    doc.currentRow = table ? table->currentRow() : -1;
+}
+
+void MainWindow::loadTabState(int index) {
+    if (index < 0 || index >= tabs.size()) return;
+    activeTab = index;
+    const auto& doc = tabs.at(index);
+    const int restoreRow = doc.currentRow;
+    script = doc.script;
+    history = doc.history;
+    filename = doc.filename;
+    saved = doc.saved;
+    dirty = doc.dirty;
+    collapsed = doc.collapsed;
+    applyPlayOptionsToUi(script.hasPlayOptions ? script.playOptions : PlayOptions{});
+    refresh(restoreRow >= 0 ? restoreRow : (script.actions.isEmpty() ? -1 : 0));
+}
+
+void MainWindow::updateTabBar() {
+    if (!tabBar) return;
+    if (tabs.isEmpty()) tabs.append(TabDocument{});
+    activeTab = qBound(0, activeTab, int(tabs.size()) - 1);
+    QSignalBlocker block(tabBar);
+    while (tabBar->count() > tabs.size()) tabBar->removeTab(tabBar->count() - 1);
+    while (tabBar->count() < tabs.size()) tabBar->addTab(QString());
+    for (int i = 0; i < tabs.size(); ++i) {
+        const bool isCur = (i == activeTab);
+        const QString& tabFile = isCur ? filename : tabs.at(i).filename;
+        const QString& tabName = isCur ? script.name : tabs.at(i).script.name;
+        const bool tabDirty = isCur ? dirty : tabs.at(i).dirty;
+        const QString base = tabFile.isEmpty()
+            ? (tabName.isEmpty() || tabName == QLatin1String("Untitled") ? L("app.untitled") : tabName)
+            : QFileInfo(tabFile).fileName();
+        tabBar->setTabText(i, (tabDirty ? QStringLiteral("* ") : QString()) + base);
+        tabBar->setTabToolTip(i, tabFile.isEmpty() ? base : QDir::toNativeSeparators(tabFile));
+    }
+    tabBar->setCurrentIndex(activeTab);
+}
+
+void MainWindow::newTab() {
+    if (busy()) return;
+    saveCurrentTabState();
+    TabDocument fresh;
+    fresh.script.name = L("app.untitled");
+    fresh.history.clear(fresh.script);
+    fresh.saved = ScriptIO::serializeToJson(fresh.script);
+    tabs.append(std::move(fresh));
+    loadTabState(int(tabs.size()) - 1);
+}
+
+void MainWindow::closeTab(int index) {
+    if (busy() || index < 0 || index >= tabs.size()) return;
+    saveCurrentTabState();
+    if (index != activeTab) loadTabState(index);
+    if (!canReplace()) return;
+    if (tabs.size() == 1) {
+        resetDocument({}, {});
+        return;
+    }
+    tabs.removeAt(index);
+    const int nextIdx = qBound(0, index, int(tabs.size()) - 1);
+    loadTabState(nextIdx);
+}
+
 void MainWindow::resetDocument(Script next, const QString& file) {
     collapsed.clear();
     script = std::move(next);
     filename = file;
     if (script.name.isEmpty()) script.name = L("app.untitled");
+    applyPlayOptionsToUi(script.hasPlayOptions ? script.playOptions : PlayOptions{});
     history.clear(script);
     saved = ScriptIO::serializeToJson(script);
     dirty = false;
-    log->clear();
-    variables->clear();
-    details->hide();
-    status->setText(L("app.ready"));
+    if (log) log->clear();
+    refreshVariablesTable({}, {});
+    if (details) details->hide();
+    if (status) status->setText(L("app.ready"));
     refresh(script.actions.isEmpty() ? -1 : 0);
+    saveCurrentTabState();
+    updateTabBar();
 }
 
 void MainWindow::rememberFile() {
@@ -586,23 +794,36 @@ void MainWindow::rememberFile() {
 }
 
 bool MainWindow::load(const QString& file) {
-    if (!canReplace()) return false;
+    if (busy()) return false;
+    const QString absPath = QFileInfo(file).absoluteFilePath();
+    saveCurrentTabState();
+    for (int i = 0; i < tabs.size(); ++i) {
+        if (!tabs.at(i).filename.isEmpty() && tabs.at(i).filename == absPath) {
+            loadTabState(i);
+            return true;
+        }
+    }
     Script loaded;
     QString err;
     if (!ScriptIO::loadFromFile(file, loaded, &err)) {
         showError(L("msg.file_error").arg(err));
         return false;
     }
+    const bool currentBlank = script.actions.isEmpty() && filename.isEmpty() && !dirty;
+    if (!currentBlank) {
+        newTab();
+    }
     if (file.endsWith(".amk",Qt::CaseInsensitive)) {
         loaded.name=QFileInfo(file).completeBaseName();
         resetDocument(std::move(loaded),{});
         dirty=true;
         dry->setChecked(true);
+        saveCurrentTabState();
         syncState();
         status->setText(T("AMK import · verify steps before live playback","Импорт AMK · проверьте шаги перед запуском","AMK-Import · Schritte vor Ausführung prüfen"));
         return true;
     }
-    resetDocument(std::move(loaded), QFileInfo(file).absoluteFilePath());
+    resetDocument(std::move(loaded), absPath);
     rememberFile();
     return true;
 }
@@ -628,6 +849,8 @@ bool MainWindow::save(bool choose) {
         }
     }
     Script draft = script;
+    draft.hasPlayOptions = true;
+    draft.playOptions = playOptions();
     if (draft.name.isEmpty() || draft.name == QStringLiteral("Untitled") || draft.name == L("app.untitled") ||
         (!filename.isEmpty() && QFileInfo(filename).completeBaseName() == draft.name)) {
         draft.name = QFileInfo(path).completeBaseName();
@@ -642,6 +865,8 @@ bool MainWindow::save(bool choose) {
     saved = ScriptIO::serializeToJson(script);
     dirty = false;
     rememberFile();
+    saveCurrentTabState();
+    updateTabBar();
     syncState();
     return true;
 }
@@ -828,7 +1053,7 @@ void MainWindow::insertWithParams(ActionType type, const QVariantMap& initialPar
     if (busy()) return;
     Action a;
     a.type = type;
-    a.delayMs = (type == A::Comment || isBlockClose(type) || type == A::Else || isSwitchBranch(type))
+    a.delayMs = (type == A::Comment || isBlockClose(type) || type == A::Else || type == A::Catch || isSwitchBranch(type))
                     ? 0
                     : options.defaultDelayMs;
     a.params = initialParams;
@@ -850,7 +1075,7 @@ void MainWindow::insert(ActionType type, bool snip) {
     }
     Action a;
     a.type = type;
-    a.delayMs = (type == A::Comment || isBlockClose(type) || type == A::Else || isSwitchBranch(type))
+    a.delayMs = (type == A::Comment || isBlockClose(type) || type == A::Else || type == A::Catch || isSwitchBranch(type))
                     ? 0
                     : options.defaultDelayMs;
     if (type == A::Delay) a.params.insert(QStringLiteral("ms"), options.defaultDelayMs);
@@ -970,8 +1195,9 @@ void MainWindow::refresh(int focusRow) {
         delayItem->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
 
         if (!a.enabled) {
-            const QColor muted(QStringLiteral("#4d5f75"));
-            const QColor disabledRowBg(QStringLiteral("#f2f5fa"));
+            const bool dark = isDarkThemeActive();
+            const QColor muted(dark ? QStringLiteral("#7f8ea6") : QStringLiteral("#4d5f75"));
+            const QColor disabledRowBg(dark ? QStringLiteral("#1a202b") : QStringLiteral("#f2f5fa"));
             QFont f = stepItem->font();
             f.setItalic(true);
             for (auto* cell : {stepItem, descItem, delayItem}) {
@@ -994,10 +1220,14 @@ void MainWindow::refresh(int focusRow) {
 void MainWindow::syncState() {
     const QString base = filename.isEmpty() ? L("app.untitled") : QFileInfo(filename).fileName();
     setWindowTitle((dirty ? QStringLiteral("* ") : QString()) + base + QStringLiteral(" — ") + L("app.title"));
+    updateTabBar();
 
     const bool isRec = capturing();
     const bool isBusy = busy();
     const bool isPlaying = active();
+    if (tabBar) tabBar->setEnabled(!isBusy);
+    if (newTabBtn) newTabBtn->setEnabled(!isBusy);
+    if (table) table->setDragEnabled(!isBusy);
     if (playPanel && playPanel->parentWidget()) playPanel->parentWidget()->setEnabled(!isBusy);
     const bool hasSel = table->selectionModel()->hasSelection();
 
@@ -1141,6 +1371,148 @@ void MainWindow::move(int direction) {
     for (int row : rows)
         selection.select(table->model()->index(row + direction, 0), table->model()->index(row + direction, 2));
     table->selectionModel()->select(selection, QItemSelectionModel::ClearAndSelect);
+}
+
+void MainWindow::moveRowsTo(const QList<int>& rows, int insertBeforeRow) {
+    if (rows.isEmpty() || script.actions.isEmpty()) return;
+    const auto outline = stepOutline(script.actions);
+    QSet<int> expanded;
+    for (int r : rows) {
+        if (r < 0 || r >= script.actions.size()) continue;
+        expanded.insert(r);
+        if (collapsed.contains(script.actions.at(r).id) && outline.at(r).last > r) {
+            for (int k = r + 1; k <= outline.at(r).last && k < script.actions.size(); ++k) {
+                expanded.insert(k);
+            }
+        }
+    }
+    QList<int> toMove = expanded.values();
+    std::sort(toMove.begin(), toMove.end());
+    if (toMove.isEmpty()) return;
+
+    int target = std::clamp(insertBeforeRow, 0, int(script.actions.size()));
+    int removedBefore = 0;
+    for (int r : toMove) {
+        if (r < target) ++removedBefore;
+    }
+    const int dest = target - removedBefore;
+    if (dest == toMove.first() && toMove.last() - toMove.first() + 1 == toMove.size()) return;
+
+    Script draft = script;
+    QVector<Action> moved;
+    moved.reserve(toMove.size());
+    for (int r : toMove) moved.append(draft.actions.at(r));
+    for (int i = toMove.size() - 1; i >= 0; --i) draft.actions.removeAt(toMove.at(i));
+    for (int i = 0; i < moved.size(); ++i) draft.actions.insert(dest + i, moved.at(i));
+    commit(std::move(draft), dest);
+    QItemSelection selection;
+    for (int i = 0; i < moved.size(); ++i) {
+        const int r = dest + i;
+        if (r >= 0 && r < table->rowCount() && !table->isRowHidden(r)) {
+            selection.select(table->model()->index(r, 0), table->model()->index(r, 2));
+        }
+    }
+    if (!selection.isEmpty()) {
+        table->selectionModel()->select(selection, QItemSelectionModel::ClearAndSelect);
+    }
+}
+
+void MainWindow::findReplace() {
+    if (script.actions.isEmpty()) return;
+    QDialog d(this);
+    d.setWindowTitle(T("Find and Replace", "Найти и заменить", "Suchen und Ersetzen"));
+    d.resize(440, 170);
+    auto* lay = new QVBoxLayout(&d);
+    auto* f = new QFormLayout;
+    auto* findEdit = new QLineEdit(search);
+    auto* replEdit = new QLineEdit;
+    auto* csBox = new QCheckBox(T("Case Sensitive", "Учитывать регистр", "Groß-/Kleinschreibung"));
+    csBox->setChecked(caseSensitive);
+    auto* selBox = new QCheckBox(L("dlg.batch.selected_only"));
+    selBox->setEnabled(!selected().isEmpty());
+    f->addRow(L("dlg.find.prompt"), findEdit);
+    f->addRow(T("Replace with:", "Заменить на:", "Ersetzen durch:"), replEdit);
+    f->addRow(csBox);
+    f->addRow(selBox);
+    lay->addLayout(f);
+
+    auto* row = new QHBoxLayout;
+    auto* replNextBtn = new QPushButton(T("Replace Next", "Заменить далее", "Nächstes ersetzen"));
+    auto* replAllBtn = new QPushButton(T("Replace All", "Заменить все", "Alle ersetzen"));
+    auto* closeBtn = new QPushButton(L("dlg.common.close"));
+    row->addWidget(replNextBtn);
+    row->addWidget(replAllBtn);
+    row->addStretch();
+    row->addWidget(closeBtn);
+    lay->addLayout(row);
+
+    auto doReplace = [&](bool all) {
+        const QString needle = findEdit->text();
+        if (needle.isEmpty()) return;
+        const QString replacement = replEdit->text();
+        const Qt::CaseSensitivity cs = csBox->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        search = needle;
+        caseSensitive = csBox->isChecked();
+
+        QList<int> indices;
+        if (selBox->isChecked() && !selected().isEmpty()) {
+            indices = selected();
+        } else {
+            for (int i = 0; i < script.actions.size(); ++i) indices.append(i);
+        }
+        if (indices.isEmpty()) return;
+
+        Script draft = script;
+        int total = 0;
+        int lastRow = table->currentRow();
+        const int startPos = std::max(0, table->currentRow());
+        const int countIdx = int(indices.size());
+        int offset = 0;
+        if (!all) {
+            for (int k = 0; k < countIdx; ++k) {
+                if (indices.at(k) >= startPos) { offset = k; break; }
+            }
+        }
+        for (int step = 0; step < countIdx; ++step) {
+            const int idx = indices.at((offset + step) % countIdx);
+            Action& a = draft.actions[idx];
+            bool hit = false;
+            if (a.comment.contains(needle, cs)) {
+                total += a.comment.count(needle, cs);
+                a.comment.replace(needle, replacement, cs);
+                hit = true;
+            }
+            for (auto it = a.params.begin(); it != a.params.end(); ++it) {
+                const QString k = it.key();
+                if (k == QLatin1String("imageId") || k == QLatin1String("neighborImageId") || k == QLatin1String("png")) continue;
+                if (it.value().typeId() != QMetaType::QString) continue;
+                QString v = it.value().toString();
+                if (v.contains(needle, cs)) {
+                    total += v.count(needle, cs);
+                    v.replace(needle, replacement, cs);
+                    it.value() = v;
+                    hit = true;
+                }
+            }
+            if (hit) {
+                lastRow = idx;
+                if (!all) break;
+            }
+        }
+        if (total > 0) {
+            commit(std::move(draft), lastRow);
+            status->setText(T("Replaced %1 occurrence(s).", "Заменено совпадений: %1.", "%1 Treffer ersetzt.").arg(total));
+        } else {
+            status->setText(T("Not found: %1", "Не найдено: %1", "Nicht gefunden: %1").arg(needle));
+        }
+    };
+
+    connect(replNextBtn, &QPushButton::clicked, &d, [&] { doReplace(false); });
+    connect(replAllBtn, &QPushButton::clicked, &d, [&] { doReplace(true); });
+    connect(closeBtn, &QPushButton::clicked, &d, &QDialog::accept);
+    findEdit->selectAll();
+    findEdit->setFocus();
+    d.exec();
 }
 
 void MainWindow::find(bool next) {
@@ -1508,8 +1880,11 @@ void MainWindow::showLog(bool debug) {
 
 PlayOptions MainWindow::playOptions() const {
     PlayOptions o;
-    o.repeatCount = timeMode->isChecked() ? 0 : countMode->isChecked() ? count->value() : 1;
-    if (timeMode->isChecked()) {
+    o.repeatMode = timeMode->isChecked() ? 2 : (countMode->isChecked() ? 1 : 0);
+    o.repeatCount = (o.repeatMode == 2) ? 0 : (o.repeatMode == 1 ? count->value() : 1);
+    o.repeatTimeValue = minutes ? minutes->value() : 1;
+    o.repeatTimeUnit = timeUnit ? timeUnit->currentIndex() : 1;
+    if (o.repeatMode == 2) {
         const int mult = timeUnit ? timeUnit->currentData().toInt() : 60;
         const qint64 secs = std::min<qint64>(qint64(minutes->value()) * mult, 86400LL * 30LL);
         o.repeatSeconds = int(secs);
@@ -1521,10 +1896,44 @@ PlayOptions MainWindow::playOptions() const {
     o.speedPercent = speed->value();
     o.backgroundMode = background->isChecked();
     o.stopOnError = stopOnError->isChecked();
+    o.returnFocus = returnFocus ? returnFocus->isChecked() : true;
+    o.shutdownAfter = shutdownAfter && shutdownAfter->isChecked();
     o.logExecution = options.enableLog;
     o.showStatusWindow = options.showStatusWindow;
     o.defaultDelayMs = options.defaultDelayMs;
+    o.humanizeMouse = humanizeMouse && humanizeMouse->isChecked();
+    o.clickJitterPx = clickJitter ? clickJitter->value() : 0;
+    o.delayJitterPercent = delayJitter ? delayJitter->value() : 0;
     return o;
+}
+
+void MainWindow::applyPlayOptionsToUi(const PlayOptions& o) {
+    if (!once || !countMode || !timeMode || !count || !minutes || !timeUnit || !speed) return;
+    QScopedValueRollback guard(syncingPlayOptions, true);
+    const int mode = qBound(0, o.repeatMode, 2);
+    (mode == 2 ? timeMode : mode == 1 ? countMode : once)->setChecked(true);
+    count->setValue(mode == 1 ? std::max(0, o.repeatCount) : (o.repeatCount > 1 ? o.repeatCount : 10));
+    minutes->setValue(std::clamp(o.repeatTimeValue, 1, 99999));
+    timeUnit->setCurrentIndex(qBound(0, o.repeatTimeUnit, 2));
+    count->setEnabled(mode == 1);
+    minutes->setEnabled(mode == 2);
+    timeUnit->setEnabled(mode == 2);
+    speed->setValue(std::clamp(o.speedPercent, 10, 1000));
+    if (background) background->setChecked(o.backgroundMode);
+    if (stopOnError) stopOnError->setChecked(o.stopOnError);
+    if (returnFocus) returnFocus->setChecked(o.returnFocus);
+    if (shutdownAfter) shutdownAfter->setChecked(o.shutdownAfter);
+    if (humanizeMouse) humanizeMouse->setChecked(o.humanizeMouse);
+    if (clickJitter) clickJitter->setValue(std::clamp(o.clickJitterPx, 0, 50));
+    if (delayJitter) delayJitter->setValue(std::clamp(o.delayJitterPercent, 0, 80));
+}
+
+void MainWindow::syncPlayOptionsToScript() {
+    if (syncingPlayOptions) return;
+    script.hasPlayOptions = true;
+    script.playOptions = playOptions();
+    dirty = (ScriptIO::serializeToJson(script) != saved);
+    syncState();
 }
 
 void MainWindow::showFloatingStopPill(const QString& labelText, bool forRecording) {
@@ -1535,15 +1944,21 @@ void MainWindow::showFloatingStopPill(const QString& labelText, bool forRecordin
     auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), pill);
     connect(escape, &QShortcut::activated, this, [this] { stop(); });
     pill->setObjectName(QStringLiteral("stopPill"));
-    pill->setStyleSheet(
-        "QWidget#stopPill{background:#ffffff;border:1px solid #2563eb;border-radius:4px;}"
-        "QLabel{background:transparent;border:none;color:#142538;font-weight:600;padding:0 3px;}"
-        "QPushButton{border:1px solid #9eb2cc;border-radius:3px;padding:2px 8px;background:#f5f8fd;color:#142538;font-weight:600;}"
-        "QPushButton:hover{background:#fee2e2;border-color:#dc2626;color:#881313;}"
-        "QPushButton:pressed{background:#fecaca;border-color:#b91c1c;color:#7f1d1d;}"
-        "QToolButton{border:1px solid #9eb2cc;border-radius:3px;padding:2px 5px;background:#f5f8fd;color:#142538;font-weight:600;}"
-        "QToolButton:hover{background:#e3eeff;border-color:#2463cc;color:#0f2847;}"
-        "QToolButton:pressed{background:#cfe2ff;border-color:#1c4ea8;color:#0d2340;}");
+    pill->setStyleSheet(isDarkThemeActive()
+        ? "QWidget#stopPill{background:#1e2430;border:1px solid #3b82f6;border-radius:4px;}"
+          "QLabel{background:transparent;border:none;color:#e6edf7;font-weight:600;padding:0 3px;}"
+          "QPushButton{border:1px solid #445470;border-radius:3px;padding:2px 8px;background:#273042;color:#e6edf7;font-weight:600;}"
+          "QPushButton:hover{background:#5c1d24;border-color:#ef4444;color:#fecaca;}"
+          "QToolButton{border:1px solid #445470;border-radius:3px;padding:2px 5px;background:#273042;color:#e6edf7;font-weight:600;}"
+          "QToolButton:hover{background:#313e57;border-color:#60a5fa;color:#ffffff;}"
+        : "QWidget#stopPill{background:#ffffff;border:1px solid #2563eb;border-radius:4px;}"
+          "QLabel{background:transparent;border:none;color:#142538;font-weight:600;padding:0 3px;}"
+          "QPushButton{border:1px solid #9eb2cc;border-radius:3px;padding:2px 8px;background:#f5f8fd;color:#142538;font-weight:600;}"
+          "QPushButton:hover{background:#fee2e2;border-color:#dc2626;color:#881313;}"
+          "QPushButton:pressed{background:#fecaca;border-color:#b91c1c;color:#7f1d1d;}"
+          "QToolButton{border:1px solid #9eb2cc;border-radius:3px;padding:2px 5px;background:#f5f8fd;color:#142538;font-weight:600;}"
+          "QToolButton:hover{background:#e3eeff;border-color:#2463cc;color:#0f2847;}"
+          "QToolButton:pressed{background:#cfe2ff;border-color:#1c4ea8;color:#0d2340;}");
     auto* hl = new QHBoxLayout(pill);
     hl->setContentsMargins(6, 3, 6, 3);
     hl->setSpacing(4);
@@ -1640,20 +2055,38 @@ void MainWindow::refreshPlaybackProgressUi() {
     }
 }
 
-void MainWindow::start(bool debug, const QString& externalFile) {
+void MainWindow::start(bool debug, const QString& externalFile, int startIndex) {
     if (busy() || QApplication::activeModalWidget()) return;
 
     Script target = script;
-    external = !externalFile.isEmpty();
-    if (external) {
+    const bool isExt = !externalFile.isEmpty();
+    if (isExt) {
         QString err;
         if (!ScriptIO::loadFromFile(externalFile, target, &err)) {
             showError(L("msg.file_error").arg(err));
-            external = false;
             return;
         }
     }
+    startScript(std::move(target), debug, isExt ? externalFile : filename, startIndex, isExt);
+}
 
+void MainWindow::runSelectedSteps() {
+    if (busy() || QApplication::activeModalWidget()) return;
+    const auto rows = selected();
+    if (rows.isEmpty()) return;
+    Script subset;
+    subset.name = script.name;
+    for (int r : rows) {
+        if (r >= 0 && r < script.actions.size()) subset.actions.append(script.actions.at(r));
+    }
+    for (const QString& id : referencedImages(subset.actions)) {
+        if (script.embeddedImages.contains(id)) subset.embeddedImages.insert(id, script.embeddedImages.value(id));
+    }
+    startScript(std::move(subset), false, filename, 0, true);
+}
+
+void MainWindow::startScript(Script target, bool debug, const QString& baseFile, int startIndex, bool isExternal) {
+    external = isExternal;
     if (target.actions.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("OpenAMK"),
             T("There is no Action, please create some Actions first!",
@@ -1664,14 +2097,16 @@ void MainWindow::start(bool debug, const QString& externalFile) {
     }
 
     if (log) log->clear();
-    if (variables) variables->clear();
+    refreshVariablesTable({}, {});
     if (options.enableLog || debug) showLog(debug);
 
     engine.setPlatform(dry->isChecked() ? createDryRunPlatform() : native);
-    const QString scriptFile = external ? externalFile : filename;
-    engine.setBaseDirectory(scriptFile.isEmpty() ? QDir::currentPath() : QFileInfo(scriptFile).absolutePath());
-    const PlayOptions opts = playOptions();
-    engine.prepare(target, opts, debug);
+    engine.setBaseDirectory(baseFile.isEmpty() ? QDir::currentPath() : QFileInfo(baseFile).absolutePath());
+    PlayOptions opts = (isExternal && target.hasPlayOptions) ? target.playOptions : playOptions();
+    opts.logExecution = options.enableLog;
+    opts.showStatusWindow = options.showStatusWindow;
+    opts.defaultDelayMs = options.defaultDelayMs;
+    engine.prepare(target, opts, debug, startIndex);
     if (engine.state() == EngineState::Error || engine.state() == EngineState::Completed) {
         external = false;
         const auto error = engine.state() == EngineState::Error ? engine.lastError() : QString();
@@ -1682,10 +2117,7 @@ void MainWindow::start(bool debug, const QString& externalFile) {
     }
     playing = true;
     debugPlayback = debug;
-    showRepeatRemaining = (timeMode && timeMode->isChecked()) ||
-                          (countMode && countMode->isChecked()) ||
-                          opts.repeatSeconds > 0 || opts.repeatMinutes > 0 ||
-                          opts.repeatCount != 1;
+    showRepeatRemaining = opts.repeatMode != 0 || opts.repeatSeconds > 0 || opts.repeatMinutes > 0 || opts.repeatCount != 1;
     bindShortcuts();
     const QString initialRem = playbackRemainingText();
     const QString initialPlayText = initialRem.isEmpty()
@@ -1693,13 +2125,13 @@ void MainWindow::start(bool debug, const QString& externalFile) {
         : (L("msg.playing") + QStringLiteral("  ·  ") + initialRem);
     status->setText(debug ? T("F7 Step Into · F8/F10 Step Over · F6 Run", "F7 шаг внутрь · F8/F10 шаг поверх · F6 старт", "F7 Hinein · F8/F10 Überspringen · F6 Start")
                           : initialPlayText);
-    if (debug) table->selectRow(0);
+    if (debug && !external && startIndex >= 0 && startIndex < table->rowCount()) table->selectRow(startIndex);
 
     if (options.showStatusWindow && !debug && !dry->isChecked()) {
         showFloatingStopPill(initialPlayText, false);
     }
 
-    if (!debug && !dry->isChecked() && !background->isChecked()) {
+    if (!debug && !dry->isChecked() && !opts.backgroundMode) {
         showMinimized();
     }
     // Let the script own its delays, without a 40 ms penalty on every step.
@@ -1732,7 +2164,7 @@ void MainWindow::runStep(bool manual, bool stepInto) {
         tick.setInterval(40);
         hideFloatingStopPill();
         bindShortcuts();
-        if (returnFocus->isChecked() && isMinimized()) {
+        if (returnFocus->isChecked() && (isMinimized() || isHidden())) {
             showNormal();
             raise();
             activateWindow();
@@ -1744,7 +2176,7 @@ void MainWindow::runStep(bool manual, bool stepInto) {
             status->setText(L("msg.stopped"));
         } else {
             status->setText(L("msg.finished"));
-            if (!manual && !dry->isChecked() && shutdownAfter && shutdownAfter->isChecked()) {
+            if (!manual && !dry->isChecked() && engine.playOptions().shutdownAfter) {
                 QTimer::singleShot(0, this, [this] { triggerShutdownCountdown(); });
             }
         }
@@ -1795,7 +2227,7 @@ void MainWindow::stop() {
     hideFloatingStopPill();
     bindShortcuts();
     status->setText(L("msg.stopped"));
-    if (returnFocus->isChecked() && isMinimized()) {
+    if (returnFocus->isChecked() && (isMinimized() || isHidden())) {
         showNormal();
         raise();
         activateWindow();
@@ -1976,12 +2408,19 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         return;
     }
     pendingClose = false;
-    if (!canReplace()) {
-        event->ignore();
-        return;
+    saveCurrentTabState();
+    for (int i = 0; i < tabs.size(); ++i) {
+        if (!tabs.at(i).dirty) continue;
+        if (i != activeTab) loadTabState(i);
+        if (!canReplace()) {
+            event->ignore();
+            return;
+        }
+        saveCurrentTabState();
     }
     options.lastFilePath = filename;
     AppSettingsStore::save(options);
+    if (tray) tray->hide();
     event->accept();
 }
 

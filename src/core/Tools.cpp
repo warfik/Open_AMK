@@ -1,19 +1,31 @@
 #include "core/Tools.hpp"
 #include "core/Localization.hpp"
+#include "core/Updater.hpp"
 
+#include <QClipboard>
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QGuiApplication>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
+#include <QSaveFile>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QThread>
 #include <algorithm>
 #include <limits>
 #include <utility>
 #ifdef Q_OS_WIN
 #include <windows.h>
+#elif defined(Q_OS_MACOS)
+#include <CoreGraphics/CoreGraphics.h>
 #endif
 
 namespace openamk {
@@ -31,6 +43,11 @@ AppOptions AppSettingsStore::load() {
     o.defaultDelayMs = s.value(QStringLiteral("general/defaultDelayMs"), 1000).toInt();
     o.autoLoadLastFile = s.value(QStringLiteral("general/autoLoadLastFile"), false).toBool();
     o.checkUpdatesOnStartup = s.value(QStringLiteral("general/checkUpdatesOnStartup"), true).toBool();
+    const int themeInt = std::clamp(s.value(QStringLiteral("general/theme"), 0).toInt(), 0, 2);
+    o.theme = static_cast<UiTheme>(themeInt);
+    o.minimizeToTray = s.value(QStringLiteral("general/minimizeToTray"), false).toBool();
+    o.autoStart = s.value(QStringLiteral("general/autoStart"), false).toBool();
+    o.showVisualOverlay = s.value(QStringLiteral("general/showVisualOverlay"), false).toBool();
     o.lastFilePath = s.value(QStringLiteral("general/lastFilePath")).toString();
     const QString langRaw = s.value(QStringLiteral("general/language")).toString().trimmed().toLower();
     o.language = (langRaw.isEmpty() || langRaw == QStringLiteral("system") || langRaw == QStringLiteral("auto"))
@@ -65,6 +82,10 @@ void AppSettingsStore::save(const AppOptions& o) {
     s.setValue(QStringLiteral("general/defaultDelayMs"), o.defaultDelayMs);
     s.setValue(QStringLiteral("general/autoLoadLastFile"), o.autoLoadLastFile);
     s.setValue(QStringLiteral("general/checkUpdatesOnStartup"), o.checkUpdatesOnStartup);
+    s.setValue(QStringLiteral("general/theme"), static_cast<int>(o.theme));
+    s.setValue(QStringLiteral("general/minimizeToTray"), o.minimizeToTray);
+    s.setValue(QStringLiteral("general/autoStart"), o.autoStart);
+    s.setValue(QStringLiteral("general/showVisualOverlay"), o.showVisualOverlay);
     s.setValue(QStringLiteral("general/lastFilePath"), o.lastFilePath);
     s.setValue(QStringLiteral("general/language"),
                Localization::instance().usesSystemLanguage() ? QStringLiteral("system") : languageCode(o.language));
@@ -98,6 +119,135 @@ void AppSettingsStore::addRecentFile(const QString& path) {
     while (list.size() > kMaxRecentFiles) list.removeLast();
     s.setValue(QStringLiteral("general/recentFiles"), list);
     s.setValue(QStringLiteral("general/lastFilePath"), path);
+    s.sync();
+}
+
+bool AppSettingsStore::setAutoStart(bool enabled, QString* errorOut) {
+    QString exePath = portableLauncherPath();
+    if (exePath.isEmpty()) exePath = QCoreApplication::applicationFilePath();
+    exePath = QDir::toNativeSeparators(exePath);
+#if defined(Q_OS_WIN)
+    QSettings reg(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                  QSettings::NativeFormat);
+    if (enabled) {
+        reg.setValue(QStringLiteral("OpenAMK"), QStringLiteral("\"%1\" --minimized").arg(exePath));
+    } else {
+        reg.remove(QStringLiteral("OpenAMK"));
+    }
+    reg.sync();
+    if (reg.status() != QSettings::NoError) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to update Windows startup registry key");
+        return false;
+    }
+    return true;
+#elif defined(Q_OS_MACOS)
+    const QString agentsDir = QDir::homePath() + QStringLiteral("/Library/LaunchAgents");
+    const QString plistPath = agentsDir + QStringLiteral("/org.openamk.automation.plist");
+    if (!enabled) {
+        if (QFile::exists(plistPath) && !QFile::remove(plistPath)) {
+            if (errorOut) *errorOut = QStringLiteral("Failed to remove LaunchAgent plist");
+            return false;
+        }
+        return true;
+    }
+    if (!QDir().mkpath(agentsDir)) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot create LaunchAgents directory");
+        return false;
+    }
+    const QString plist = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "  <key>Label</key><string>org.openamk.automation</string>\n"
+        "  <key>ProgramArguments</key>\n"
+        "  <array>\n"
+        "    <string>%1</string>\n"
+        "    <string>--minimized</string>\n"
+        "  </array>\n"
+        "  <key>RunAtLoad</key><true/>\n"
+        "</dict>\n"
+        "</plist>\n").arg(exePath.toHtmlEscaped());
+    QSaveFile f(plistPath);
+    const QByteArray bytes = plist.toUtf8();
+    if (!f.open(QIODevice::WriteOnly) || f.write(bytes) != bytes.size() || !f.commit()) {
+        if (errorOut) *errorOut = f.errorString();
+        return false;
+    }
+    return true;
+#else
+    const QString autoDir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + QStringLiteral("/autostart");
+    const QString desktopPath = autoDir + QStringLiteral("/openamk.desktop");
+    if (!enabled) {
+        if (QFile::exists(desktopPath) && !QFile::remove(desktopPath)) {
+            if (errorOut) *errorOut = QStringLiteral("Failed to remove autostart .desktop file");
+            return false;
+        }
+        return true;
+    }
+    if (!QDir().mkpath(autoDir)) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot create autostart directory");
+        return false;
+    }
+    const QString desktop = QStringLiteral(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=OpenAMK\n"
+        "Exec=\"%1\" --minimized\n"
+        "X-GNOME-Autostart-enabled=true\n").arg(exePath);
+    QSaveFile f(desktopPath);
+    const QByteArray bytes = desktop.toUtf8();
+    if (!f.open(QIODevice::WriteOnly) || f.write(bytes) != bytes.size() || !f.commit()) {
+        if (errorOut) *errorOut = f.errorString();
+        return false;
+    }
+    return true;
+#endif
+}
+
+QVector<EventTrigger> AppSettingsStore::loadEventTriggers() {
+    QSettings s(QStringLiteral("OpenAMK"), QStringLiteral("OpenAMK"));
+    const QByteArray raw = s.value(QStringLiteral("tools/eventTriggers")).toByteArray();
+    const QJsonDocument doc = QJsonDocument::fromJson(raw);
+    QVector<EventTrigger> out;
+    if (!doc.isArray()) return out;
+    for (const auto& v : doc.array()) {
+        if (!v.isObject()) continue;
+        const auto o = v.toObject();
+        EventTrigger tr;
+        tr.id = o.value(QStringLiteral("id")).toString(tr.id);
+        tr.name = o.value(QStringLiteral("name")).toString();
+        tr.kind = o.value(QStringLiteral("kind")).toString(QStringLiteral("window"));
+        tr.target = o.value(QStringLiteral("target")).toString();
+        tr.idleSeconds = std::clamp(o.value(QStringLiteral("idleSeconds")).toInt(60), 1, 86400);
+        tr.cooldownSec = std::clamp(o.value(QStringLiteral("cooldownSec")).toInt(5), 0, 86400);
+        tr.useRegex = o.value(QStringLiteral("useRegex")).toBool(false);
+        tr.scriptPath = o.value(QStringLiteral("scriptPath")).toString();
+        tr.enabled = o.value(QStringLiteral("enabled")).toBool(true);
+        tr.lastRun = QDateTime::fromString(o.value(QStringLiteral("lastRun")).toString(), Qt::ISODate);
+        out.append(tr);
+    }
+    return out;
+}
+
+void AppSettingsStore::saveEventTriggers(const QVector<EventTrigger>& list) {
+    QJsonArray arr;
+    for (const auto& tr : list) {
+        QJsonObject o;
+        o.insert(QStringLiteral("id"), tr.id);
+        o.insert(QStringLiteral("name"), tr.name);
+        o.insert(QStringLiteral("kind"), tr.kind);
+        o.insert(QStringLiteral("target"), tr.target);
+        o.insert(QStringLiteral("idleSeconds"), tr.idleSeconds);
+        o.insert(QStringLiteral("cooldownSec"), tr.cooldownSec);
+        o.insert(QStringLiteral("useRegex"), tr.useRegex);
+        o.insert(QStringLiteral("scriptPath"), tr.scriptPath);
+        o.insert(QStringLiteral("enabled"), tr.enabled);
+        if (tr.lastRun.isValid()) o.insert(QStringLiteral("lastRun"), tr.lastRun.toString(Qt::ISODate));
+        arr.append(o);
+    }
+    QSettings s(QStringLiteral("OpenAMK"), QStringLiteral("OpenAMK"));
+    s.setValue(QStringLiteral("tools/eventTriggers"), QJsonDocument(arr).toJson(QJsonDocument::Compact));
     s.sync();
 }
 
@@ -390,6 +540,198 @@ void SchedulerService::checkTasks() {
     }
     // A connected slot can replace the task list, so finish the scan first.
     for (const auto& task : std::as_const(due)) emit taskTriggered(task);
+}
+
+namespace {
+qint64 systemIdleMs() {
+#if defined(Q_OS_WIN)
+    LASTINPUTINFO info{sizeof(LASTINPUTINFO), 0};
+    if (GetLastInputInfo(&info)) return static_cast<qint64>(static_cast<DWORD>(GetTickCount() - info.dwTime));
+    return -1;
+#elif defined(Q_OS_MACOS)
+    const double secs = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
+    return secs >= 0.0 ? static_cast<qint64>(secs * 1000.0) : -1;
+#else
+    return -1;
+#endif
+}
+} // namespace
+
+TriggerService::TriggerService(QObject* parent) : QObject(parent) {
+    m_timer.setInterval(1000);
+    connect(&m_timer, &QTimer::timeout, this, &TriggerService::pollTriggers);
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &TriggerService::onFileOrDirChanged);
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &TriggerService::onFileOrDirChanged);
+}
+
+void TriggerService::setTriggers(const QVector<EventTrigger>& triggers) {
+    QHash<QString, QDateTime> previous;
+    for (const auto& t : std::as_const(m_triggers)) previous.insert(t.id, t.lastRun);
+    m_triggers = triggers;
+    for (auto& t : m_triggers) {
+        const auto prev = previous.value(t.id);
+        if (prev.isValid() && (!t.lastRun.isValid() || prev > t.lastRun)) t.lastRun = prev;
+    }
+    if (m_running) rebuildFileWatches();
+}
+
+void TriggerService::start() {
+    m_running = true;
+    m_windowsInitialized = false;
+    m_seenWindows.clear();
+    m_idleFired.clear();
+    if (auto* cb = QGuiApplication::clipboard()) {
+        m_lastClipboardText = cb->text();
+        if (!m_clipboardConnected) {
+            connect(cb, &QClipboard::dataChanged, this, &TriggerService::onClipboardChanged);
+            m_clipboardConnected = true;
+        }
+    }
+    rebuildFileWatches();
+    m_timer.start();
+}
+
+void TriggerService::stop() {
+    m_running = false;
+    m_timer.stop();
+    if (!m_watcher.files().isEmpty()) m_watcher.removePaths(m_watcher.files());
+    if (!m_watcher.directories().isEmpty()) m_watcher.removePaths(m_watcher.directories());
+}
+
+void TriggerService::rebuildFileWatches() {
+    if (!m_watcher.files().isEmpty()) m_watcher.removePaths(m_watcher.files());
+    if (!m_watcher.directories().isEmpty()) m_watcher.removePaths(m_watcher.directories());
+    for (const auto& tr : std::as_const(m_triggers)) {
+        if (!tr.enabled || tr.kind != QLatin1String("file") || tr.target.trimmed().isEmpty()) continue;
+        const QFileInfo fi(tr.target.trimmed());
+        if (fi.exists()) m_watcher.addPath(fi.absoluteFilePath());
+        else if (fi.dir().exists()) m_watcher.addPath(fi.dir().absolutePath());
+    }
+}
+
+bool TriggerService::matchesTarget(const EventTrigger& tr, const QString& text) const {
+    const QString pat = tr.target.trimmed();
+    if (pat.isEmpty()) return true;
+    if (tr.useRegex) {
+        const QRegularExpression re(pat, QRegularExpression::CaseInsensitiveOption);
+        return re.isValid() && re.match(text).hasMatch();
+    }
+    return text.contains(pat, Qt::CaseInsensitive);
+}
+
+bool TriggerService::canFireTrigger(const EventTrigger& tr, const QDateTime& now) const {
+    if (!tr.enabled || tr.scriptPath.trimmed().isEmpty()) return false;
+    if (canStart && !canStart()) return false;
+    if (tr.lastRun.isValid() && tr.cooldownSec > 0 && tr.lastRun.secsTo(now) < tr.cooldownSec) return false;
+    return true;
+}
+
+void TriggerService::fire(int index, const QDateTime& now) {
+    if (index < 0 || index >= m_triggers.size()) return;
+    m_triggers[index].lastRun = now;
+    const EventTrigger copy = m_triggers.at(index);
+    emit triggerFired(copy);
+}
+
+void TriggerService::pollTriggers() {
+    if (!m_running || m_triggers.isEmpty()) return;
+    const QDateTime now = QDateTime::currentDateTime();
+
+    // 1) Window appeared triggers
+    if (listWindows) {
+        const QVector<WindowInfo> wins = listWindows();
+        QSet<uint64_t> currentHandles;
+        QVector<WindowInfo> newlyAppeared;
+        for (const auto& w : wins) {
+            if (!w.visible || w.title.trimmed().isEmpty()) continue;
+            currentHandles.insert(w.handle);
+            if (m_windowsInitialized && !m_seenWindows.contains(w.handle)) {
+                newlyAppeared.append(w);
+            }
+        }
+        m_seenWindows = std::move(currentHandles);
+        if (!m_windowsInitialized) {
+            m_windowsInitialized = true;
+        } else if (!newlyAppeared.isEmpty()) {
+            for (int i = 0; i < m_triggers.size(); ++i) {
+                const auto& tr = m_triggers.at(i);
+                if (tr.kind != QLatin1String("window") || !canFireTrigger(tr, now)) continue;
+                for (const auto& nw : newlyAppeared) {
+                    if (matchesTarget(tr, nw.title)) {
+                        fire(i, now);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) System idle triggers
+    const qint64 idleMs = systemIdleMs();
+    if (idleMs >= 0) {
+        for (int i = 0; i < m_triggers.size(); ++i) {
+            const auto& tr = m_triggers.at(i);
+            if (tr.kind != QLatin1String("idle") || !tr.enabled) continue;
+            const qint64 thresholdMs = qint64(std::max(1, tr.idleSeconds)) * 1000LL;
+            if (idleMs < thresholdMs) {
+                m_idleFired[tr.id] = false;
+                continue;
+            }
+            if (m_idleFired.value(tr.id, false)) continue;
+            if (canFireTrigger(tr, now)) {
+                m_idleFired[tr.id] = true;
+                fire(i, now);
+                return;
+            }
+        }
+    }
+}
+
+void TriggerService::onFileOrDirChanged(const QString& path) {
+    if (!m_running) return;
+    // Re-add watched path if an editor atomically replaced the file
+    if (QFileInfo::exists(path) && !m_watcher.files().contains(path) && !m_watcher.directories().contains(path)) {
+        m_watcher.addPath(path);
+    }
+    const QDateTime now = QDateTime::currentDateTime();
+    const QString normPath = QDir::cleanPath(QDir::fromNativeSeparators(path));
+    for (int i = 0; i < m_triggers.size(); ++i) {
+        const auto& tr = m_triggers.at(i);
+        if (tr.kind != QLatin1String("file") || !canFireTrigger(tr, now)) continue;
+        const QFileInfo targetInfo(tr.target.trimmed());
+        const QString absTarget = targetInfo.absoluteFilePath();
+        const QString normTarget = QDir::cleanPath(QDir::fromNativeSeparators(absTarget));
+        if (normTarget.compare(normPath, Qt::CaseInsensitive) == 0) {
+            fire(i, now);
+            return;
+        }
+        const QString normParent = QDir::cleanPath(QDir::fromNativeSeparators(targetInfo.dir().absolutePath()));
+        if (normParent.compare(normPath, Qt::CaseInsensitive) == 0 &&
+            !m_watcher.files().contains(absTarget) && !m_watcher.directories().contains(absTarget) &&
+            targetInfo.exists()) {
+            m_watcher.addPath(absTarget);
+            fire(i, now);
+            return;
+        }
+    }
+}
+
+void TriggerService::onClipboardChanged() {
+    if (!m_running) return;
+    auto* cb = QGuiApplication::clipboard();
+    if (!cb) return;
+    const QString txt = cb->text();
+    if (txt == m_lastClipboardText) return;
+    m_lastClipboardText = txt;
+    const QDateTime now = QDateTime::currentDateTime();
+    for (int i = 0; i < m_triggers.size(); ++i) {
+        const auto& tr = m_triggers.at(i);
+        if (tr.kind != QLatin1String("clipboard") || !canFireTrigger(tr, now)) continue;
+        if (matchesTarget(tr, txt)) {
+            fire(i, now);
+            return;
+        }
+    }
 }
 
 } // namespace openamk
