@@ -1019,12 +1019,18 @@ void MainWindow::syncState() {
     }
     if (pauseAction && bar) {
         pauseAction->setEnabled(isPlaying);
-        auto toggle = [this](QAction* a,bool show) {
-            if(show && !bar->actions().contains(a)) bar->insertAction(playAction,a);
-            if(!show && bar->actions().contains(a)) bar->removeAction(a);
+        QAction* anchor = stopRemainAction ? stopRemainAction : playAction;
+        auto toggle = [this, anchor](QAction* a, bool show) {
+            if (show && !bar->actions().contains(a)) bar->insertAction(anchor, a);
+            if (!show && bar->actions().contains(a)) bar->removeAction(a);
         };
-        toggle(pauseAction,isPlaying);
-        toggle(stopAction,isPlaying || isRec);
+        toggle(pauseAction, isPlaying);
+        toggle(stopAction, isPlaying || isRec);
+    }
+    if (stopRemainAction && stopRemainLabel) {
+        const QString rem = isPlaying ? playbackRemainingText() : QString();
+        if (stopRemainLabel->text() != rem) stopRemainLabel->setText(rem);
+        stopRemainAction->setVisible(isPlaying && !rem.isEmpty());
     }
     statusBar()->setVisible(isBusy || native.isWayland);
     if (stopAction) stopAction->setEnabled(isPlaying || isRec);
@@ -1584,6 +1590,41 @@ void MainWindow::updatePillDodge() {
     lastPillGeometry = panel->frameGeometry().adjusted(-4, -4, 4, 4);
 }
 
+QString MainWindow::playbackRemainingText() const {
+    if (!playing || !showRepeatRemaining) return {};
+    if (const qint64 remMs = engine.remainingTimeMs(); remMs >= 0) {
+        return L("msg.left_time").arg(formatRemainingClock(remMs));
+    }
+    if (const int remIter = engine.remainingIterations(); remIter >= 0) {
+        return L("msg.left_runs").arg(std::max(1, remIter)).arg(engine.playOptions().repeatCount);
+    }
+    if (engine.playOptions().repeatCount == 0) {
+        return L("msg.left_inf").arg(std::max(1, engine.iteration()));
+    }
+    return {};
+}
+
+void MainWindow::refreshPlaybackProgressUi() {
+    const bool isPlaying = active();
+    const QString rem = isPlaying ? playbackRemainingText() : QString();
+    if (stopRemainAction && stopRemainLabel) {
+        if (stopRemainLabel->text() != rem) stopRemainLabel->setText(rem);
+        const bool showBadge = isPlaying && !rem.isEmpty();
+        if (stopRemainAction->isVisible() != showBadge) stopRemainAction->setVisible(showBadge);
+    }
+    if (!isPlaying) return;
+    const QString baseState = (engine.state() == EngineState::Paused) ? L("msg.paused") : L("msg.playing");
+    const QString pillText = rem.isEmpty() ? baseState : (baseState + QStringLiteral("  ·  ") + rem);
+    if (panel && recordStatus && !capturing() && recordStatus->text() != pillText) {
+        const int prevWidth = recordStatus->width();
+        recordStatus->setText(pillText);
+        if (std::abs(recordStatus->sizeHint().width() - prevWidth) > 2) updatePillDodge();
+    }
+    if (!debugPlayback && status && status->text() != pillText) {
+        status->setText(pillText);
+    }
+}
+
 void MainWindow::start(bool debug, const QString& externalFile) {
     if (busy() || QApplication::activeModalWidget()) return;
 
@@ -1614,7 +1655,8 @@ void MainWindow::start(bool debug, const QString& externalFile) {
     engine.setPlatform(dry->isChecked() ? createDryRunPlatform() : native);
     const QString scriptFile = external ? externalFile : filename;
     engine.setBaseDirectory(scriptFile.isEmpty() ? QDir::currentPath() : QFileInfo(scriptFile).absolutePath());
-    engine.prepare(target, playOptions(), debug);
+    const PlayOptions opts = playOptions();
+    engine.prepare(target, opts, debug);
     if (engine.state() == EngineState::Error || engine.state() == EngineState::Completed) {
         external = false;
         const auto error = engine.state() == EngineState::Error ? engine.lastError() : QString();
@@ -1624,13 +1666,22 @@ void MainWindow::start(bool debug, const QString& externalFile) {
         return;
     }
     playing = true;
+    debugPlayback = debug;
+    showRepeatRemaining = (timeMode && timeMode->isChecked()) ||
+                          (countMode && countMode->isChecked()) ||
+                          opts.repeatSeconds > 0 || opts.repeatMinutes > 0 ||
+                          opts.repeatCount != 1;
     bindShortcuts();
+    const QString initialRem = playbackRemainingText();
+    const QString initialPlayText = initialRem.isEmpty()
+        ? L("msg.playing")
+        : (L("msg.playing") + QStringLiteral("  ·  ") + initialRem);
     status->setText(debug ? T("F7 Step Into · F8/F10 Step Over · F6 Run", "F7 шаг внутрь · F8/F10 шаг поверх · F6 старт", "F7 Hinein · F8/F10 Überspringen · F6 Start")
-                          : L("msg.playing"));
+                          : initialPlayText);
     if (debug) table->selectRow(0);
 
     if (options.showStatusWindow && !debug && !dry->isChecked()) {
-        showFloatingStopPill(L("msg.playing"), false);
+        showFloatingStopPill(initialPlayText, false);
     }
 
     if (!debug && !dry->isChecked() && !background->isChecked()) {
@@ -1639,17 +1690,15 @@ void MainWindow::start(bool debug, const QString& externalFile) {
     // Let the script own its delays, without a 40 ms penalty on every step.
     tick.setInterval(1);
     syncState();
+    refreshPlaybackProgressUi();
 }
 
 void MainWindow::pause() {
     if (!active()) return;
     const bool nowPaused = engine.state() == EngineState::Running;
     engine.setPaused(nowPaused);
-    status->setText(nowPaused ? L("msg.paused") : L("msg.playing"));
-    if (recordStatus) {
-        recordStatus->setText(status->text());
-        updatePillDodge();
-    }
+    if (debugPlayback) status->setText(nowPaused ? L("msg.paused") : L("msg.playing"));
+    refreshPlaybackProgressUi();
     syncState();
 }
 
@@ -1662,6 +1711,8 @@ void MainWindow::runStep(bool manual, bool stepInto) {
     const bool more = engine.stepOnce(manual, stepInto);
     if (!more && playing) {
         playing = false;
+        showRepeatRemaining = false;
+        debugPlayback = false;
         external = false;
         tick.setInterval(40);
         hideFloatingStopPill();
@@ -1698,8 +1749,10 @@ void MainWindow::updatePlayback() {
         if (buffer.size() >= 500000) endRecording();
     }
     if (!active()) return;
+    refreshPlaybackProgressUi();
     if (engine.state() == EngineState::Running && !engine.isBusy()) {
         runStep(false);
+        if (active()) refreshPlaybackProgressUi();
     }
 }
 
@@ -1711,6 +1764,8 @@ void MainWindow::stop() {
     if (!active()) return;
     engine.stop();
     playing = false;
+    showRepeatRemaining = false;
+    debugPlayback = false;
     external = false;
     tick.setInterval(40);
     hideFloatingStopPill();

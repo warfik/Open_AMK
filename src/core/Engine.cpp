@@ -228,6 +228,22 @@ bool switchKey(QString& value, const QString& mode) {
 
 } // namespace
 
+QString formatRemainingClock(qint64 remainingMs) {
+    const qint64 totalSec = remainingMs <= 0 ? 0 : (remainingMs + 999) / 1000;
+    const qint64 hrs = totalSec / 3600;
+    const qint64 mins = (totalSec % 3600) / 60;
+    const qint64 secs = totalSec % 60;
+    if (hrs > 0) {
+        return QStringLiteral("%1:%2:%3")
+            .arg(hrs, 2, 10, QLatin1Char('0'))
+            .arg(mins, 2, 10, QLatin1Char('0'))
+            .arg(secs, 2, 10, QLatin1Char('0'));
+    }
+    return QStringLiteral("%1:%2")
+        .arg(mins, 2, 10, QLatin1Char('0'))
+        .arg(secs, 2, 10, QLatin1Char('0'));
+}
+
 ScriptEngine::ScriptEngine(PlatformBackend platform, QObject* parent)
     : QObject(parent), m_platform(std::move(platform)) {}
 
@@ -285,6 +301,26 @@ qint64 ScriptEngine::activeTimeMs() const {
     // A synchronous child waits inside the caller's pause loop.
     if (m_caller) return m_caller->activeTimeMs();
     return (m_pauseStartMs >= 0 ? m_pauseStartMs : m_runTimer.elapsed()) - m_pausedMs;
+}
+
+qint64 ScriptEngine::elapsedActiveMs() const {
+    return m_runTimer.isValid() ? std::max<qint64>(0, activeTimeMs()) : 0;
+}
+
+qint64 ScriptEngine::remainingTimeMs() const {
+    const qint64 limit = m_options.repeatSeconds > 0
+        ? qint64(m_options.repeatSeconds) * 1000
+        : qint64(m_options.repeatMinutes) * 60000;
+    if (limit <= 0) return -1;
+    if (!m_runTimer.isValid()) return limit;
+    return std::max<qint64>(0, limit - std::max<qint64>(0, activeTimeMs()));
+}
+
+int ScriptEngine::remainingIterations() const {
+    if (m_options.repeatSeconds > 0 || m_options.repeatMinutes > 0) return -1;
+    if (m_options.repeatCount <= 0) return -1;
+    const int iter = std::max(1, m_iteration);
+    return std::max(0, m_options.repeatCount - iter + 1);
 }
 
 void ScriptEngine::setState(EngineState st) {

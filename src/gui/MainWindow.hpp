@@ -81,6 +81,8 @@ private:
     void showFloatingStopPill(const QString& labelText, bool forRecording);
     void hideFloatingStopPill();
     void updatePillDodge();
+    QString playbackRemainingText() const;
+    void refreshPlaybackProgressUi();
     void bindShortcuts();
     void handleHotkey(int id);
     void tool(bool mouse);
@@ -108,6 +110,7 @@ private:
     QByteArray saved;
     bool dirty = false, external = false, playing = false, utility = false;
     bool recording = false, editing = false;
+    bool showRepeatRemaining = false, debugPlayback = false;
     QElapsedTimer recordingClock;
     qint64 lastEventMs = 0;
     bool pillAtLeft = false;
@@ -127,9 +130,9 @@ private:
     QComboBox* timeUnit = nullptr;
     QCheckBox *dry = nullptr, *stopOnError = nullptr, *background = nullptr,
               *returnFocus = nullptr, *shutdownAfter = nullptr;
-    QLabel *stats = nullptr, *status = nullptr;
+    QLabel *stats = nullptr, *status = nullptr, *stopRemainLabel = nullptr;
     QAction *exportRecord = nullptr, *exportPicAct = nullptr, *expandRecord = nullptr, *undo = nullptr, *redo = nullptr, *pasteAction = nullptr, *playAction = nullptr,
-            *recAction = nullptr, *stopAction = nullptr, *pauseAction = nullptr, *stepAction = nullptr, *stepIntoAction = nullptr;
+            *recAction = nullptr, *stopAction = nullptr, *stopRemainAction = nullptr, *pauseAction = nullptr, *stepAction = nullptr, *stepIntoAction = nullptr;
     QList<QAction*> mutating, selectionOnly, context;
 };
 }

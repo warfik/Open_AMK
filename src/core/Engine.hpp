@@ -17,6 +17,8 @@
 
 namespace openamk {
 
+QString formatRemainingClock(qint64 remainingMs);
+
 enum class EngineState {
     Idle = 0,
     Running,
@@ -84,6 +86,10 @@ public:
     EngineState state() const { return m_state; }
     int currentStepIndex() const { return m_pc; }
     int iteration() const { return m_iteration; }
+    const PlayOptions& playOptions() const { return m_options; }
+    qint64 elapsedActiveMs() const;
+    qint64 remainingTimeMs() const;
+    int remainingIterations() const;
     int stepsExecuted() const { return m_stepsExecuted; }
     QString lastError() const { return m_lastError; }
     const QMap<QString, QString>& variables() const { return m_vars; }

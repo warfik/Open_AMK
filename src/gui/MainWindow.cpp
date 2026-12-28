@@ -147,6 +147,7 @@ void MainWindow::buildUi() {
         delete takeCentralWidget();
         removeToolBar(bar); delete bar;
         recBtn = nullptr; smartBtn = nullptr;
+        stopRemainLabel = nullptr; stopRemainAction = nullptr;
         auto menus = menuBar()->findChildren<QMenu*>(QString(), Qt::FindDirectChildrenOnly);
         menuBar()->clear();
         for (auto* m : menus) m->deleteLater();
@@ -358,6 +359,11 @@ void MainWindow::buildUi() {
 
     insertMenu->addSeparator();
     playAction = add(tools, L("tools.run"), [this] { start(); }, QKeySequence("F5"));
+    stopRemainLabel = new QLabel;
+    stopRemainLabel->setObjectName("stopRemainLabel");
+    stopRemainLabel->setStyleSheet("QLabel#stopRemainLabel{color:#142538;font-weight:600;padding:0 6px;}");
+    stopRemainAction = bar->addWidget(stopRemainLabel);
+    stopRemainAction->setVisible(false);
     button(playAction, Icon::Play, L("tb.play"))->setObjectName("play");
     pauseAction = add(tools, L("tools.pause"), [this] { pause(); }, QKeySequence("F6"), false);
     pauseAction->setIcon(iconFor(Icon::Pause));

@@ -1372,6 +1372,9 @@ int main(int argc, char** argv) {
                 CHECK(donate.contains(QStringLiteral("Tron")));
                 CHECK(!L("help.donate_copy").isEmpty());
                 CHECK(!L("help.donate_copied").isEmpty());
+                CHECK(!L("msg.left_runs").isEmpty() && L("msg.left_runs") != QStringLiteral("msg.left_runs"));
+                CHECK(!L("msg.left_inf").isEmpty() && L("msg.left_inf") != QStringLiteral("msg.left_inf"));
+                CHECK(!L("msg.left_time").isEmpty() && L("msg.left_time") != QStringLiteral("msg.left_time"));
                 const QString inlineStr = T("Move mouse", "Переместить мышь", "Maus bewegen");
                 CHECK(!inlineStr.isEmpty());
                 if (lang != Language::En) CHECK(inlineStr != QStringLiteral("Move mouse"));
@@ -1391,6 +1394,43 @@ int main(int argc, char** argv) {
             Localization::instance().setFollowSystemLanguage(false);
             CHECK(Localization::instance().usesSystemLanguage());
             CHECK(Localization::instance().currentLanguage() == Localization::detectSystemLanguage());
+        }
+
+        // Playback remaining clock & iteration helpers
+        {
+            CHECK(formatRemainingClock(300000) == QStringLiteral("05:00"));
+            CHECK(formatRemainingClock(299100) == QStringLiteral("05:00"));
+            CHECK(formatRemainingClock(299000) == QStringLiteral("04:59"));
+            CHECK(formatRemainingClock(50) == QStringLiteral("00:01"));
+            CHECK(formatRemainingClock(0) == QStringLiteral("00:00"));
+            CHECK(formatRemainingClock(3661000) == QStringLiteral("01:01:01"));
+
+            Script s = script({act(A::SetVariable, {{"var", "x"}, {"value", "1"}})});
+            ScriptEngine e(createDryRunPlatform());
+            PlayOptions opts;
+            opts.repeatCount = 3;
+            e.prepare(s, opts, false);
+            CHECK(e.remainingTimeMs() == -1);
+            CHECK(e.remainingIterations() == 3);
+            CHECK(e.stepOnce()); // completes iteration 1
+            CHECK(e.stepOnce()); // starts & completes iteration 2
+            CHECK(e.remainingIterations() == 2);
+            CHECK(!e.stepOnce()); // starts & completes iteration 3 -> finished
+            CHECK(e.remainingIterations() == 1);
+
+            PlayOptions infOpts;
+            infOpts.repeatCount = 0;
+            e.prepare(s, infOpts, false);
+            CHECK(e.remainingIterations() == -1);
+            CHECK(e.remainingTimeMs() == -1);
+
+            PlayOptions timeOpts;
+            timeOpts.repeatCount = 0;
+            timeOpts.repeatSeconds = 120;
+            e.prepare(s, timeOpts, false);
+            CHECK(e.remainingIterations() == -1);
+            const qint64 rem = e.remainingTimeMs();
+            CHECK(rem > 0 && rem <= 120000);
         }
 
         // Phase 1-4 parity tests: string/data/log/power/form-rect/FindScreenImages/ScreenMonitor/Alias/SetScriptOptions/recursive FindFiles/StepInto-Over/Packager metadata
