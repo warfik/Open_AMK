@@ -2263,31 +2263,37 @@ int main(int argc, char** argv) {
                     ft.enabled = true;
                     ts.setTriggers({ft});
                     ts.start();
+                    // Allow QFileSystemWatcher thread to initialize OS handle & initial file stat snapshot
+                    QThread::msleep(80);
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
                     auto waitFired = [&](int expected) {
                         QElapsedTimer et;
                         et.start();
-                        while (firedCount < expected && et.elapsed() < 2000) {
+                        while (firedCount < expected && et.elapsed() < 3000) {
                             QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
                             QThread::msleep(15);
                         }
                     };
-                    // 1) Modify
-                    { QFile f(watchedFile); CHECK(f.open(QIODevice::WriteOnly)); f.write("v2"); }
+                    // 1) Modify (distinct byte size so NTFS/mtime quantum never masks the change)
+                    { QFile f(watchedFile); CHECK(f.open(QIODevice::WriteOnly)); f.write("v2_modified_payload"); }
                     waitFired(1);
                     const int afterMod1 = firedCount;
                     CHECK(afterMod1 >= 1);
                     // 2) Delete
+                    QThread::msleep(50);
                     CHECK(QFile::remove(watchedFile));
                     waitFired(afterMod1 + 1);
                     const int afterDel = firedCount;
                     CHECK(afterDel > afterMod1);
                     // 3) Recreate
-                    { QFile f(watchedFile); CHECK(f.open(QIODevice::WriteOnly)); f.write("v3"); }
+                    QThread::msleep(50);
+                    { QFile f(watchedFile); CHECK(f.open(QIODevice::WriteOnly)); f.write("v3_recreated"); }
                     waitFired(afterDel + 1);
                     const int afterRecreate = firedCount;
                     CHECK(afterRecreate > afterDel);
-                    // 4) Modify again after recreation
-                    { QFile f(watchedFile); CHECK(f.open(QIODevice::WriteOnly)); f.write("v4"); }
+                    // 4) Modify again after recreation (distinct byte size)
+                    QThread::msleep(50);
+                    { QFile f(watchedFile); CHECK(f.open(QIODevice::WriteOnly)); f.write("v4_modified_after_recreate_payload"); }
                     waitFired(afterRecreate + 1);
                     CHECK(firedCount > afterRecreate);
                     ts.stop();
