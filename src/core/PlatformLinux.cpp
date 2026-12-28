@@ -26,7 +26,11 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/XKBlib.h>
+#define XK_CURRENCY
+#define XK_PUBLISHING
+#define XK_CYRILLIC
 #include <X11/keysym.h>
+#include <X11/keysymdef.h>
 #include <X11/extensions/XTest.h>
 
 namespace openamk {
@@ -79,7 +83,7 @@ KeySym keyNameToKeySym(const QString& keyName) {
     if (k == QStringLiteral("PRINTSCREEN") || k == QStringLiteral("PRTSC")) return XK_Print;
     if (k == QStringLiteral("PAUSE")) return XK_Pause;
     if (k == QStringLiteral("NUM-") || k == QStringLiteral("NUMSUB") || k == QStringLiteral("NUM_SUBTRACT")) return XK_KP_Subtract;
-    if (k == QStringLiteral("NUM+") || k == QStringLiteral("NUMADD") || k == QStringLiteral("NUM_ADD")) return XK_KP_Add;
+    if (k == QStringLiteral("NUM+") || k == QStringLiteral("NUMPLUS") || k == QStringLiteral("NUMADD") || k == QStringLiteral("NUM_ADD")) return XK_KP_Add;
     if (k == QStringLiteral("NUM*") || k == QStringLiteral("NUMMUL") || k == QStringLiteral("NUM_MULTIPLY")) return XK_KP_Multiply;
     if (k == QStringLiteral("NUM/") || k == QStringLiteral("NUMDIV") || k == QStringLiteral("NUM_DIVIDE")) return XK_KP_Divide;
     if (k == QStringLiteral("NUM.") || k == QStringLiteral("NUMDEC")) return XK_KP_Decimal;
@@ -97,41 +101,192 @@ KeySym keyNameToKeySym(const QString& keyName) {
 }
 
 
+bool isPureModifierToken(const QString& p) {
+    return p == QStringLiteral("CTRL") || p == QStringLiteral("CONTROL") ||
+           p == QStringLiteral("LCTRL") || p == QStringLiteral("RCTRL") ||
+           p == QStringLiteral("LCONTROL") || p == QStringLiteral("RCONTROL") ||
+           p == QStringLiteral("ALT") || p == QStringLiteral("LALT") || p == QStringLiteral("RALT") ||
+           p == QStringLiteral("SHIFT") || p == QStringLiteral("LSHIFT") || p == QStringLiteral("RSHIFT") ||
+           p == QStringLiteral("WIN") || p == QStringLiteral("LWIN") || p == QStringLiteral("RWIN") ||
+           p == QStringLiteral("META") || p == QStringLiteral("SUPER") ||
+           p == QStringLiteral("CMD") || p == QStringLiteral("COMMAND");
+}
+
+KeySym unicodeToLegacyX11KeySym(char32_t ch) {
+    switch (ch) {
+        // Cyrillic uppercase (U+0401..U+042F, U+0404, U+0406, U+0407, U+040E, U+0490)
+        case 0x0401: return XK_Cyrillic_IO;
+        case 0x0404: return XK_Ukrainian_IE;
+        case 0x0406: return XK_Ukrainian_I;
+        case 0x0407: return XK_Ukrainian_YI;
+        case 0x040E: return XK_Byelorussian_SHORTU;
+        case 0x0410: return XK_Cyrillic_A;
+        case 0x0411: return XK_Cyrillic_BE;
+        case 0x0412: return XK_Cyrillic_VE;
+        case 0x0413: return XK_Cyrillic_GHE;
+        case 0x0414: return XK_Cyrillic_DE;
+        case 0x0415: return XK_Cyrillic_IE;
+        case 0x0416: return XK_Cyrillic_ZHE;
+        case 0x0417: return XK_Cyrillic_ZE;
+        case 0x0418: return XK_Cyrillic_I;
+        case 0x0419: return XK_Cyrillic_SHORTI;
+        case 0x041A: return XK_Cyrillic_KA;
+        case 0x041B: return XK_Cyrillic_EL;
+        case 0x041C: return XK_Cyrillic_EM;
+        case 0x041D: return XK_Cyrillic_EN;
+        case 0x041E: return XK_Cyrillic_O;
+        case 0x041F: return XK_Cyrillic_PE;
+        case 0x0420: return XK_Cyrillic_ER;
+        case 0x0421: return XK_Cyrillic_ES;
+        case 0x0422: return XK_Cyrillic_TE;
+        case 0x0423: return XK_Cyrillic_U;
+        case 0x0424: return XK_Cyrillic_EF;
+        case 0x0425: return XK_Cyrillic_HA;
+        case 0x0426: return XK_Cyrillic_TSE;
+        case 0x0427: return XK_Cyrillic_CHE;
+        case 0x0428: return XK_Cyrillic_SHA;
+        case 0x0429: return XK_Cyrillic_SHCHA;
+        case 0x042A: return XK_Cyrillic_HARDSIGN;
+        case 0x042B: return XK_Cyrillic_YERU;
+        case 0x042C: return XK_Cyrillic_SOFTSIGN;
+        case 0x042D: return XK_Cyrillic_E;
+        case 0x042E: return XK_Cyrillic_YU;
+        case 0x042F: return XK_Cyrillic_YA;
+        // Cyrillic lowercase (U+0430..U+045F, U+0451, U+0454, U+0456, U+0457, U+045E, U+0491)
+        case 0x0430: return XK_Cyrillic_a;
+        case 0x0431: return XK_Cyrillic_be;
+        case 0x0432: return XK_Cyrillic_ve;
+        case 0x0433: return XK_Cyrillic_ghe;
+        case 0x0434: return XK_Cyrillic_de;
+        case 0x0435: return XK_Cyrillic_ie;
+        case 0x0436: return XK_Cyrillic_zhe;
+        case 0x0437: return XK_Cyrillic_ze;
+        case 0x0438: return XK_Cyrillic_i;
+        case 0x0439: return XK_Cyrillic_shorti;
+        case 0x043A: return XK_Cyrillic_ka;
+        case 0x043B: return XK_Cyrillic_el;
+        case 0x043C: return XK_Cyrillic_em;
+        case 0x043D: return XK_Cyrillic_en;
+        case 0x043E: return XK_Cyrillic_o;
+        case 0x043F: return XK_Cyrillic_pe;
+        case 0x0440: return XK_Cyrillic_er;
+        case 0x0441: return XK_Cyrillic_es;
+        case 0x0442: return XK_Cyrillic_te;
+        case 0x0443: return XK_Cyrillic_u;
+        case 0x0444: return XK_Cyrillic_ef;
+        case 0x0445: return XK_Cyrillic_ha;
+        case 0x0446: return XK_Cyrillic_tse;
+        case 0x0447: return XK_Cyrillic_che;
+        case 0x0448: return XK_Cyrillic_sha;
+        case 0x0449: return XK_Cyrillic_shcha;
+        case 0x044A: return XK_Cyrillic_hardsign;
+        case 0x044B: return XK_Cyrillic_yeru;
+        case 0x044C: return XK_Cyrillic_softsign;
+        case 0x044D: return XK_Cyrillic_e;
+        case 0x044E: return XK_Cyrillic_yu;
+        case 0x044F: return XK_Cyrillic_ya;
+        case 0x0451: return XK_Cyrillic_io;
+        case 0x0454: return XK_Ukrainian_ie;
+        case 0x0456: return XK_Ukrainian_i;
+        case 0x0457: return XK_Ukrainian_yi;
+        case 0x045E: return XK_Byelorussian_shortu;
+#ifdef XK_Ukrainian_GHE_WITH_UPTURN
+        case 0x0490: return XK_Ukrainian_GHE_WITH_UPTURN;
+#else
+        case 0x0490: return 0x06AD;
+#endif
+#ifdef XK_Ukrainian_ghe_with_upturn
+        case 0x0491: return XK_Ukrainian_ghe_with_upturn;
+#else
+        case 0x0491: return 0x06BD;
+#endif
+        // Common symbols
+#ifdef XK_EuroSign
+        case 0x20AC: return XK_EuroSign;
+#else
+        case 0x20AC: return 0x20AC;
+#endif
+#ifdef XK_numerosign
+        case 0x2116: return XK_numerosign;
+#else
+        case 0x2116: return 0x06B0;
+#endif
+#ifdef XK_emdash
+        case 0x2014: return XK_emdash;
+#else
+        case 0x2014: return 0x0AA9;
+#endif
+#ifdef XK_endash
+        case 0x2013: return XK_endash;
+#else
+        case 0x2013: return 0x0AAA;
+#endif
+        default: return NoSymbol;
+    }
+}
+
 bool parseLinuxShortcut(const QString& shortcut, uint16_t& outMask, KeySym& outSym) {
     outMask = 0;
     outSym = NoSymbol;
     QString norm = shortcut.trimmed();
+    if (norm.isEmpty()) return false;
+    norm.replace(QStringLiteral("Num++"), QStringLiteral("NUMPLUS"), Qt::CaseInsensitive);
     norm.replace(QStringLiteral("Num+"), QStringLiteral("NUM"), Qt::CaseInsensitive);
-    const QStringList parts = norm.split(QLatin1Char('+'), Qt::SkipEmptyParts);
-    if (!parts.isEmpty()) {
+
+    QStringList mods;
+    QString keyTok;
+    bool parsedSplit = true;
+    if (norm == QStringLiteral("+")) {
+        keyTok = QStringLiteral("+");
+    } else if (norm.endsWith(QStringLiteral("++"))) {
+        const QString prefix = norm.left(norm.size() - 2);
+        if (!prefix.isEmpty()) mods = prefix.split(QLatin1Char('+'), Qt::KeepEmptyParts);
+        keyTok = QStringLiteral("+");
+    } else {
+        QStringList parts = norm.split(QLatin1Char('+'), Qt::KeepEmptyParts);
+        if (parts.isEmpty()) parsedSplit = false;
+        else {
+            keyTok = parts.takeLast();
+            mods = std::move(parts);
+        }
+    }
+    if (parsedSplit) {
         uint16_t m = 0;
-        for (int i = 0; i + 1 < parts.size(); ++i) {
-            const QString mod = parts.at(i).trimmed().toUpper();
+        bool modsOk = true;
+        for (const QString& rawMod : mods) {
+            const QString mod = rawMod.trimmed().toUpper();
             if (mod == QStringLiteral("CTRL") || mod == QStringLiteral("CONTROL")) m |= ControlMask;
             else if (mod == QStringLiteral("ALT")) m |= Mod1Mask;
             else if (mod == QStringLiteral("SHIFT")) m |= ShiftMask;
             else if (mod == QStringLiteral("WIN") || mod == QStringLiteral("META") || mod == QStringLiteral("SUPER")) m |= Mod4Mask;
-            else return false;
+            else { modsOk = false; break; }
         }
-        const KeySym sym = keyNameToKeySym(parts.last());
-        if (sym != NoSymbol) {
-            outMask = m;
-            outSym = sym;
-            return true;
+        const QString keyUpper = keyTok.trimmed().toUpper();
+        if (modsOk && !keyUpper.isEmpty() && !isPureModifierToken(keyUpper)) {
+            const KeySym sym = keyNameToKeySym(keyTok);
+            if (sym != NoSymbol) {
+                outMask = m;
+                outSym = sym;
+                return true;
+            }
         }
     }
     const auto seq = QKeySequence::fromString(shortcut, QKeySequence::PortableText);
     if (seq.count() != 1) return false;
     const auto combo = seq[0];
-    const auto mods = combo.keyboardModifiers();
-    if (mods.testFlag(Qt::ShiftModifier)) outMask |= ShiftMask;
-    if (mods.testFlag(Qt::ControlModifier)) outMask |= ControlMask;
-    if (mods.testFlag(Qt::AltModifier)) outMask |= Mod1Mask;
-    if (mods.testFlag(Qt::MetaModifier)) outMask |= Mod4Mask;
+    const auto qmods = combo.keyboardModifiers();
     QString name = QKeySequence(combo.key()).toString(QKeySequence::PortableText);
-    if (mods.testFlag(Qt::KeypadModifier)) name.prepend(QStringLiteral("Num+"));
+    if (name.isEmpty() || isPureModifierToken(name.trimmed().toUpper())) return false;
+    if (qmods.testFlag(Qt::KeypadModifier)) {
+        name = (name == QStringLiteral("+")) ? QStringLiteral("NUMPLUS") : (QStringLiteral("NUM") + name);
+    }
     outSym = keyNameToKeySym(name);
-    return outSym != NoSymbol;
+    if (outSym == NoSymbol) return false;
+    if (qmods.testFlag(Qt::ShiftModifier)) outMask |= ShiftMask;
+    if (qmods.testFlag(Qt::ControlModifier)) outMask |= ControlMask;
+    if (qmods.testFlag(Qt::AltModifier)) outMask |= Mod1Mask;
+    if (qmods.testFlag(Qt::MetaModifier)) outMask |= Mod4Mask;
+    return true;
 }
 
 class X11DisplayHolder {
@@ -225,6 +380,9 @@ public:
     }
     bool typeText(const QString& text) override {
         if (!m_x.dpy) return false;
+        QString normalized = text;
+        normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+        normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
         // Resolve the complete string against available XKB groups before typing.
         // A missing glyph should be reported, not silently dropped.
         XkbStateRec state{};
@@ -232,37 +390,49 @@ public:
         struct Stroke { KeyCode code; bool shifted; unsigned char group; };
         QVector<Stroke> sequence;
         const auto shiftCode = XKeysymToKeycode(m_x.dpy, XK_Shift_L);
-        for (const auto ch : text.toUcs4()) {
-            const KeySym sym = ch == '\n' || ch == '\r' ? XK_Return : ch == '\t' ? XK_Tab :
-                               ch <= 255 ? ch : (0x01000000u | ch);
-            const auto code = XKeysymToKeycode(m_x.dpy, sym);
-            if (!code) return false;
-            const auto matchInGroup = [&](unsigned int mods, unsigned char grp) {
-                unsigned int used = 0;
-                KeySym result = NoSymbol;
-                return XkbLookupKeySym(m_x.dpy, code, XkbBuildCoreState(mods, grp),
-                                       &used, &result) && result == sym;
-            };
+        for (const auto ch : normalized.toUcs4()) {
+            QVector<KeySym> candidates;
+            if (ch == '\n') candidates.append(XK_Return);
+            else if (ch == '\t') candidates.append(XK_Tab);
+            else if (ch <= 255) candidates.append(static_cast<KeySym>(ch));
+            else {
+                if (const KeySym leg = unicodeToLegacyX11KeySym(ch); leg != NoSymbol) candidates.append(leg);
+                candidates.append(static_cast<KeySym>(0x01000000u | ch));
+            }
             bool found = false;
+            KeyCode chosenCode = 0;
             unsigned char chosenGroup = state.group;
             bool chosenShift = false;
-            for (unsigned int offset = 0; offset < XkbNumKbdGroups; ++offset) {
-                const unsigned char grp = static_cast<unsigned char>((state.group + offset) % XkbNumKbdGroups);
-                if (matchInGroup(state.mods, grp)) {
-                    chosenGroup = grp;
-                    chosenShift = false;
-                    found = true;
-                    break;
+            for (const KeySym sym : candidates) {
+                const auto code = XKeysymToKeycode(m_x.dpy, sym);
+                if (!code) continue;
+                const auto matchInGroup = [&](unsigned int mods, unsigned char grp) {
+                    unsigned int used = 0;
+                    KeySym result = NoSymbol;
+                    return XkbLookupKeySym(m_x.dpy, code, XkbBuildCoreState(mods, grp),
+                                           &used, &result) && result == sym;
+                };
+                for (unsigned int offset = 0; offset < XkbNumKbdGroups; ++offset) {
+                    const unsigned char grp = static_cast<unsigned char>((state.group + offset) % XkbNumKbdGroups);
+                    if (matchInGroup(state.mods, grp)) {
+                        chosenCode = code;
+                        chosenGroup = grp;
+                        chosenShift = false;
+                        found = true;
+                        break;
+                    }
+                    if (shiftCode && matchInGroup(state.mods | ShiftMask, grp)) {
+                        chosenCode = code;
+                        chosenGroup = grp;
+                        chosenShift = true;
+                        found = true;
+                        break;
+                    }
                 }
-                if (shiftCode && matchInGroup(state.mods | ShiftMask, grp)) {
-                    chosenGroup = grp;
-                    chosenShift = true;
-                    found = true;
-                    break;
-                }
+                if (found) break;
             }
             if (!found) return false;
-            sequence.append(Stroke{code, chosenShift, chosenGroup});
+            sequence.append(Stroke{chosenCode, chosenShift, chosenGroup});
         }
         unsigned char activeGroup = state.group;
         for (const auto& stroke : std::as_const(sequence)) {
@@ -312,6 +482,7 @@ public:
     uint32_t greenMask = 0x0000FF00u;
     uint32_t blueMask = 0x000000FFu;
     uint8_t byteOrder = XCB_IMAGE_ORDER_LSB_FIRST;
+    QHash<uint8_t, int> depthBpp;
 
     XcbConnection() {
         int screen = 0;
@@ -320,6 +491,11 @@ public:
         const xcb_setup_t* setup = xcb_get_setup(conn);
         if (!setup) return;
         byteOrder = setup->image_byte_order;
+        for (auto fmtIt = xcb_setup_pixmap_formats_iterator(setup); fmtIt.rem; xcb_format_next(&fmtIt)) {
+            if (fmtIt.data->bits_per_pixel > 0 && (fmtIt.data->bits_per_pixel % 8) == 0) {
+                depthBpp.insert(fmtIt.data->depth, fmtIt.data->bits_per_pixel / 8);
+            }
+        }
         auto screens = xcb_setup_roots_iterator(setup);
         while (screen-- > 0 && screens.rem) xcb_screen_next(&screens);
         if (!screens.rem) return;
@@ -397,8 +573,8 @@ public:
         if (!raw || rawLen <= 0 || h <= 0 || w <= 0) return {};
 
         const int bytesPerLine = rawLen / h;
-        const int bpp = bytesPerLine / w;
-        if (bpp != 4 && bpp != 3) return {};
+        const int bpp = m_x.depthBpp.value(imgReply->depth, bytesPerLine / w);
+        if ((bpp != 4 && bpp != 3 && bpp != 2) || bpp * w > bytesPerLine) return {};
 
         QImage img(w, h, QImage::Format_ARGB32);
         const bool fastBgrx = (bpp == 4 && m_x.byteOrder == XCB_IMAGE_ORDER_LSB_FIRST &&
@@ -417,6 +593,17 @@ public:
         const unsigned rShift = m_x.redMask   ? static_cast<unsigned>(std::countr_zero(m_x.redMask))   : 16u;
         const unsigned gShift = m_x.greenMask ? static_cast<unsigned>(std::countr_zero(m_x.greenMask)) : 8u;
         const unsigned bShift = m_x.blueMask  ? static_cast<unsigned>(std::countr_zero(m_x.blueMask))  : 0u;
+        const unsigned rBits = static_cast<unsigned>(std::popcount(m_x.redMask));
+        const unsigned gBits = static_cast<unsigned>(std::popcount(m_x.greenMask));
+        const unsigned bBits = static_cast<unsigned>(std::popcount(m_x.blueMask));
+        auto scaleChan = [](uint32_t px, uint32_t mask, unsigned shift, unsigned bits) -> int {
+            if (!mask || !bits) return 0;
+            const uint32_t v = (px & mask) >> shift;
+            if (bits == 8) return static_cast<int>(v);
+            if (bits > 8) return static_cast<int>(v >> (bits - 8));
+            const uint32_t maxV = (1u << bits) - 1u;
+            return static_cast<int>((v * 255u + maxV / 2u) / maxV);
+        };
         for (int y = 0; y < h; ++y) {
             const uint8_t* srcRow = raw + qsizetype(y) * bytesPerLine;
             auto* dst = reinterpret_cast<QRgb*>(img.scanLine(y));
@@ -428,9 +615,9 @@ public:
                 } else {
                     for (int b = 0; b < bpp; ++b) px |= (uint32_t(p[b]) << (8 * b));
                 }
-                dst[x] = qRgba(int((px & m_x.redMask) >> rShift) & 0xff,
-                               int((px & m_x.greenMask) >> gShift) & 0xff,
-                               int((px & m_x.blueMask) >> bShift) & 0xff,
+                dst[x] = qRgba(scaleChan(px, m_x.redMask, rShift, rBits),
+                               scaleChan(px, m_x.greenMask, gShift, gBits),
+                               scaleChan(px, m_x.blueMask, bShift, bBits),
                                255);
             }
         }
@@ -601,6 +788,10 @@ public:
         registrations.clear();
     }
     void poll() override {
+        if (!x.conn || xcb_connection_has_error(x.conn)) {
+            if (notifier) notifier->setEnabled(false);
+            return;
+        }
         if (!x.root || registrations.isEmpty()) return;
         while (auto event = reply(xcb_poll_for_event(x.conn))) {
             const auto type = event->response_type & 0x7f;

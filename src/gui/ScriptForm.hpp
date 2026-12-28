@@ -6,6 +6,7 @@
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QTimer>
+#include <functional>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QScrollBar>
@@ -51,7 +52,20 @@ public:
         return false;
     }
 };
-inline std::optional<QVariantMap> showScriptForm(QWidget* parent,const QVariantMap& spec,const FormDispatch& dispatch={}) {
+inline std::optional<QVariantMap> showScriptForm(QWidget* parent,const QVariantMap& spec,const FormDispatch& dispatch={},const std::function<bool()>& shouldAbort={}) {
+    auto attachAbort = [&](QDialog& dlg, bool& aborted) -> QTimer* {
+        if (!shouldAbort) return nullptr;
+        auto* t = new QTimer(&dlg);
+        t->setInterval(50);
+        QObject::connect(t, &QTimer::timeout, &dlg, [&dlg, &aborted, &shouldAbort] {
+            if (shouldAbort()) {
+                aborted = true;
+                dlg.reject();
+            }
+        });
+        t->start();
+        return t;
+    };
     if(spec.value("messageBox").toBool()){
         using B=QMessageBox;
         const int flags=spec.value("style").toInt();
@@ -74,42 +88,75 @@ inline std::optional<QVariantMap> showScriptForm(QWidget* parent,const QVariantM
             ids[box.addButton(QCoreApplication::translate("QMessageBox","Continue"),B::AcceptRole)]=11;
         }
         const int timeout=spec.value("timeoutMs").toInt();
-        bool expired=false;
+        bool expired=false, aborted=false;
         if(timeout>0)QTimer::singleShot(timeout,&box,[&]{expired=true;box.done(0);});
+        attachAbort(box, aborted);
         box.exec();
+        if(aborted)return std::nullopt;
         return QVariantMap{{"button",expired?0:ids.value(box.clickedButton(),2)}};
     }
     const QString dialogKind=spec.value("dialogKind").toString();
     if(!dialogKind.isEmpty()){
         const QString title=spec.value("title").toString().isEmpty()?QStringLiteral("OpenAMK"):spec.value("title").toString();
         const QString prompt=spec.value("prompt").toString();
+        bool aborted=false;
         if(dialogKind=="confirm"){
-            const auto ans=QMessageBox::question(parent,title,prompt,QMessageBox::Yes|QMessageBox::No,QMessageBox::Yes);
+            QMessageBox box(QMessageBox::Question,title,prompt,QMessageBox::Yes|QMessageBox::No,parent);
+            box.setDefaultButton(QMessageBox::Yes);
+            attachAbort(box, aborted);
+            const int ans=box.exec();
+            if(aborted)return std::nullopt;
             return QVariantMap{{"accepted",true},{"value",ans==QMessageBox::Yes?QStringLiteral("1"):QStringLiteral("0")}};
         }
         if(dialogKind=="input"){
-            bool ok=false;
-            const QString txt=QInputDialog::getText(parent,title,prompt,QLineEdit::Normal,spec.value("value").toString(),&ok);
-            return QVariantMap{{"accepted",ok},{"value",txt}};
+            QInputDialog dlg(parent);
+            dlg.setWindowTitle(title);
+            dlg.setLabelText(prompt);
+            dlg.setTextEchoMode(QLineEdit::Normal);
+            dlg.setTextValue(spec.value("value").toString());
+            attachAbort(dlg, aborted);
+            const bool ok=(dlg.exec()==QDialog::Accepted);
+            if(aborted)return std::nullopt;
+            return QVariantMap{{"accepted",ok},{"value",ok?dlg.textValue():QString()}};
         }
         if(dialogKind=="multiline"){
-            bool ok=false;
-            const QString txt=QInputDialog::getMultiLineText(parent,title,prompt,spec.value("value").toString(),&ok);
-            return QVariantMap{{"accepted",ok},{"value",txt}};
+            QInputDialog dlg(parent);
+            dlg.setWindowTitle(title);
+            dlg.setLabelText(prompt);
+            dlg.setOption(QInputDialog::UsePlainTextEditForTextInput);
+            dlg.setTextValue(spec.value("value").toString());
+            attachAbort(dlg, aborted);
+            const bool ok=(dlg.exec()==QDialog::Accepted);
+            if(aborted)return std::nullopt;
+            return QVariantMap{{"accepted",ok},{"value",ok?dlg.textValue():QString()}};
         }
         if(dialogKind=="number"){
-            bool ok=false;
-            const double init=spec.value("value").toString().toDouble();
-            const double val=QInputDialog::getDouble(parent,title,prompt,init,-1e12,1e12,4,&ok);
-            return QVariantMap{{"accepted",ok},{"value",QString::number(val,'g',15)}};
+            QInputDialog dlg(parent);
+            dlg.setWindowTitle(title);
+            dlg.setLabelText(prompt);
+            dlg.setInputMode(QInputDialog::DoubleInput);
+            dlg.setDoubleRange(-1e12,1e12);
+            dlg.setDoubleDecimals(4);
+            dlg.setDoubleValue(spec.value("value").toString().toDouble());
+            attachAbort(dlg, aborted);
+            const bool ok=(dlg.exec()==QDialog::Accepted);
+            if(aborted)return std::nullopt;
+            return QVariantMap{{"accepted",ok},{"value",QString::number(dlg.doubleValue(),'g',15)}};
         }
         if(dialogKind=="select"){
             const QStringList items=spec.value("items").toStringList();
             int idx=items.indexOf(spec.value("value").toString());
             if(idx<0) idx=0;
-            bool ok=false;
-            const QString chosen=QInputDialog::getItem(parent,title,prompt,items,idx,false,&ok);
-            return QVariantMap{{"accepted",ok},{"value",chosen}};
+            QInputDialog dlg(parent);
+            dlg.setWindowTitle(title);
+            dlg.setLabelText(prompt);
+            dlg.setComboBoxItems(items);
+            dlg.setComboBoxEditable(false);
+            if(!items.isEmpty()) dlg.setTextValue(items.at(idx));
+            attachAbort(dlg, aborted);
+            const bool ok=(dlg.exec()==QDialog::Accepted);
+            if(aborted)return std::nullopt;
+            return QVariantMap{{"accepted",ok},{"value",ok?dlg.textValue():QString()}};
         }
     }
     ScriptDialog dialog(parent);

@@ -177,7 +177,7 @@ bool editOptions(QWidget* parent, AppOptions& options) {
     QObject::connect(reset, &QPushButton::clicked, &dialog, [fields] {
         const HotkeyOptions defaults;
         int i = 0;
-        for (auto key : keyFields) fields.at(i++)->setKeySequence(QKeySequence::fromString(defaults.*key));
+        for (auto key : keyFields) fields.at(i++)->setKeySequence(QKeySequence::fromString(defaults.*key, QKeySequence::PortableText));
     });
 
     auto* record = page("dlg.options.tab_record");
@@ -468,7 +468,7 @@ bool editTable(QWidget* parent, const QString& title, const QStringList& headers
             int i = 1;
             for (const auto& text : std::as_const(texts)) {
                 auto* cell = new QTableWidgetItem(text);
-                cell->setToolTip(text.toHtmlEscaped());
+                cell->setToolTip(QStringLiteral("<qt>") + text.toHtmlEscaped() + QStringLiteral("</qt>"));
                 table->setItem(r, i++, cell);
             }
         }

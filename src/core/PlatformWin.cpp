@@ -85,6 +85,7 @@ WORD keyNameToVk(const QString& keyName) {
         {QStringLiteral("NUM/"), VK_DIVIDE},
         {QStringLiteral("NUM-"), VK_SUBTRACT},
         {QStringLiteral("NUM+"), VK_ADD},
+        {QStringLiteral("NUMPLUS"), VK_ADD},
         {QStringLiteral("NUM."), VK_DECIMAL},
     };
     if (map.contains(k)) return map.value(k);
@@ -105,26 +106,49 @@ WORD keyNameToVk(const QString& keyName) {
     return 0;
 }
 
+bool isPureModifierToken(const QString& p) {
+    return p == QStringLiteral("CTRL") || p == QStringLiteral("CONTROL") ||
+           p == QStringLiteral("LCTRL") || p == QStringLiteral("RCTRL") ||
+           p == QStringLiteral("ALT") || p == QStringLiteral("LALT") || p == QStringLiteral("RALT") ||
+           p == QStringLiteral("SHIFT") || p == QStringLiteral("LSHIFT") || p == QStringLiteral("RSHIFT") ||
+           p == QStringLiteral("WIN") || p == QStringLiteral("META") || p == QStringLiteral("SUPER") ||
+           p == QStringLiteral("CMD") || p == QStringLiteral("COMMAND");
+}
+
 bool parseShortcut(const QString& shortcut, UINT& outMods, UINT& outVk) {
     outMods = 0;
     outVk = 0;
-    QString normalized = shortcut;
-    normalized.replace(QStringLiteral("Num+"), QStringLiteral("NUM"), Qt::CaseInsensitive);
-    const QStringList parts = normalized.split(QLatin1Char('+'), Qt::SkipEmptyParts);
-    if (parts.isEmpty()) return false;
+    QString s = shortcut.trimmed();
+    if (s.isEmpty()) return false;
+    s.replace(QStringLiteral("Num++"), QStringLiteral("NUMPLUS"), Qt::CaseInsensitive);
+    s.replace(QStringLiteral("Num+"), QStringLiteral("NUM"), Qt::CaseInsensitive);
 
-    for (int i = 0; i < parts.size(); ++i) {
-        const QString p = parts.at(i).trimmed().toUpper();
-        if (i + 1 < parts.size()) {
-            if (p == QStringLiteral("CTRL") || p == QStringLiteral("CONTROL")) outMods |= MOD_CONTROL;
-            else if (p == QStringLiteral("ALT")) outMods |= MOD_ALT;
-            else if (p == QStringLiteral("SHIFT")) outMods |= MOD_SHIFT;
-            else if (p == QStringLiteral("WIN") || p == QStringLiteral("META")) outMods |= MOD_WIN;
-            else return false;
-        } else {
-            outVk = keyNameToVk(p);
-        }
+    QStringList mods;
+    QString keyTok;
+    if (s == QStringLiteral("+")) {
+        keyTok = QStringLiteral("+");
+    } else if (s.endsWith(QStringLiteral("++"))) {
+        const QString prefix = s.left(s.size() - 2);
+        if (!prefix.isEmpty()) mods = prefix.split(QLatin1Char('+'), Qt::KeepEmptyParts);
+        keyTok = QStringLiteral("+");
+    } else {
+        QStringList parts = s.split(QLatin1Char('+'), Qt::KeepEmptyParts);
+        if (parts.isEmpty()) return false;
+        keyTok = parts.takeLast();
+        mods = std::move(parts);
     }
+
+    for (const QString& rawMod : mods) {
+        const QString p = rawMod.trimmed().toUpper();
+        if (p == QStringLiteral("CTRL") || p == QStringLiteral("CONTROL")) outMods |= MOD_CONTROL;
+        else if (p == QStringLiteral("ALT")) outMods |= MOD_ALT;
+        else if (p == QStringLiteral("SHIFT")) outMods |= MOD_SHIFT;
+        else if (p == QStringLiteral("WIN") || p == QStringLiteral("META")) outMods |= MOD_WIN;
+        else return false;
+    }
+    const QString keyUpper = keyTok.trimmed().toUpper();
+    if (keyUpper.isEmpty() || isPureModifierToken(keyUpper)) return false;
+    outVk = keyNameToVk(keyUpper);
     return outVk != 0;
 }
 
@@ -190,21 +214,25 @@ public:
     bool keyDown(const QString& keyName) override {
         const WORD vk = keyNameToVk(keyName);
         if (vk == 0) return false;
+        const UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
         INPUT inp{};
         inp.type = INPUT_KEYBOARD;
         inp.ki.wVk = vk;
-        inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+        inp.ki.wScan = static_cast<WORD>(sc & 0xFF);
+        if ((sc >> 8) == 0xE0 || (sc >> 8) == 0xE1) inp.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
         return SendInput(1, &inp, sizeof(INPUT)) == 1;
     }
 
     bool keyUp(const QString& keyName) override {
         const WORD vk = keyNameToVk(keyName);
         if (vk == 0) return false;
+        const UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
         INPUT inp{};
         inp.type = INPUT_KEYBOARD;
         inp.ki.wVk = vk;
-        inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+        inp.ki.wScan = static_cast<WORD>(sc & 0xFF);
         inp.ki.dwFlags = KEYEVENTF_KEYUP;
+        if ((sc >> 8) == 0xE0 || (sc >> 8) == 0xE1) inp.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
         return SendInput(1, &inp, sizeof(INPUT)) == 1;
     }
 
@@ -221,9 +249,12 @@ public:
 
     bool typeText(const QString& text) override {
         if (text.isEmpty()) return true;
+        QString normalized = text;
+        normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+        normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
         QVector<INPUT> inputs;
-        inputs.reserve(text.size() * 2);
-        for (const QChar ch : text) {
+        inputs.reserve(normalized.size() * 2);
+        for (const QChar ch : normalized) {
             if (ch == QLatin1Char('\n')) {
                 INPUT down{};
                 down.type = INPUT_KEYBOARD;
@@ -483,13 +514,13 @@ public:
     bool minimizeWindow(uint64_t handle) override {
         HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(handle));
         if (!hwnd || !IsWindow(hwnd)) return false;
-        return ShowWindow(hwnd, SW_MINIMIZE) != FALSE;
+        return ShowWindowAsync(hwnd, SW_MINIMIZE) != FALSE;
     }
 
     bool maximizeWindow(uint64_t handle) override {
         HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(handle));
         if (!hwnd || !IsWindow(hwnd)) return false;
-        return ShowWindow(hwnd, SW_MAXIMIZE) != FALSE;
+        return ShowWindowAsync(hwnd, SW_MAXIMIZE) != FALSE;
     }
 
     bool moveResizeWindow(uint64_t handle, const QRect& rect) override {

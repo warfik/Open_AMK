@@ -411,18 +411,35 @@ void MainWindow::setupPlayback() {
     connect(&engine, &ScriptEngine::stateChanged, this, [this](EngineState) {
         syncState();
     });
-    engine.setFormHandler([this](const QVariantMap& form,const FormDispatch& dispatch){return showScriptForm(this,form,dispatch);});
+    engine.setFormHandler([this](const QVariantMap& form,const FormDispatch& dispatch){
+        return showScriptForm(this,form,dispatch,[this]{
+            const auto st=engine.state();
+            return st==EngineState::Stopped || st==EngineState::Completed || st==EngineState::Error;
+        });
+    });
     engine.setInputHandler([this](QString prompt,QString initial)->std::optional<QString>{
-        bool ok=false;
-        auto value=QInputDialog::getText(this,"OpenAMK",prompt,QLineEdit::Normal,initial,&ok);
+        QInputDialog dlg(this);
+        dlg.setWindowTitle(QStringLiteral("OpenAMK"));
+        dlg.setLabelText(prompt);
+        dlg.setTextEchoMode(QLineEdit::Normal);
+        dlg.setTextValue(initial);
+        auto conn = connect(&engine, &ScriptEngine::stateChanged, &dlg, [&dlg](EngineState st) {
+            if (st == EngineState::Stopped || st == EngineState::Completed || st == EngineState::Error) dlg.reject();
+        });
+        const bool ok = (dlg.exec() == QDialog::Accepted);
+        disconnect(conn);
         if(!ok)return std::nullopt;
-        return value;
+        return dlg.textValue();
     });
     engine.setMessageHandler([this](const QString& text,int timeoutMs) {
         QMessageBox box(QMessageBox::Information, QStringLiteral("OpenAMK"), text, QMessageBox::Ok,this);
         box.setTextFormat(Qt::PlainText);
         if(timeoutMs>0) QTimer::singleShot(timeoutMs,&box,&QDialog::accept);
+        auto conn = connect(&engine, &ScriptEngine::stateChanged, &box, [&box](EngineState st) {
+            if (st == EngineState::Stopped || st == EngineState::Completed || st == EngineState::Error) box.reject();
+        });
         box.exec();
+        disconnect(conn);
     });
 
     scheduler.canStart=[this]{
@@ -611,7 +628,7 @@ bool MainWindow::save(bool choose) {
         }
     }
     Script draft = script;
-    if (draft.name.isEmpty() || draft.name == QStringLiteral("Untitled") ||
+    if (draft.name.isEmpty() || draft.name == QStringLiteral("Untitled") || draft.name == L("app.untitled") ||
         (!filename.isEmpty() && QFileInfo(filename).completeBaseName() == draft.name)) {
         draft.name = QFileInfo(path).completeBaseName();
     }
@@ -847,10 +864,10 @@ void MainWindow::insert(ActionType type, bool snip) {
     commit(std::move(draft), row);
 }
 
-void MainWindow::insertRecording(QVector<RecordedEvent> events) {
+bool MainWindow::insertRecording(QVector<RecordedEvent> events) {
     if (events.isEmpty()) {
         status->setText(L("app.ready"));
-        return;
+        return false;
     }
     Action a;
     a.type = A::PlayRecord;
@@ -862,13 +879,14 @@ void MainWindow::insertRecording(QVector<RecordedEvent> events) {
     Script draft = script;
     if (!editDraft(a, draft)) {
         status->setText(L("msg.stopped"));
-        return;
+        return false;
     }
     const auto sel = selected();
     const int pos = sel.isEmpty() ? draft.actions.size() : (sel.last() + 1);
     draft.actions.insert(pos, a);
     commit(std::move(draft), pos);
     status->setText(L("dlg.record.events").arg(a.recordedEvents.size()));
+    return true;
 }
 
 void MainWindow::edit() {
@@ -939,7 +957,7 @@ void MainWindow::refresh(int focusRow) {
         const int depth = node.depth;
         const QString prefix = QString(qMin(24, depth) * 4, QLatin1Char(' '));
         auto* descItem = new QTableWidgetItem(prefix + describeStep(a));
-        descItem->setToolTip(descItem->text().trimmed().left(1024).toHtmlEscaped());
+        descItem->setToolTip(QStringLiteral("<qt>") + descItem->text().trimmed().left(1024).toHtmlEscaped() + QStringLiteral("</qt>"));
         if (a.type == A::SearchPicture || a.type == A::IfPictureExists) {
             const auto png = script.embeddedImages.value(a.params.value("imageId").toString());
             QPixmap thumbnail;
@@ -1342,13 +1360,22 @@ void MainWindow::batchImport() {
     Script draft = script;
     const int startPos = int(draft.actions.size());
     int added = 0;
+    QStringList errors;
     for (const QString& fp : files) {
         const QString lower = fp.toLower();
         if (lower.endsWith(QStringLiteral(".png")) || lower.endsWith(QStringLiteral(".bmp"))) {
             QImage img(fp);
-            if (img.isNull()) continue;
+            if (img.isNull()) {
+                errors << QStringLiteral("%1: %2").arg(QFileInfo(fp).fileName(),
+                    T("Cannot read image.", "Не удалось прочитать изображение.", "Bild konnte nicht gelesen werden."));
+                continue;
+            }
             const QByteArray png = VisionEngine::encodePng(img);
-            if (png.isEmpty()) continue;
+            if (png.isEmpty()) {
+                errors << QStringLiteral("%1: %2").arg(QFileInfo(fp).fileName(),
+                    T("Cannot encode PNG.", "Не удалось закодировать PNG.", "PNG-Kodierung fehlgeschlagen."));
+                continue;
+            }
             const QString id = QStringLiteral("img_") + QUuid::createUuid().toString(QUuid::Id128);
             draft.embeddedImages.insert(id, png);
             Action a;
@@ -1359,29 +1386,17 @@ void MainWindow::batchImport() {
             draft.actions.append(std::move(a));
             ++added;
         } else {
-            Script part;
+            const int before = int(draft.actions.size());
             QString err;
-            if (!ScriptIO::loadFromFile(fp, part, &err)) continue;
-            QHash<QString, QString> remap;
-            for (auto it = part.embeddedImages.cbegin(); it != part.embeddedImages.cend(); ++it) {
-                QString nid = it.key();
-                if (draft.embeddedImages.contains(nid))
-                    nid = QStringLiteral("img_") + QUuid::createUuid().toString(QUuid::Id128);
-                draft.embeddedImages.insert(nid, it.value());
-                remap.insert(it.key(), nid);
+            if (!transfer::importFile(fp, draft, before, err)) {
+                errors << QStringLiteral("%1: %2").arg(QFileInfo(fp).fileName(), err);
+                continue;
             }
-            for (Action act : part.actions) {
-                act.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-                for (const char* k : imageKeys) {
-                    const QString oldId = act.params.value(k).toString();
-                    if (remap.contains(oldId)) act.params.insert(k, remap.value(oldId));
-                }
-                draft.actions.append(std::move(act));
-                ++added;
-            }
+            added += int(draft.actions.size()) - before;
         }
     }
     if (added > 0) commit(std::move(draft), startPos);
+    if (!errors.isEmpty()) showError(errors.join(QLatin1Char('\n')));
 }
 
 void MainWindow::quickInput() {
@@ -1736,10 +1751,19 @@ void MainWindow::runStep(bool manual, bool stepInto) {
     }
     // stateChanged may have fired inside stepOnce while the engine was busy.
     if (!more || manual || engine.state() != EngineState::Running) syncState();
+    if (pendingClose && !engine.isBusy()) {
+        pendingClose = false;
+        QTimer::singleShot(0, this, [this] { close(); });
+    }
 }
 
 void MainWindow::updatePlayback() {
     native.hotkeys->poll();
+    if (pendingClose && !engine.isBusy()) {
+        pendingClose = false;
+        QTimer::singleShot(0, this, [this] { close(); });
+        return;
+    }
     if (recording && recordStatus) {
         const auto text = QStringLiteral("● REC  %1").arg(buffer.size());
         if (text != recordStatus->text()) {
@@ -1846,7 +1870,7 @@ void MainWindow::appendEvent(RecordedEvent event) {
     buffer.append(std::move(event));
 }
 
-void MainWindow::endRecording() {
+void MainWindow::endRecording(bool discard) {
     if (!capturing()) return;
     const bool wasCountingDown = recordCountdownTimer.isActive();
     recordCountdownTimer.stop();
@@ -1855,6 +1879,12 @@ void MainWindow::endRecording() {
     recording = false;
     auto events = std::exchange(buffer, {});
     bindShortcuts();
+
+    if (discard) {
+        status->setText(L("msg.stopped"));
+        syncState();
+        return;
+    }
 
     if (isMinimized()) {
         showNormal();
@@ -1868,8 +1898,8 @@ void MainWindow::endRecording() {
         return;
     }
 
-    insertRecording(std::move(events));
-    if (options.record.spyMode && options.record.spyAutoSave && !script.actions.isEmpty()) {
+    const bool committed = insertRecording(std::move(events));
+    if (committed && options.record.spyMode && options.record.spyAutoSave && !script.actions.isEmpty()) {
         const QString dirPath = filename.isEmpty()
             ? QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + QStringLiteral("/OpenAMK")
             : QFileInfo(filename).absolutePath();
@@ -1937,14 +1967,15 @@ void MainWindow::triggerShutdownCountdown() {
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (testAttribute(Qt::WA_DontShowOnScreen)) { event->accept(); return; }
     if (active()) stop();
-    if (capturing()) endRecording();
+    if (capturing()) endRecording(true);
     if (engine.isBusy()) {
-        // A wait can dispatch a nested close event. Finish unwinding stepOnce
-        // before closing the editor or displaying the save prompt.
+        // A wait or modal dialog can dispatch a nested close event. Defer closing
+        // until stepOnce() finishes unwinding instead of spinning on a 0-ms timer.
+        pendingClose = true;
         event->ignore();
-        QTimer::singleShot(0, this, [this] { close(); });
         return;
     }
+    pendingClose = false;
     if (!canReplace()) {
         event->ignore();
         return;

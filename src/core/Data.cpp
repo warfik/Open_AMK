@@ -360,11 +360,7 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
                     setVariable("WindowMessage",event);
                     setVariable("ControlID",id);
                     setVariable("MessageValue",data);
-                    Action handler;
-                    handler.type=A::CallScript;
-                    handler.params={{"path",file},{"argument",id}};
-                    int next=-1;
-                    bool ok=executeAction(handler,detail,next);
+                    bool ok=runSubscript(file,id,{},false,detail);
                     const bool useDefault=context.useDefault;
                     context.useDefault=oldDefault;
                     context.currentForm=oldForm;
@@ -501,7 +497,8 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         else if(t==A::Array_GetSize)return count(list.size());
         else if(t==A::Array_Pop) {
             if(list.empty())return fail("Empty array");
-            return output(list.takeLast());
+            if(!output(list.last()))return false;
+            list.removeLast();
         } else if(t==A::Array_Push)list.append(value);
         else if(t==A::Array_Sort) {
             bool numeric=p.value("numeric").toBool(),desc=p.value("descending").toBool();
@@ -629,7 +626,7 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         if(!book.sheets.contains(sheetName))return fail("Unknown sheet");
         if(t==A::XLS_DelSheet) {
             if(book.order.size()==1)return fail("Cannot delete the last sheet");
-            book.order.removeAll(tab);book.sheets.remove(tab);return true;
+            book.order.removeAll(sheetName);book.sheets.remove(sheetName);return true;
         }
         auto& sheet=book.sheets[sheetName];
         int r=val("row","1").toInt(),c=val("col","1").toInt();
@@ -791,13 +788,8 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         }
         if(candidates.isEmpty())return fail("PlayRandomScript requires at least one script path");
         const int pick=QRandomGenerator::global()->bounded(candidates.size());
-        Action call;
-        call.type=A::CallScript;
-        call.params={{"path",candidates.at(pick)},{"argument",val("argument")}};
-        const QString outVar=p.value("var").toString().trimmed();
-        if(!outVar.isEmpty()) call.params["var"]=outVar;
-        int unusedPc=-1;
-        return executeAction(call,detail,unusedPc);
+        return runSubscript(candidates.at(pick),val("argument"),p.value("var").toString().trimmed(),
+                            m_debugMode && m_stepIntoRequested,detail);
     }
     if(t==A::MD5) {
         return output(QString::fromLatin1(QCryptographicHash::hash(value.toUtf8(),QCryptographicHash::Md5).toHex()));
@@ -813,6 +805,7 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
                 else if(item.isDouble()) args.append(QString::number(item.toDouble(),'g',15));
                 else if(item.isBool()) args.append(item.toBool()?"true":"false");
                 else if(item.isNull()) args.append(QString());
+                else if(item.isArray()) args.append(QString::fromUtf8(QJsonDocument(item.toArray()).toJson(QJsonDocument::Compact)));
                 else args.append(QString::fromUtf8(QJsonDocument(item.isObject()?item.toObject():QJsonObject{}).toJson(QJsonDocument::Compact)));
             }
         } else if(!rawParams.isEmpty()) {
@@ -1186,11 +1179,14 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
                 const double mid=0.5*(lo+hi);
                 const auto fmid=evalAt(mid);
                 if(!fmid)return std::nullopt;
-                if(std::abs(*fmid)<1e-12 || std::abs(hi-lo)<1e-12)return mid;
+                if(std::abs(*fmid)<1e-12)return mid;
+                if(std::abs(hi-lo)<1e-12)return (std::abs(*fmid)<1e-6)?std::optional<double>(mid):std::nullopt;
                 if((flo<0 && *fmid<0) || (flo>0 && *fmid>0)){ lo=mid; flo=*fmid; }
                 else { hi=mid; }
             }
-            return 0.5*(lo+hi);
+            const double mid=0.5*(lo+hi);
+            const auto fmid=evalAt(mid);
+            return (fmid && std::abs(*fmid)<1e-6)?std::optional<double>(mid):std::nullopt;
         };
         std::optional<double> root;
         // 1) Fast exact/bracketed scan across fine and wide ranges
@@ -1342,8 +1338,9 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         return m_platform.windows->moveResizeWindow(handle,next) || fail("Failed to move window");
     }
     if(t==A::WaitClipboardText) {
-        const int timeout=val("timeoutMs","5000").toInt();
-        if(timeout<0 || timeout>86400000)return fail("Invalid timeout");
+        bool tOk=false;
+        const int timeout=val("timeoutMs","5000").trimmed().toInt(&tOk);
+        if(!tOk || timeout<0 || timeout>86400000)return fail("Invalid timeout");
         if(dry)return output(m_mockClipboard);
         auto* cb=QGuiApplication::clipboard();
         if(!cb)return fail("Clipboard unavailable");
@@ -1388,7 +1385,14 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         QStringList keys=obj.keys();
         keys.sort(Qt::CaseSensitive);
         QStringList lines;
-        for(const auto& k:keys) lines<<QStringLiteral("%1=%2").arg(k,obj.value(k).toString());
+        for(const auto& k:keys) {
+            const QJsonValue v=obj.value(k);
+            QString sv;
+            if(v.isObject()) sv=QString::fromUtf8(QJsonDocument(v.toObject()).toJson(QJsonDocument::Compact));
+            else if(v.isArray()) sv=QString::fromUtf8(QJsonDocument(v.toArray()).toJson(QJsonDocument::Compact));
+            else if(!v.isNull() && !v.isUndefined()) sv=v.toVariant().toString();
+            lines<<QStringLiteral("%1=%2").arg(k,sv);
+        }
         return output(lines.join(QLatin1Char('\n')));
     }
     if(t==A::IsDir) {
@@ -1498,8 +1502,10 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         if(tpl.isNull())return fail("Template image not found or invalid: "+srcName);
         TemplateSearchParams sp;
         sp.minSimilarity=std::clamp(val("similarity","90").toDouble(),1.0,100.0)/100.0;
-        const auto matches=VisionEngine::findAllOnScreen(m_platform,tpl,sp,m_options.moveCursorTopLeftOnSearch,false,64,
-                                                         [this]{ return !m_stopRequested.load(); });
+        const bool parkCursor=!m_options.backgroundMode && m_options.moveCursorTopLeftOnSearch;
+        const auto matches=VisionEngine::findAllOnScreen(m_platform,tpl,sp,parkCursor,false,64,
+                                                         [this]{ return serviceEvents(); });
+        if(m_stopRequested.load() || m_state==EngineState::Completed)return false;
         QStringList xs, ys;
         for(const auto& m:matches) {
             xs<<QString::number(m.center.x());
@@ -1508,14 +1514,24 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         if(!matches.isEmpty()) m_lastBmpRegion=QRect(matches.first().topLeft,matches.first().matchSize);
         m_arrays.insert(arrX,xs);
         m_arrays.insert(arrY,ys);
+        setVariable(arrX+QStringLiteral("_len"),QString::number(xs.size()));
+        setVariable(arrY+QStringLiteral("_len"),QString::number(ys.size()));
         return count(matches.size());
     }
     if(t==A::EnableScreenMonitor) {
         if(!m_platform.screen)return fail("Screen backend unavailable");
-        const int rx=val("x","0").toInt(), ry=val("y","0").toInt();
-        const int rw=val("width","0").toInt(), rh=val("height","0").toInt();
-        const int timeout=std::clamp(val("timeoutMs","5000").toInt(),0,86400000);
-        const double threshold=std::clamp(val("threshold","1.0").toDouble(),0.01,100.0);
+        bool xOk=false, yOk=false, wOk=false, hOk=false, tOk=false, thOk=false;
+        const int rx=val("x","0").trimmed().toInt(&xOk);
+        const int ry=val("y","0").trimmed().toInt(&yOk);
+        const int rw=val("width","0").trimmed().toInt(&wOk);
+        const int rh=val("height","0").trimmed().toInt(&hOk);
+        const int rawTimeout=val("timeoutMs","5000").trimmed().toInt(&tOk);
+        const double rawThreshold=val("threshold","1.0").trimmed().toDouble(&thOk);
+        if(!xOk || !yOk || !wOk || !hOk || rw<0 || rh<0)return fail("Invalid screen monitor region");
+        if(!tOk || rawTimeout<0 || rawTimeout>86400000)return fail("Invalid timeout");
+        if(!thOk || !std::isfinite(rawThreshold))return fail("Invalid screen monitor threshold");
+        const int timeout=rawTimeout;
+        const double threshold=std::clamp(rawThreshold,0.01,100.0);
         const QRect region=(rw>0 && rh>0)?QRect(rx,ry,rw,rh):m_platform.screen->virtualScreenGeometry();
         const QImage base=m_platform.screen->capture(region).convertToFormat(QImage::Format_ARGB32);
         if(base.isNull())return fail("Failed to capture initial screen region");
@@ -1541,10 +1557,12 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         while(true) {
             if(dry) {
                 const QImage next=m_platform.screen->capture(region).convertToFormat(QImage::Format_ARGB32);
+                if(next.isNull())return fail("Failed to capture screen region");
                 return output(diffPercent(base,next)>=threshold?QStringLiteral("1"):QStringLiteral("0"));
             }
             if(!waitInterval(80))return false;
             const QImage cur=m_platform.screen->capture(region).convertToFormat(QImage::Format_ARGB32);
+            if(cur.isNull())return fail("Failed to capture screen region");
             if(diffPercent(base,cur)>=threshold)return output(QStringLiteral("1"));
             if(timeout>0 && activeTimeMs()-start>=timeout)return output(QStringLiteral("0"));
         }

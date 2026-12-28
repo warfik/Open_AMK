@@ -82,18 +82,36 @@ int wmain(int argc, wchar_t** argv) {
         raw.insert(raw.end(), b, b + n);
     };
 
+    if (files.empty() || files.size() > 50000) {
+        std::wcerr << L"Invalid file count in staging directory: " << files.size() << L"\n";
+        return 1;
+    }
     const uint32_t count = static_cast<uint32_t>(files.size());
     pushBytes(&count, 4);
+    constexpr uint64_t kMaxRawPayload = 512ULL * 1024ULL * 1024ULL;
     for (const auto& f : files) {
         std::wstring relW = fs::relative(f, stageDir).generic_wstring();
         std::string relUtf8 = wideToUtf8(relW);
+        if (relUtf8.empty() || relUtf8.size() > 512) {
+            std::wcerr << L"Relative path too long or empty: " << relW << L"\n";
+            return 1;
+        }
         std::ifstream in(f, std::ios::binary);
         if (!in) {
             std::wcerr << L"Cannot read: " << f.wstring() << L"\n";
             return 1;
         }
         in.seekg(0, std::ios::end);
-        const uint64_t fsize = static_cast<uint64_t>(in.tellg());
+        const std::streamoff endPos = in.tellg();
+        if (endPos < 0) {
+            std::wcerr << L"Cannot determine size of: " << f.wstring() << L"\n";
+            return 1;
+        }
+        const uint64_t fsize = static_cast<uint64_t>(endPos);
+        if (fsize > kMaxRawPayload || raw.size() + 12ULL + relUtf8.size() + fsize > kMaxRawPayload) {
+            std::wcerr << L"Payload exceeds 512 MB limit.\n";
+            return 1;
+        }
         in.seekg(0, std::ios::beg);
         std::vector<uint8_t> buf(static_cast<size_t>(fsize));
         if (fsize > 0 && !in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(fsize))) {

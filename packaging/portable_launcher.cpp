@@ -96,6 +96,7 @@ fs::path getBaseCacheDir() {
 std::wstring extractForwardArgs() {
     const wchar_t* cmd = GetCommandLineW();
     if (!cmd) return {};
+    while (*cmd == L' ' || *cmd == L'\t') ++cmd;
     // Skip executable token (quoted or unquoted)
     bool inQuote = false;
     while (*cmd) {
@@ -148,13 +149,13 @@ bool extractPayload(std::ifstream& exe, const Trailer& tr, const fs::path& destD
 
     for (uint32_t i = 0; i < fileCount; ++i) {
         uint32_t pathLen = 0;
-        if (!readU32(pathLen) || pathLen == 0 || pathLen > 1024 || pos + pathLen > raw.size()) return false;
+        if (!readU32(pathLen) || pathLen == 0 || pathLen > 1024 || pathLen > raw.size() - pos) return false;
         std::string relUtf8(reinterpret_cast<const char*>(raw.data() + pos), pathLen);
         pos += pathLen;
         if (!isSafeRelPath(relUtf8)) return false;
 
         uint64_t dataLen = 0;
-        if (!readU64(dataLen) || pos + dataLen > raw.size()) return false;
+        if (!readU64(dataLen) || dataLen > raw.size() - pos) return false;
 
         const std::wstring relWide = utf8ToWide(relUtf8);
         if (relWide.empty()) return false;
@@ -213,7 +214,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int nShowCmd) {
     exe.seekg(-static_cast<std::streamoff>(sizeof(Trailer)), std::ios::end);
     exe.read(reinterpret_cast<char*>(&tr), sizeof(Trailer));
     if (!exe || std::memcmp(tr.magic, kMagic, 8) != 0 ||
-        static_cast<uint64_t>(fileSize) < sizeof(Trailer) + tr.compSize) {
+        tr.compSize == 0 || tr.compSize > static_cast<uint64_t>(fileSize) - sizeof(Trailer)) {
         showError(L"Missing embedded OpenAMK runtime payload.");
         return 1;
     }

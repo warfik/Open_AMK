@@ -38,7 +38,7 @@ private:
     void insertWithParams(ActionType type, const QVariantMap& initialParams);
     bool editDraft(Action& action, Script& draft, bool snip = false);
     void quickSmartClick(ActionType type, bool fromScreen);
-    void insertRecording(QVector<RecordedEvent> events);
+    bool insertRecording(QVector<RecordedEvent> events);
     void edit();
     void commit(Script next, int row);
     void refresh(int focusRow = -1);
@@ -77,7 +77,7 @@ private:
     void record();
     void beginRecordingNow();
     void appendEvent(RecordedEvent event);
-    void endRecording();
+    void endRecording(bool discard = false);
     void showFloatingStopPill(const QString& labelText, bool forRecording);
     void hideFloatingStopPill();
     void updatePillDodge();
@@ -110,7 +110,7 @@ private:
     QByteArray saved;
     bool dirty = false, external = false, playing = false, utility = false;
     bool recording = false, editing = false;
-    bool showRepeatRemaining = false, debugPlayback = false;
+    bool showRepeatRemaining = false, debugPlayback = false, pendingClose = false;
     QElapsedTimer recordingClock;
     qint64 lastEventMs = 0;
     bool pillAtLeft = false;
@@ -132,7 +132,7 @@ private:
               *returnFocus = nullptr, *shutdownAfter = nullptr;
     QLabel *stats = nullptr, *status = nullptr, *stopRemainLabel = nullptr;
     QAction *exportRecord = nullptr, *exportPicAct = nullptr, *expandRecord = nullptr, *undo = nullptr, *redo = nullptr, *pasteAction = nullptr, *playAction = nullptr,
-            *recAction = nullptr, *stopAction = nullptr, *stopRemainAction = nullptr, *pauseAction = nullptr, *stepAction = nullptr, *stepIntoAction = nullptr;
+            *recAction = nullptr, *smartAction = nullptr, *stopAction = nullptr, *stopRemainAction = nullptr, *pauseAction = nullptr, *stepAction = nullptr, *stepIntoAction = nullptr;
     QList<QAction*> mutating, selectionOnly, context;
 };
 }

@@ -36,8 +36,49 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <utility>
+#if defined(Q_OS_WIN)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace openamk {
+namespace {
+QPoint physicalScreenOrigin(QScreen* display) {
+    if (!display) return {};
+#if defined(Q_OS_WIN)
+    struct MatchCtx {
+        QString name;
+        bool found = false;
+        QPoint origin;
+    } ctx{display->name(), false, {}};
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR mon, HDC, LPRECT, LPARAM data) -> BOOL {
+        auto* c = reinterpret_cast<MatchCtx*>(data);
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi)) {
+            if (QString::fromWCharArray(mi.szDevice).compare(c->name, Qt::CaseInsensitive) == 0) {
+                c->found = true;
+                c->origin = QPoint(mi.rcMonitor.left, mi.rcMonitor.top);
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    if (ctx.found) return ctx.origin;
+    const double dpr = display->devicePixelRatio();
+    const QPoint tl = display->geometry().topLeft();
+    return QPoint(qRound(tl.x() * dpr), qRound(tl.y() * dpr));
+#elif defined(Q_OS_MACOS)
+    return display->geometry().topLeft();
+#else
+    const double dpr = display->devicePixelRatio();
+    const QPoint tl = display->geometry().topLeft();
+    return QPoint(qRound(tl.x() * dpr), qRound(tl.y() * dpr));
+#endif
+}
+} // namespace
 void showSmartClickHelp(QWidget* parent) {
     QDialog guide(parent);
     guide.setWindowTitle(T("Smart Click help","Как настроить умный клик","Hilfe zu Smart-Klick"));
@@ -978,7 +1019,7 @@ struct PictureEditor::Impl {
 #else
                     const auto selection = overlay.mapped(frame.size());
 #endif
-                    const QRect chosen = selection.translated(display->geometry().topLeft());
+                    const QRect chosen = selection.translated(physicalScreenOrigin(display));
                     region->setChecked(true);
                     x->setValue(chosen.x());
                     y->setValue(chosen.y());
@@ -1139,7 +1180,7 @@ public:
 
     DistanceRuler(QWidget* parent, QScreen* display, const QImage& image)
         : QDialog(parent, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint),
-          frame(image), originOffset(display->geometry().topLeft()) {
+          frame(image), originOffset(physicalScreenOrigin(display)) {
         setScreen(display);
         setGeometry(display->geometry());
         setCursor(Qt::CrossCursor);
@@ -1242,7 +1283,7 @@ void measureScreenDistance(QWidget* parent, PlatformBackend& platform) {
         FadedWindows fade(parent);
         QCoreApplication::processEvents();
         QThread::msleep(60);
-        shot = platform.screen->capture(display->geometry());
+        shot = platform.isDryRun ? platform.screen->capture() : display->grabWindow(0).toImage();
     }
     if (shot.isNull()) return;
 

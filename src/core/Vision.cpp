@@ -322,7 +322,8 @@ TemplateMatch matchSingleScale(const QImage& hayArgb,
     if (usePyramid) {
         const QImage haySmall = downsample2x(hayArgb);
         const QImage needleSmall = downsample2x(needleArgb);
-        const std::vector<PixelPoint> ptsSmall = buildMaskPoints(needleSmall, params);
+        std::vector<PixelPoint> ptsSmall = buildMaskPoints(needleSmall, params, 250);
+        if (ptsSmall.empty()) ptsSmall = buildMaskPoints(needleSmall, params);
         if (!ptsSmall.empty()) {
             const int smMaxOx = haySmall.width() - needleSmall.width();
             const int smMaxOy = haySmall.height() - needleSmall.height();
@@ -699,6 +700,22 @@ public:
     }
 };
 
+QImage preKeyColorMask(const QImage& src, const TemplateSearchParams& params) {
+    if (!params.useTransparentColor || src.isNull()) return src;
+    QImage out = src.convertToFormat(QImage::Format_ARGB32);
+    const int w = out.width(), h = out.height();
+    for (int y = 0; y < h; ++y) {
+        auto* row = reinterpret_cast<QRgb*>(out.scanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const QRgb c = row[x];
+            if (isColorTransparent(qRed(c), qGreen(c), qBlue(c), params.transparentColor, params.colorTolerance)) {
+                row[x] = 0;
+            }
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 TemplateMatch VisionEngine::findTemplate(const QImage& haystack,
@@ -722,7 +739,14 @@ TemplateMatch VisionEngine::findTemplate(const QImage& haystack,
         roiOffset = clamped.topLeft();
     }
 
-    const QImage baseNeedle = needle.convertToFormat(QImage::Format_ARGB32);
+    // Pre-key color-key background to alpha=0 before scaling or pyramid downsampling
+    // so bilinear interpolation cannot bleed opaque key colors into foreground edges.
+    const QImage baseNeedle = preKeyColorMask(needle.convertToFormat(QImage::Format_ARGB32), params);
+    TemplateSearchParams effParams = params;
+    if (params.useTransparentColor) {
+        effParams.useAlphaMask = true;
+        effParams.useTransparentColor = false;
+    }
     QVector<double> scales = params.scaleFactors;
     if (params.multiScaleHiDpi) {
         scales = {1.0, 1.25, 1.5, 2.0, 0.75};
@@ -741,7 +765,7 @@ TemplateMatch VisionEngine::findTemplate(const QImage& haystack,
             scaledNeedle = baseNeedle.scaled(tw, th, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
                                .convertToFormat(QImage::Format_ARGB32);
         }
-        const TemplateMatch m = matchSingleScale(hayArgb, scaledNeedle, params, sc, control);
+        const TemplateMatch m = matchSingleScale(hayArgb, scaledNeedle, effParams, sc, control);
         if (control.cancelled) return {};
         if (m.found && (!best.found || m.similarity > best.similarity)) {
             best = m;
@@ -868,6 +892,13 @@ QVector<TemplateMatch> VisionEngine::findAllTemplates(const QImage& haystack,
         if (control.cancelled) return {};
     }
 
+    TemplateSearchParams effParams = params;
+    if (!params.rotation360 && params.useTransparentColor) {
+        base = preKeyColorMask(base, params);
+        effParams.useAlphaMask = true;
+        effParams.useTransparentColor = false;
+    }
+
     for (double sc:scales) {
         if (!std::isfinite(sc) || sc<=0.05) continue;
         const double maxSide=std::hypot(double(hw),double(hh));
@@ -896,8 +927,8 @@ QVector<TemplateMatch> VisionEngine::findAllTemplates(const QImage& haystack,
                 if (matches.done()) break;
             }
         } else {
-            auto pts=buildMaskPoints(scaled,params,sc==1.0 ? 128 : 250);
-            if (pts.empty() && sc!=1.0) pts=buildMaskPoints(scaled,params);
+            auto pts=buildMaskPoints(scaled,effParams,sc==1.0 ? 128 : 250);
+            if (pts.empty() && sc!=1.0) pts=buildMaskPoints(scaled,effParams);
             if (pts.empty()) continue;
             if (params.legacyPixelMatch) {
                 const int count = static_cast<int>(pts.size());

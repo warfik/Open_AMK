@@ -127,6 +127,8 @@ private:
     bool evaluateComparison(const QString& lhs, const QString& op, const QString& rhs,
                             bool caseSensitive, bool& outResult, QString* errorDetail = nullptr) const;
     bool executeAction(const Action& act, QString& outDetail, int& nextPcOverride);
+    bool runSubscript(const QString& rawPath, const QString& argument, const QString& returnVar,
+                      bool allowStepInto, QString& outDetail);
     bool executeSearchPicture(const Action& act, bool clickIfFound, bool& outFound, QString& outDetail);
     bool executeSearchPixelColor(const Action& act, QString& outDetail);
     bool executePlayRecord(const Action& act, QString& outDetail);

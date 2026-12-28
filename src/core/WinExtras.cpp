@@ -6,6 +6,7 @@
 #include <QStringList>
 #include <QSysInfo>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -121,8 +122,10 @@ QString getCpuId() {
 
 uint64_t openProcessByNameOrPid(const QString& nameOrPid, QString* errorOut) {
     bool isPid = false;
-    DWORD pid = static_cast<DWORD>(nameOrPid.trimmed().toULong(&isPid, 0));
-    if (!isPid || pid == 0) {
+    const qulonglong pidRaw = nameOrPid.trimmed().toULongLong(&isPid, 0);
+    DWORD pid = (isPid && pidRaw > 0 && pidRaw <= static_cast<qulonglong>(std::numeric_limits<DWORD>::max()))
+        ? static_cast<DWORD>(pidRaw) : 0;
+    if (pid == 0) {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap == INVALID_HANDLE_VALUE) {
             if (errorOut) *errorOut = QStringLiteral("Failed to enumerate processes");
@@ -255,7 +258,7 @@ bool writeProcessByte(uint64_t handle, uint64_t address, uint8_t value, QString*
 }
 
 std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t wParam, int64_t lParam, QString* errorOut) {
-    if (!hwnd) {
+    if (!hwnd || !IsWindow(reinterpret_cast<HWND>(hwnd))) {
         if (errorOut) *errorOut = QStringLiteral("Invalid window handle");
         return std::nullopt;
     }
@@ -311,10 +314,6 @@ struct XDisplayGuard {
 
 #if defined(__linux__)
 bool readPosixMemory(pid_t pid, uint64_t address, void* dst, size_t len, QString* errorOut) {
-    if (pid == ::getpid()) {
-        std::memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), len);
-        return true;
-    }
     iovec local{dst, len};
     iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(address)), len};
     const ssize_t n = ::process_vm_readv(pid, &local, 1, &remote, 1, 0);
@@ -337,10 +336,6 @@ bool readPosixMemory(pid_t pid, uint64_t address, void* dst, size_t len, QString
 }
 
 bool writePosixMemory(pid_t pid, uint64_t address, const void* src, size_t len, QString* errorOut) {
-    if (pid == ::getpid()) {
-        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), src, len);
-        return true;
-    }
     iovec local{const_cast<void*>(src), len};
     iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(address)), len};
     const ssize_t n = ::process_vm_writev(pid, &local, 1, &remote, 1, 0);
@@ -361,7 +356,42 @@ bool writePosixMemory(pid_t pid, uint64_t address, const void* src, size_t len, 
     if (errorOut) *errorOut = QStringLiteral("process_vm_writev failed: %1").arg(QString::fromLocal8Bit(std::strerror(err)));
     return false;
 }
-#elif defined(__FreeBSD__)
+#else
+bool selfMemoryViaPipe(uint64_t address, void* buf, size_t len, bool writeMode, QString* errorOut) {
+    int pfd[2]{-1, -1};
+    if (::pipe(pfd) != 0) {
+        if (errorOut) *errorOut = QStringLiteral("pipe() failed: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
+        return false;
+    }
+    bool ok = false;
+    int err = 0;
+    if (!writeMode) {
+        const ssize_t wn = ::write(pfd[1], reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), len);
+        if (wn == static_cast<ssize_t>(len)) {
+            const ssize_t rn = ::read(pfd[0], buf, len);
+            ok = (rn == static_cast<ssize_t>(len));
+            if (!ok) err = errno;
+        } else {
+            err = errno;
+        }
+    } else {
+        const ssize_t wn = ::write(pfd[1], buf, len);
+        if (wn == static_cast<ssize_t>(len)) {
+            const ssize_t rn = ::read(pfd[0], reinterpret_cast<void*>(static_cast<uintptr_t>(address)), len);
+            ok = (rn == static_cast<ssize_t>(len));
+            if (!ok) err = errno;
+        } else {
+            err = errno;
+        }
+    }
+    ::close(pfd[0]);
+    ::close(pfd[1]);
+    if (!ok && errorOut) {
+        *errorOut = QStringLiteral("Self-process memory access failed: %1").arg(QString::fromLocal8Bit(std::strerror(err)));
+    }
+    return ok;
+}
+#if defined(__FreeBSD__)
 bool freebsdPtraceIo(pid_t pid, int op, uint64_t address, void* buf, size_t len, QString* errorOut) {
     if (::ptrace(PT_ATTACH, pid, nullptr, 0) != 0) {
         if (errorOut) *errorOut = QStringLiteral("ptrace(PT_ATTACH) failed: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
@@ -386,16 +416,14 @@ bool freebsdPtraceIo(pid_t pid, int op, uint64_t address, void* buf, size_t len,
 
 bool readPosixMemory(pid_t pid, uint64_t address, void* dst, size_t len, QString* errorOut) {
     if (pid == ::getpid()) {
-        std::memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), len);
-        return true;
+        return selfMemoryViaPipe(address, dst, len, false, errorOut);
     }
     return freebsdPtraceIo(pid, PIOD_READ_D, address, dst, len, errorOut);
 }
 
 bool writePosixMemory(pid_t pid, uint64_t address, const void* src, size_t len, QString* errorOut) {
     if (pid == ::getpid()) {
-        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), src, len);
-        return true;
+        return selfMemoryViaPipe(address, const_cast<void*>(src), len, true, errorOut);
     }
     std::vector<uint8_t> tmp(static_cast<const uint8_t*>(src), static_cast<const uint8_t*>(src) + len);
     return freebsdPtraceIo(pid, PIOD_WRITE_D, address, tmp.data(), len, errorOut);
@@ -403,8 +431,7 @@ bool writePosixMemory(pid_t pid, uint64_t address, const void* src, size_t len, 
 #else
 bool readPosixMemory(pid_t pid, uint64_t address, void* dst, size_t len, QString* errorOut) {
     if (pid == ::getpid()) {
-        std::memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), len);
-        return true;
+        return selfMemoryViaPipe(address, dst, len, false, errorOut);
     }
     if (errorOut) *errorOut = QStringLiteral("External process memory access is not supported on this BSD variant");
     return false;
@@ -412,12 +439,12 @@ bool readPosixMemory(pid_t pid, uint64_t address, void* dst, size_t len, QString
 
 bool writePosixMemory(pid_t pid, uint64_t address, const void* src, size_t len, QString* errorOut) {
     if (pid == ::getpid()) {
-        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), src, len);
-        return true;
+        return selfMemoryViaPipe(address, const_cast<void*>(src), len, true, errorOut);
     }
     if (errorOut) *errorOut = QStringLiteral("External process memory access is not supported on this BSD variant");
     return false;
 }
+#endif
 #endif
 
 QString readX11WindowTitle(Display* dpy, Window w) {
@@ -510,9 +537,13 @@ void sendX11Button(Display* dpy, Window root, Window win, unsigned int button, b
 uint64_t openProcessByNameOrPid(const QString& nameOrPid, QString* errorOut) {
     const QString target = nameOrPid.trimmed();
     bool isPid = false;
-    qint64 pidVal = target.toLongLong(&isPid, 0);
+    const qint64 pidVal = target.toLongLong(&isPid, 0);
     pid_t pid = 0;
-    if (isPid && pidVal > 0) {
+    if (isPid) {
+        if (pidVal <= 0 || pidVal > static_cast<qint64>(std::numeric_limits<pid_t>::max())) {
+            if (errorOut) *errorOut = QStringLiteral("Invalid process ID: %1").arg(target);
+            return 0;
+        }
         pid = static_cast<pid_t>(pidVal);
     } else {
 #if defined(__linux__)
@@ -713,11 +744,34 @@ std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t w
         case 0x0100: // WM_KEYDOWN
         case 0x0101: // WM_KEYUP
         case 0x0102: { // WM_CHAR
-            const KeySym ks = (msg == 0x0102) ? static_cast<KeySym>(wParam) : vkToX11KeySym(wParam);
-            const KeyCode kc = XKeysymToKeycode(dpy, ks);
+            auto charToX11KeySym = [](uint64_t cp) -> KeySym {
+                switch (cp) {
+                    case 0x08: return XK_BackSpace;
+                    case 0x09: return XK_Tab;
+                    case 0x0A:
+                    case 0x0D: return XK_Return;
+                    case 0x1B: return XK_Escape;
+                    default: break;
+                }
+                if (cp >= 0x20 && cp <= 0xFF) return static_cast<KeySym>(cp);
+                if (cp > 0xFF && cp <= 0x10FFFF) return static_cast<KeySym>(0x01000000u | cp);
+                return NoSymbol;
+            };
+            const KeySym ks = (msg == 0x0102) ? charToX11KeySym(wParam) : vkToX11KeySym(wParam);
+            const KeyCode kc = (ks != NoSymbol) ? XKeysymToKeycode(dpy, ks) : 0;
             if (!kc) {
                 if (errorOut) *errorOut = QStringLiteral("Unmapped key code: 0x%1").arg(wParam, 0, 16);
                 return std::nullopt;
+            }
+            unsigned int keyState = 0;
+            if (msg == 0x0102) {
+                int symsPerKc = 0;
+                if (KeySym* map = XGetKeyboardMapping(dpy, kc, 1, &symsPerKc)) {
+                    if (symsPerKc >= 2 && map[0] != ks && map[1] == ks) {
+                        keyState = ShiftMask;
+                    }
+                    XFree(map);
+                }
             }
             auto sendKey = [&](bool press) {
                 XEvent ev{};
@@ -727,6 +781,7 @@ std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t w
                 ev.xkey.root = root;
                 ev.xkey.time = CurrentTime;
                 ev.xkey.keycode = kc;
+                ev.xkey.state = keyState;
                 ev.xkey.same_screen = True;
                 XSendEvent(dpy, win, True, press ? KeyPressMask : KeyReleaseMask, &ev);
             };
@@ -918,12 +973,12 @@ CGPoint macWindowOrigin(uint32_t wid) {
     return CGPointMake(0.0, 0.0);
 }
 
-QString macWindowTitle(uint32_t wid) {
-    if (!wid) return {};
+std::optional<QString> macWindowTitle(uint32_t wid) {
+    if (!wid) return std::nullopt;
     OwnedCF list(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, static_cast<CGWindowID>(wid)), &CFRelease);
-    if (!list) return {};
+    if (!list) return std::nullopt;
     auto arr = static_cast<CFArrayRef>(list.get());
-    if (CFArrayGetCount(arr) <= 0) return {};
+    if (CFArrayGetCount(arr) <= 0) return std::nullopt;
     auto dict = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(arr, 0));
     return cfString(CFDictionaryGetValue(dict, kCGWindowName));
 }
@@ -947,17 +1002,37 @@ bool applyAxToWindow(pid_t pid, uint32_t wid, Op op, QString* errorOut) {
         if (errorOut) *errorOut = QStringLiteral("Target application has no accessible windows");
         return false;
     }
-    const QString wantedTitle = macWindowTitle(wid);
     AXUIElementRef target = nullptr;
-    for (CFIndex i = 0; i < n; ++i) {
-        auto w = static_cast<AXUIElementRef>(const_cast<void*>(CFArrayGetValueAtIndex(arr, i)));
-        if (wantedTitle.isEmpty() || cfString(axAttr(w, kAXTitleAttribute).get()) == wantedTitle) {
-            target = w;
-            break;
+    if (wid != 0) {
+        const auto wantedTitle = macWindowTitle(wid);
+        if (!wantedTitle) {
+            if (errorOut) *errorOut = QStringLiteral("Target window %1 no longer exists").arg(wid);
+            return false;
         }
+        int matches = 0;
+        for (CFIndex i = 0; i < n; ++i) {
+            auto w = static_cast<AXUIElementRef>(const_cast<void*>(CFArrayGetValueAtIndex(arr, i)));
+            if (cfString(axAttr(w, kAXTitleAttribute).get()) == *wantedTitle) {
+                target = w;
+                ++matches;
+            }
+        }
+        if (matches != 1) {
+            if (errorOut) {
+                *errorOut = matches == 0
+                    ? QStringLiteral("Target window '%1' not found").arg(*wantedTitle)
+                    : QStringLiteral("Target window '%1' is ambiguous (%2 matches)").arg(*wantedTitle).arg(matches);
+            }
+            return false;
+        }
+    } else {
+        target = static_cast<AXUIElementRef>(const_cast<void*>(CFArrayGetValueAtIndex(arr, 0)));
     }
-    if (!target) target = static_cast<AXUIElementRef>(const_cast<void*>(CFArrayGetValueAtIndex(arr, 0)));
-    return op(app, target);
+    const bool ok = op(app, target);
+    if (!ok && errorOut && errorOut->isEmpty()) {
+        *errorOut = QStringLiteral("macOS Accessibility window operation failed");
+    }
+    return ok;
 }
 
 void postMacMouse(pid_t pid, CGEventType type, CGMouseButton btn, CGPoint pt, int clickState = 1) {
@@ -973,9 +1048,13 @@ void postMacMouse(pid_t pid, CGEventType type, CGMouseButton btn, CGPoint pt, in
 uint64_t openProcessByNameOrPid(const QString& nameOrPid, QString* errorOut) {
     const QString target = nameOrPid.trimmed();
     bool isPid = false;
-    qint64 pidVal = target.toLongLong(&isPid, 0);
+    const qint64 pidVal = target.toLongLong(&isPid, 0);
     pid_t pid = 0;
-    if (isPid && pidVal > 0) {
+    if (isPid) {
+        if (pidVal <= 0 || pidVal > static_cast<qint64>(std::numeric_limits<pid_t>::max())) {
+            if (errorOut) *errorOut = QStringLiteral("Invalid process ID: %1").arg(target);
+            return 0;
+        }
         pid = static_cast<pid_t>(pidVal);
     } else {
         int count = proc_listallpids(nullptr, 0);

@@ -10,6 +10,7 @@
 #include "core/RecordText.hpp"
 #include <QDesktopServices>
 #include <QProcess>
+#include <QScopedValueRollback>
 #include <QUrl>
 #include <QtWidgets>
 #include "gui/StepOutline.hpp"
@@ -147,6 +148,7 @@ void MainWindow::buildUi() {
         delete takeCentralWidget();
         removeToolBar(bar); delete bar;
         recBtn = nullptr; smartBtn = nullptr;
+        smartAction = nullptr;
         stopRemainLabel = nullptr; stopRemainAction = nullptr;
         auto menus = menuBar()->findChildren<QMenu*>(QString(), Qt::FindDirectChildrenOnly);
         menuBar()->clear();
@@ -324,8 +326,9 @@ void MainWindow::buildUi() {
     });
     recBtn->setMenu(recMenu);
 
-    auto* smart = add(insertMenu, L("tb.smart_click"), [this] { quickSmartClick(A::SearchPicture, true); }, QKeySequence("Shift+F11"));
-    smartBtn = button(smart, Icon::Eye, L("tb.smart_click"));
+    smartAction = add(insertMenu, L("tb.smart_click"), [this] { quickSmartClick(A::SearchPicture, true); },
+                      QKeySequence::fromString(options.hotkeys.cutPicture, QKeySequence::PortableText));
+    smartBtn = button(smartAction, Icon::Eye, L("tb.smart_click"));
     smartBtn->setObjectName("smartBtn");
     smartBtn->setPopupMode(QToolButton::MenuButtonPopup);
     auto* smartMenu = new QMenu(smartBtn);
@@ -422,8 +425,11 @@ void MainWindow::buildUi() {
     add(tools, L("tools.key_presser"), [this] { tool(false); });
     add(tools, L("tools.rename_var"), [this] { rename(); });
     add(tools, T("Get Distance…", "Линейка / Замер расстояния…", "Abstand messen…"), [this] {
+        QScopedValueRollback modal(editing, true);
+        native.hotkeys->unregisterAll();
         PlatformBackend plat = dry->isChecked() ? createDryRunPlatform() : native;
         measureScreenDistance(this, plat);
+        bindShortcuts();
     }, QKeySequence("Ctrl+F12"));
     add(tools, T("Dump Execution Log…", "Сохранить журнал выполнения…", "Ausführungsprotokoll speichern…"), [this] { dumpLog(); });
     add(tools, T("Clipboard to Bin…", "Буфер обмена в Hex (Bin)…", "Zwischenablage zu Bin…"), [this] {
@@ -467,7 +473,12 @@ void MainWindow::buildUi() {
     tools->addSeparator();
     add(tools, L("tools.options"), [this] {
         native.hotkeys->unregisterAll();
-        if (editOptions(this, options)) { AppSettingsStore::save(options); refresh(table->currentRow()); }
+        if (editOptions(this, options)) {
+            AppSettingsStore::save(options);
+            if (recAction) recAction->setShortcut(QKeySequence::fromString(options.hotkeys.recordToggle, QKeySequence::PortableText));
+            if (smartAction) smartAction->setShortcut(QKeySequence::fromString(options.hotkeys.cutPicture, QKeySequence::PortableText));
+            refresh(table->currentRow());
+        }
         bindShortcuts();
         syncState();
     }, QKeySequence("Ctrl+,"));
@@ -479,7 +490,7 @@ void MainWindow::buildUi() {
         if (Localization::instance().usesSystemLanguage()) return;
         Localization::instance().setFollowSystemLanguage(true);
         options.language = Localization::instance().currentLanguage();
-        QTimer::singleShot(0, this, [this] { buildUi(); });
+        QTimer::singleShot(0, this, [this] { if (!busy()) buildUi(); });
     });
     sysAct->setCheckable(true);
     languageGroup->addAction(sysAct);
@@ -490,7 +501,7 @@ void MainWindow::buildUi() {
             if (!Localization::instance().usesSystemLanguage() && language == options.language) return;
             options.language = language;
             Localization::instance().setLanguage(language, true);
-            QTimer::singleShot(0, this, [this] { buildUi(); });
+            QTimer::singleShot(0, this, [this] { if (!busy()) buildUi(); });
         });
         a->setCheckable(true);
         languageGroup->addAction(a);

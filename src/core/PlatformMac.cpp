@@ -56,16 +56,25 @@ int keyCodeFor(QString name) {
     }
     static const QHash<QString, int> named = {
         {"ENTER", kVK_Return}, {"RETURN", kVK_Return}, {"SPACE", kVK_Space}, {"TAB", kVK_Tab},
-        {"ESC", kVK_Escape}, {"ESCAPE", kVK_Escape}, {"BACKSPACE", kVK_Delete},
+        {"ESC", kVK_Escape}, {"ESCAPE", kVK_Escape}, {"BACKSPACE", kVK_Delete}, {"BS", kVK_Delete},
         {"DEL", kVK_ForwardDelete}, {"DELETE", kVK_ForwardDelete}, {"INSERT", kVK_Help}, {"INS", kVK_Help},
         {"HOME", kVK_Home}, {"END", kVK_End}, {"PGUP", kVK_PageUp}, {"PAGEUP", kVK_PageUp},
         {"PGDOWN", kVK_PageDown}, {"PGDN", kVK_PageDown}, {"PAGEDOWN", kVK_PageDown},
         {"LEFT", kVK_LeftArrow}, {"RIGHT", kVK_RightArrow}, {"UP", kVK_UpArrow}, {"DOWN", kVK_DownArrow},
-        {"CTRL", kVK_Control}, {"CONTROL", kVK_Control}, {"SHIFT", kVK_Shift}, {"ALT", kVK_Option},
-        {"OPTION", kVK_Option}, {"CMD", kVK_Command}, {"COMMAND", kVK_Command},
-        {"META", kVK_Command}, {"WIN", kVK_Command}, {"CAPSLOCK", kVK_CapsLock},
-        {"-", kVK_ANSI_Minus}, {"=", kVK_ANSI_Equal}, {",", kVK_ANSI_Comma}, {".", kVK_ANSI_Period},
-        {"/", kVK_ANSI_Slash}, {";", kVK_ANSI_Semicolon}, {"'", kVK_ANSI_Quote}
+        {"CTRL", kVK_Control}, {"CONTROL", kVK_Control}, {"LCTRL", kVK_Control}, {"RCTRL", kVK_RightControl},
+        {"SHIFT", kVK_Shift}, {"LSHIFT", kVK_Shift}, {"RSHIFT", kVK_RightShift},
+        {"ALT", kVK_Option}, {"OPTION", kVK_Option}, {"LALT", kVK_Option}, {"RALT", kVK_RightOption},
+        {"CMD", kVK_Command}, {"COMMAND", kVK_Command}, {"META", kVK_Command}, {"WIN", kVK_Command},
+        {"CAPSLOCK", kVK_CapsLock},
+        {"NUM+", kVK_ANSI_KeypadPlus}, {"NUMPLUS", kVK_ANSI_KeypadPlus},
+        {"NUM-", kVK_ANSI_KeypadMinus}, {"NUM*", kVK_ANSI_KeypadMultiply},
+        {"NUM/", kVK_ANSI_KeypadDivide}, {"NUM.", kVK_ANSI_KeypadDecimal},
+        {"NUMENTER", kVK_ANSI_KeypadEnter},
+        {"+", kVK_ANSI_Equal}, {"-", kVK_ANSI_Minus}, {"=", kVK_ANSI_Equal},
+        {",", kVK_ANSI_Comma}, {".", kVK_ANSI_Period}, {"/", kVK_ANSI_Slash},
+        {";", kVK_ANSI_Semicolon}, {"'", kVK_ANSI_Quote},
+        {"[", kVK_ANSI_LeftBracket}, {"]", kVK_ANSI_RightBracket},
+        {"\\", kVK_ANSI_Backslash}, {"`", kVK_ANSI_Grave}
     };
     return named.value(name, -1);
 }
@@ -117,42 +126,78 @@ bool sampleMouse(PollingMouseRecorder::Sample& s, bool readKeys) {
     return true;
 }
 
+bool isPureModifierToken(const QString& p) {
+    return p == QStringLiteral("CTRL") || p == QStringLiteral("CONTROL") ||
+           p == QStringLiteral("LCTRL") || p == QStringLiteral("RCTRL") ||
+           p == QStringLiteral("ALT") || p == QStringLiteral("OPTION") ||
+           p == QStringLiteral("LALT") || p == QStringLiteral("RALT") ||
+           p == QStringLiteral("SHIFT") || p == QStringLiteral("LSHIFT") || p == QStringLiteral("RSHIFT") ||
+           p == QStringLiteral("CMD") || p == QStringLiteral("COMMAND") ||
+           p == QStringLiteral("META") || p == QStringLiteral("WIN") || p == QStringLiteral("SUPER");
+}
+
 bool parseMacShortcut(const QString& shortcut, UInt32& outMask, int& outCode) {
     outMask = 0;
     outCode = -1;
     QString norm = shortcut.trimmed();
+    if (norm.isEmpty()) return false;
+    norm.replace(QStringLiteral("Num++"), QStringLiteral("NUMPLUS"), Qt::CaseInsensitive);
     norm.replace(QStringLiteral("Num+"), QStringLiteral("NUM"), Qt::CaseInsensitive);
-    const QStringList parts = norm.split(QLatin1Char('+'), Qt::SkipEmptyParts);
-    if (!parts.isEmpty()) {
+
+    QStringList mods;
+    QString keyTok;
+    bool parsedSplit = true;
+    if (norm == QStringLiteral("+")) {
+        keyTok = QStringLiteral("+");
+    } else if (norm.endsWith(QStringLiteral("++"))) {
+        const QString prefix = norm.left(norm.size() - 2);
+        if (!prefix.isEmpty()) mods = prefix.split(QLatin1Char('+'), Qt::KeepEmptyParts);
+        keyTok = QStringLiteral("+");
+    } else {
+        QStringList parts = norm.split(QLatin1Char('+'), Qt::KeepEmptyParts);
+        if (parts.isEmpty()) parsedSplit = false;
+        else {
+            keyTok = parts.takeLast();
+            mods = std::move(parts);
+        }
+    }
+    if (parsedSplit) {
         UInt32 m = 0;
-        for (int i = 0; i + 1 < parts.size(); ++i) {
-            const QString mod = parts.at(i).trimmed().toUpper();
+        bool modsOk = true;
+        for (const QString& rawMod : mods) {
+            const QString mod = rawMod.trimmed().toUpper();
             if (mod == QStringLiteral("CMD") || mod == QStringLiteral("COMMAND") || mod == QStringLiteral("CTRL") || mod == QStringLiteral("CONTROL"))
                 m |= cmdKey;
             else if (mod == QStringLiteral("META")) m |= controlKey;
             else if (mod == QStringLiteral("ALT") || mod == QStringLiteral("OPTION")) m |= optionKey;
             else if (mod == QStringLiteral("SHIFT")) m |= shiftKey;
-            else return false;
+            else { modsOk = false; break; }
         }
-        const int kc = keyCodeFor(parts.last());
-        if (kc >= 0) {
-            outMask = m;
-            outCode = kc;
-            return true;
+        const QString keyUpper = keyTok.trimmed().toUpper();
+        if (modsOk && !keyUpper.isEmpty() && !isPureModifierToken(keyUpper)) {
+            const int kc = keyCodeFor(keyUpper);
+            if (kc >= 0) {
+                outMask = m;
+                outCode = kc;
+                return true;
+            }
         }
     }
     const auto seq = QKeySequence::fromString(shortcut, QKeySequence::PortableText);
     if (seq.count() != 1) return false;
     const auto combo = seq[0];
-    const auto mods = combo.keyboardModifiers();
+    const auto qmods = combo.keyboardModifiers();
     QString name = QKeySequence(combo.key()).toString(QKeySequence::PortableText);
-    if (mods.testFlag(Qt::KeypadModifier)) name.prepend(QStringLiteral("Num+"));
+    if (name.isEmpty() || isPureModifierToken(name.trimmed().toUpper())) return false;
+    if (qmods.testFlag(Qt::KeypadModifier)) {
+        name = (name == QStringLiteral("+")) ? QStringLiteral("NUMPLUS") : (QStringLiteral("NUM") + name);
+    }
     outCode = keyCodeFor(name);
     if (outCode < 0) return false;
-    if (mods.testFlag(Qt::ControlModifier)) outMask |= cmdKey;
-    if (mods.testFlag(Qt::MetaModifier)) outMask |= controlKey;
-    if (mods.testFlag(Qt::AltModifier)) outMask |= optionKey;
-    if (mods.testFlag(Qt::ShiftModifier)) outMask |= shiftKey;
+    if (qmods.testFlag(Qt::ControlModifier)) outMask |= cmdKey;
+    if (qmods.testFlag(Qt::MetaModifier)) outMask |= controlKey;
+    if (qmods.testFlag(Qt::AltModifier)) outMask |= optionKey;
+    if (qmods.testFlag(Qt::ShiftModifier)) outMask |= shiftKey;
     return true;
 }
 
@@ -254,13 +299,30 @@ public:
     }
     bool typeText(const QString& text) override {
         if (!AXIsProcessTrusted()) return false;
-        const UniChar* chars = reinterpret_cast<const UniChar*>(text.utf16());
-        for (qsizetype i = 0; i < text.size();) {
-            const int length = text.at(i).isHighSurrogate() && i+1 < text.size() &&
-                               text.at(i+1).isLowSurrogate() ? 2 : 1;
+        QString normalized = text;
+        normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+        normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+        const UniChar* chars = reinterpret_cast<const UniChar*>(normalized.utf16());
+        for (qsizetype i = 0; i < normalized.size();) {
+            const QChar ch = normalized.at(i);
+            if (ch == QLatin1Char('\n') || ch == QLatin1Char('\t')) {
+                const CGKeyCode kc = (ch == QLatin1Char('\n')) ? kVK_Return : kVK_Tab;
+                for (bool down : {true, false}) {
+                    auto event = CGEventCreateKeyboardEvent(nullptr, kc, down);
+                    if (!event) return false;
+                    CGEventSetFlags(event, 0);
+                    CGEventPost(kCGHIDEventTap, event);
+                    CFRelease(event);
+                }
+                ++i;
+                continue;
+            }
+            const int length = ch.isHighSurrogate() && i + 1 < normalized.size() &&
+                               normalized.at(i + 1).isLowSurrogate() ? 2 : 1;
             for (bool down : {true, false}) {
                 auto event = CGEventCreateKeyboardEvent(nullptr, 0, down);
                 if (!event) return false;
+                CGEventSetFlags(event, 0);
                 CGEventKeyboardSetUnicodeString(event, length, chars + i);
                 CGEventPost(kCGHIDEventTap, event);
                 CFRelease(event);

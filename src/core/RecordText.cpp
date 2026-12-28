@@ -146,10 +146,12 @@ QVector<Action> expand(const Action& recordAction) {
             continue;
         }
         const QPoint pt(ev.x, ev.y);
-        if (ev.type == E::MouseMove || !prevPos || *prevPos != pt) {
+        if (relative && !prevPos) {
+            prevPos = pt;
+        } else if (ev.type == E::MouseMove || !prevPos || *prevPos != pt) {
             Action mv;
             mv.delayMs = 0;
-            if (relative && prevPos) {
+            if (relative) {
                 mv.type = ActionType::MouseMoveRelative;
                 mv.params = {{QStringLiteral("dx"), pt.x() - prevPos->x()}, {QStringLiteral("dy"), pt.y() - prevPos->y()}};
             } else {
@@ -170,7 +172,13 @@ QVector<Action> expand(const Action& recordAction) {
         steps.append(step);
     }
     if (!steps.isEmpty() && recordAction.delayMs > 0) {
-        steps.last().delayMs = recordAction.delayMs;
+        if (steps.last().type == ActionType::Delay) {
+            const int prevAfter = steps.last().params.value(QStringLiteral("afterMs"), 0).toInt();
+            steps.last().params.insert(QStringLiteral("afterMs"),
+                                       static_cast<int>(std::min<qint64>(86400000, qint64(prevAfter) + recordAction.delayMs)));
+        } else {
+            steps.last().delayMs = recordAction.delayMs;
+        }
     }
     return steps;
 }

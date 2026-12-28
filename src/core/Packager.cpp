@@ -99,11 +99,18 @@ QString sanitizeDesktopValue(QString s) {
 }
 
 QString escapeDesktopExecArg(const QString& arg) {
+    // Per Freedesktop Desktop Entry Spec, general string unescaping (\\ -> \) runs
+    // before Exec quoting unescaping (\" -> "), so reserved chars inside Exec="..."
+    // require double-escaped backslashes, and CR/LF must never appear.
     QString out;
-    out.reserve(arg.size() + 8);
+    out.reserve(arg.size() + 16);
     for (const QChar ch : arg) {
-        if (ch == QLatin1Char('\\') || ch == QLatin1Char('"') || ch == QLatin1Char('$') || ch == QLatin1Char('`')) {
-            out.append(QLatin1Char('\\'));
+        if (ch == QLatin1Char('\r') || ch == QLatin1Char('\n')) {
+            out.append(QLatin1Char(' '));
+        } else if (ch == QLatin1Char('\\')) {
+            out.append(QStringLiteral("\\\\\\\\"));
+        } else if (ch == QLatin1Char('"') || ch == QLatin1Char('$') || ch == QLatin1Char('`')) {
+            out.append(QStringLiteral("\\\\"));
             out.append(ch);
         } else if (ch == QLatin1Char('%')) {
             out.append(QStringLiteral("%%"));
@@ -338,29 +345,35 @@ bool Packager::compileToExe(const QString& runnerExePath,
     if (!metadata.iconPath.trimmed().isEmpty() || !metadata.copyright.trimmed().isEmpty()) {
         const QFileInfo exeInfo(outputExePath);
         const QString absExe = exeInfo.absoluteFilePath();
-        QString iconEntry;
-        if (!metadata.iconPath.trimmed().isEmpty() && QFileInfo::exists(metadata.iconPath.trimmed())) {
-            const QFileInfo iconSrc(metadata.iconPath.trimmed());
-            const QString dstIcon = exeInfo.absolutePath() + QLatin1Char('/') + exeInfo.completeBaseName() +
-                                    QLatin1Char('.') + iconSrc.suffix().toLower();
-            QFile::remove(dstIcon);
-            iconEntry = QFile::copy(iconSrc.absoluteFilePath(), dstIcon) ? dstIcon : iconSrc.absoluteFilePath();
-        }
-        QString desktop = QStringLiteral(
-            "[Desktop Entry]\n"
-            "Type=Application\n"
-            "Name=%1\n"
-            "Exec=\"%2\"\n"
-            "Terminal=false\n"
-            "Categories=Utility;\n").arg(sanitizeDesktopValue(exeInfo.completeBaseName()), escapeDesktopExecArg(absExe));
-        if (!iconEntry.isEmpty()) desktop += QStringLiteral("Icon=%1\n").arg(sanitizeDesktopValue(iconEntry));
-        if (!metadata.copyright.trimmed().isEmpty()) desktop += QStringLiteral("Comment=%1\n").arg(sanitizeDesktopValue(metadata.copyright));
-        QSaveFile deskFile(absExe + QStringLiteral(".desktop"));
-        const QByteArray utf8 = desktop.toUtf8();
-        if (deskFile.open(QIODevice::WriteOnly) && deskFile.write(utf8) == utf8.size()) {
-            deskFile.setPermissions(deskFile.permissions() |
-                                    QFileDevice::ExeOwner | QFileDevice::ExeGroup | QFileDevice::ExeOther);
-            deskFile.commit();
+        if (!absExe.contains(QLatin1Char('\r')) && !absExe.contains(QLatin1Char('\n'))) {
+            QString iconEntry;
+            if (!metadata.iconPath.trimmed().isEmpty() && QFileInfo::exists(metadata.iconPath.trimmed())) {
+                const QFileInfo iconSrc(metadata.iconPath.trimmed());
+                const QString dstIcon = exeInfo.absolutePath() + QLatin1Char('/') + exeInfo.completeBaseName() +
+                                        QLatin1Char('.') + iconSrc.suffix().toLower();
+                if (QFileInfo(iconSrc.absoluteFilePath()) == QFileInfo(dstIcon)) {
+                    iconEntry = dstIcon;
+                } else {
+                    QFile::remove(dstIcon);
+                    iconEntry = QFile::copy(iconSrc.absoluteFilePath(), dstIcon) ? dstIcon : iconSrc.absoluteFilePath();
+                }
+            }
+            QString desktop = QStringLiteral(
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=%1\n"
+                "Exec=\"%2\"\n"
+                "Terminal=false\n"
+                "Categories=Utility;\n").arg(sanitizeDesktopValue(exeInfo.completeBaseName()), escapeDesktopExecArg(absExe));
+            if (!iconEntry.isEmpty()) desktop += QStringLiteral("Icon=%1\n").arg(sanitizeDesktopValue(iconEntry));
+            if (!metadata.copyright.trimmed().isEmpty()) desktop += QStringLiteral("Comment=%1\n").arg(sanitizeDesktopValue(metadata.copyright));
+            QSaveFile deskFile(absExe + QStringLiteral(".desktop"));
+            const QByteArray utf8 = desktop.toUtf8();
+            if (deskFile.open(QIODevice::WriteOnly) && deskFile.write(utf8) == utf8.size()) {
+                deskFile.setPermissions(deskFile.permissions() |
+                                        QFileDevice::ExeOwner | QFileDevice::ExeGroup | QFileDevice::ExeOther);
+                deskFile.commit();
+            }
         }
     }
 #elif defined(__APPLE__)
@@ -454,10 +467,15 @@ bool Packager::compileToMacAppBundle(const QString& runnerExePath,
     }
 
     QString extraPlistKeys;
-    if (!metadata.iconPath.trimmed().isEmpty() && QFileInfo::exists(metadata.iconPath.trimmed())) {
+    const QString srcIconPath = metadata.iconPath.trimmed();
+    if (!srcIconPath.isEmpty() && QFileInfo::exists(srcIconPath)) {
         const QString dstIcon = resDir + QStringLiteral("/AppIcon.icns");
-        QFile::remove(dstIcon);
-        if (QFile::copy(metadata.iconPath.trimmed(), dstIcon)) {
+        bool iconReady = (QFileInfo(srcIconPath) == QFileInfo(dstIcon));
+        if (!iconReady) {
+            QFile::remove(dstIcon);
+            iconReady = QFile::copy(srcIconPath, dstIcon);
+        }
+        if (iconReady) {
             extraPlistKeys += QStringLiteral("  <key>CFBundleIconFile</key><string>AppIcon</string>\n");
         }
     }
@@ -497,11 +515,19 @@ bool Packager::compileToMacAppBundle(const QString& runnerExePath,
 }
 
 bool Packager::hasEmbeddedPayload(const QString& exePath) {
-    QFile file(exePath);
-    if (!file.open(QIODevice::ReadOnly)) return false;
-    if (file.size() < kTrailerSize) return false;
-    file.seek(file.size() - 8);
-    return file.read(8) == QByteArray(kMagic, 8);
+    auto checkFile = [](const QString& path) -> bool {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) return false;
+        if (file.size() < kTrailerSize) return false;
+        file.seek(file.size() - 8);
+        return file.read(8) == QByteArray(kMagic, 8);
+    };
+    const QFileInfo info(exePath);
+    const QString macResource = info.absolutePath() + QStringLiteral("/../Resources/embedded.oamkpkg");
+    if (QFileInfo::exists(macResource) && checkFile(QFileInfo(macResource).absoluteFilePath())) {
+        return true;
+    }
+    return checkFile(exePath);
 }
 
 std::optional<PackagedPayload> Packager::extractFromFile(const QString& exePath, QString* errorOut) {

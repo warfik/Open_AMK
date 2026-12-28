@@ -14,6 +14,7 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QLabel>
@@ -426,15 +427,30 @@ void ActionEditor::recording() {
             atLeft = !atLeft;
             placePill();
         });
-        int liveEvents = 0;
-        if (!platform.recorder->start(cfg.record, [&](const RecordedEvent&) { ++liveEvents; })) {
+        QVector<RecordedEvent> captured;
+        QElapsedTimer recClock;
+        qint64 prevEventMs = 0;
+        recClock.start();
+        if (!platform.recorder->start(cfg.record, [&](const RecordedEvent& ev) {
+                const bool isMouse = (ev.type == RecordedEventType::MouseMove ||
+                                      ev.type == RecordedEventType::MouseDown ||
+                                      ev.type == RecordedEventType::MouseUp ||
+                                      ev.type == RecordedEventType::MouseWheel);
+                if (isMouse && pillRect.contains(QCursor::pos())) return;
+                if (captured.size() >= 500000) return;
+                RecordedEvent copy = ev;
+                const qint64 now = recClock.elapsed();
+                copy.delayMs = now - prevEventMs;
+                prevEventMs = now;
+                captured.append(std::move(copy));
+            })) {
             for (const auto& f : faded) if (f.first) f.first->setWindowOpacity(f.second);
             return;
         }
         QTimer ticker;
         ticker.setInterval(80);
         connect(&ticker, &QTimer::timeout, &stopDlg, [&] {
-            const QString txt = QStringLiteral("● REC  %1").arg(liveEvents);
+            const QString txt = QStringLiteral("● REC  %1").arg(captured.size());
             if (countLbl->text() != txt) {
                 countLbl->setText(txt);
                 if (countLbl->sizeHint().width() > countLbl->width()) placePill();
@@ -443,20 +459,11 @@ void ActionEditor::recording() {
         ticker.start();
         stopDlg.exec();
         ticker.stop();
-        auto raw = platform.recorder->stop();
-        while (!raw.isEmpty()) {
-            const auto& last = raw.last();
-            const bool onPill = (last.type == RecordedEventType::MouseMove ||
-                                 last.type == RecordedEventType::MouseDown ||
-                                 last.type == RecordedEventType::MouseUp) &&
-                                pillRect.contains(QPoint(last.x, last.y));
-            if (onPill) raw.removeLast();
-            else break;
-        }
+        platform.recorder->stop();
         for (const auto& f : faded) if (f.first) f.first->setWindowOpacity(f.second);
         activateWindow();
-        if (!raw.isEmpty()) {
-            draft.recordedEvents = std::move(raw);
+        if (!captured.isEmpty()) {
+            draft.recordedEvents = std::move(captured);
             refresh();
         }
     });
@@ -503,7 +510,7 @@ void ActionEditor::parameters() {
     auto dataFields=[&](QString schema) {
         const bool parentForm=type==A::CreateWindow || type==A::CreateDialog;
         const QMap<QString,QString> initial={{"form","dialog"},{"id",type>=A::SetWindowCommandHandler?"ok":actionTypeToString(type)},
-            {"style","0x40040"},{"wParam","%WParam%"},{"lParam","%LParam%"},
+            {"style","0x40040"},{"wParam",type==A::InvokeDefaultHandler?"%WParam%":"0"},{"lParam",type==A::InvokeDefaultHandler?"%LParam%":"0"},
             {"month","1"},{"day","1"},{"hour","0"},{"minute","0"},{"second","0"},
             {"progId","Scripting.Dictionary"},{"object","dictionary"},{"member","Count"},{"params",type==A::OleSetProperty?"[0]":"[]"},
             {"foreground","#17283d"},{"background","#ffffff"},{"title","OpenAMK"},
@@ -627,6 +634,14 @@ void ActionEditor::parameters() {
         break;
     case A::MouseDrag: {
         mouseButton();
+        if (draft.params.value("relative").toBool()) {
+            if (draft.params.contains("dx")) {
+                draft.params["x2"] = draft.params.take("dx");
+            }
+            if (draft.params.contains("dy")) {
+                draft.params["y2"] = draft.params.take("dy");
+            }
+        }
         auto* rel = new QCheckBox(T("Relative drag from current cursor (offset X, Y)",
                                     "Относительно текущей позиции курсора (смещение X, Y)",
                                     "Relativ zur aktuellen Mausposition ziehen (Versatz X, Y)"));
@@ -1021,7 +1036,13 @@ void ActionEditor::parameters() {
         form->addRow(value, field("value", "1"));
         break;
     case A::WhileLoop: {
-        variable("i");
+        if (draft.params.value("var").toString().trimmed().isEmpty() &&
+            !draft.params.value("lhs").toString().trimmed().isEmpty()) {
+            form->addRow(T("Left expression", "Выражение (слева)", "Ausdruck (links)"),
+                         field("lhs", {}, Input::Required));
+        } else {
+            variable("i");
+        }
         auto* opCombo = new QComboBox;
         for (const char* op : {"==", "!=", "<", "<=", ">", ">=", "contains", "not_contains", "regex"}) {
             opCombo->addItem(QString::fromLatin1(op), QString::fromLatin1(op));
@@ -1139,7 +1160,11 @@ ActionEditor::ActionEditor(QWidget* parent, const Action& act, Script& owner, Pl
         auto* comment = new QLineEdit(act.comment.isEmpty() && act.type == ActionType::Comment
                                           ? act.params.value("text").toString() : act.comment);
         comment->setObjectName("comment");
-        if (act.type == ActionType::Comment) required << comment;
+        if (act.type == ActionType::Comment) {
+            draft.comment = comment->text();
+            draft.params.remove("text");
+            required << comment;
+        }
         form->addRow(act.type==ActionType::Comment?actionLabel(ActionType::Comment):T("Step Name","Имя шага","Schrittname"),comment);
         connect(comment, &QLineEdit::textChanged, this, [this](const QString& name) { draft.comment = name; });
     }

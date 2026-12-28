@@ -18,7 +18,7 @@
 
 namespace {
 volatile std::sig_atomic_t interrupted = 0;
-void interrupt(int) { interrupted = 1; }
+void interrupt(int sig) { interrupted = sig ? sig : 1; }
 
 // Each capture consumes one full frame, including the two samples used for
 // motion detection. Never read the desktop or reuse the last frame on EOF.
@@ -62,10 +62,24 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (!afterDash && std::strcmp(argv[i], "--") == 0) { afterDash = true; continue; }
         if (!afterDash && std::strcmp(argv[i], "--live") == 0) { cliLive = true; continue; }
-        if (!afterDash && std::strcmp(argv[i], "--dry-run") == 0) { cliDry = true; continue; }
-        if (!afterDash && std::strcmp(argv[i], "--frame") == 0) { cliDry = true; ++i; continue; }
-        if (!afterDash && std::strncmp(argv[i], "--frame=", 8) == 0) { cliDry = true; continue; }
-        if (!afterDash && (std::strcmp(argv[i], "--repeat") == 0 || std::strcmp(argv[i], "--speed") == 0)) { ++i; continue; }
+        if (!afterDash && (std::strcmp(argv[i], "--dry-run") == 0 ||
+                           std::strcmp(argv[i], "-h") == 0 ||
+                           std::strcmp(argv[i], "--help") == 0 ||
+                           std::strcmp(argv[i], "--help-all") == 0 ||
+                           std::strcmp(argv[i], "-v") == 0 ||
+                           std::strcmp(argv[i], "--version") == 0)) { cliDry = true; continue; }
+        if (!afterDash && (std::strcmp(argv[i], "--frame") == 0 || std::strcmp(argv[i], "--convert") == 0)) {
+            cliDry = true;
+            ++i;
+            continue;
+        }
+        if (!afterDash && (std::strncmp(argv[i], "--frame=", 8) == 0 || std::strncmp(argv[i], "--convert=", 10) == 0)) {
+            cliDry = true;
+            continue;
+        }
+        if (!afterDash && (std::strcmp(argv[i], "--repeat") == 0 ||
+                           std::strcmp(argv[i], "--speed") == 0 ||
+                           std::strcmp(argv[i], "--argument") == 0)) { ++i; continue; }
         if (!afterDash && argv[i][0] == '-') continue;
         hasPositional = true;
     }
@@ -169,6 +183,10 @@ int main(int argc, char* argv[]) {
     options.logExecution = parser.isSet(verboseOpt);
 
     const bool embeddedMode = posArgs.isEmpty();
+    if (parser.isSet(liveOpt) && !hasDisplay) {
+        std::cerr << "--live requires an active display (DISPLAY or QT_QPA_PLATFORM)." << std::endl;
+        return 2;
+    }
     const bool dryRun = parser.isSet(dryRunOpt) || parser.isSet(frameOpt) || (!embeddedMode && !parser.isSet(liveOpt)) || !hasDisplay;
     std::cout << (dryRun ? "Dry run. To run a trusted script with real effects use --live."
                          : "Live playback. Stop with Ctrl+C.") << std::endl;
@@ -194,6 +212,7 @@ int main(int argc, char* argv[]) {
     });
     engine.setMessageHandler([](const QString& text,int) { std::cout << text.toStdString() << std::endl; });
     std::signal(SIGINT, interrupt);
+    std::signal(SIGTERM, interrupt);
     QTimer watchdog;
     QObject::connect(&watchdog, &QTimer::timeout, [&] {
         if (interrupted) engine.stop();
@@ -201,7 +220,7 @@ int main(int argc, char* argv[]) {
     watchdog.start(20);
 
     const auto result = engine.executeSync(script, options);
-    if (interrupted) return 130;
+    if (interrupted) return 128 + static_cast<int>(interrupted);
     if (!result.success) {
         std::cerr << "Execution failed: " << result.errorMessage.toStdString() << std::endl;
         return 3;

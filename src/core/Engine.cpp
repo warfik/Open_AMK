@@ -156,7 +156,9 @@ QVector<QStringList> parseCsvTable(const QString& text, QChar delim) {
     QStringList currentRow;
     QString cell;
     bool inQuotes = false;
-    for (qsizetype i = 0; i < text.size(); ++i) {
+    bool cellStarted = false;
+    qsizetype i = (text.at(0) == QChar(0xFEFF)) ? 1 : 0;
+    for (; i < text.size(); ++i) {
         const QChar c = text.at(i);
         if (inQuotes) {
             if (c == QLatin1Char('"')) {
@@ -170,23 +172,27 @@ QVector<QStringList> parseCsvTable(const QString& text, QChar delim) {
                 cell.append(c);
             }
         } else {
-            if (c == QLatin1Char('"') && cell.isEmpty()) {
+            if (c == QLatin1Char('"') && cell.isEmpty() && !cellStarted) {
                 inQuotes = true;
+                cellStarted = true;
             } else if (c == delim) {
                 currentRow.append(cell);
                 cell.clear();
+                cellStarted = false;
             } else if (c == QLatin1Char('\r') || c == QLatin1Char('\n')) {
                 if (c == QLatin1Char('\r') && i + 1 < text.size() && text.at(i + 1) == QLatin1Char('\n')) ++i;
                 currentRow.append(cell);
                 cell.clear();
+                cellStarted = false;
                 rows.append(currentRow);
                 currentRow.clear();
             } else {
                 cell.append(c);
+                cellStarted = true;
             }
         }
     }
-    if (!cell.isEmpty() || !currentRow.isEmpty()) {
+    if (cellStarted || !cell.isEmpty() || !currentRow.isEmpty()) {
         currentRow.append(cell);
         rows.append(currentRow);
     }
@@ -1725,7 +1731,14 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                     return false;
                 }
                 while (proc.state() != QProcess::NotRunning) {
-                    if (!serviceEvents()) { proc.terminate(); return false; }
+                    if (!serviceEvents()) {
+                        proc.terminate();
+                        if (!proc.waitForFinished(1000)) {
+                            proc.kill();
+                            proc.waitForFinished(1000);
+                        }
+                        return false;
+                    }
                     if (proc.waitForFinished(50)) break;
                 }
                 outDetail = QStringLiteral("Exited with code %1").arg(proc.exitCode());
@@ -2040,15 +2053,16 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
             const bool cs = act.params.value("caseSensitive", true).toBool();
             const int maxIter = std::max(0, ip("maxIterations", 100000));
 
+            const bool alreadyOnTop = !m_loopStack.isEmpty() && m_loopStack.last().isWhile &&
+                                      m_loopStack.last().startIndex == m_pc;
             bool cond = false;
             QString err;
             if (!evaluateComparison(lhs, op, rhs, cs, cond, &err)) {
+                if (alreadyOnTop) m_loopStack.removeLast();
                 outDetail = err;
                 nextPcOverride = m_forToEndFor.value(m_pc, m_pc) + 1;
                 return false;
             }
-            const bool alreadyOnTop = !m_loopStack.isEmpty() && m_loopStack.last().isWhile &&
-                                      m_loopStack.last().startIndex == m_pc;
             outDetail = cond ? QStringLiteral("true") : QStringLiteral("false");
             if (!cond) {
                 if (alreadyOnTop) m_loopStack.removeLast();
@@ -2289,96 +2303,9 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
             return false;
         }
         case ActionType::CallScript: {
-            if (m_callDepth >= 16) {
-                outDetail = QStringLiteral("Maximum CallScript recursion depth (16) exceeded");
-                return false;
-            }
-            QString path = sp("path").trimmed();
-            if (path.isEmpty()) {
-                outDetail = QStringLiteral("Sub-script path required");
-                return false;
-            }
-            if (!m_baseDir.isEmpty() && QFileInfo(path).isRelative()) {
-                const QString candidate = QDir(m_baseDir).filePath(path);
-                if ((m_platform.isDryRun && m_mockFiles.contains(candidate)) || QFileInfo::exists(candidate)) {
-                    path = candidate;
-                }
-            }
-            Script subScript;
-            QString loadErr;
-            if (m_platform.isDryRun && m_mockFiles.contains(path)) {
-                if (!ScriptIO::deserializeFromJson(m_mockFiles.value(path).toUtf8(), subScript, &loadErr)) {
-                    outDetail = loadErr;
-                    return false;
-                }
-            } else if (!ScriptIO::loadFromFile(path, subScript, &loadErr)) {
-                outDetail = loadErr;
-                return false;
-            }
-
-            PlayOptions subOpts = m_options;
-            subOpts.repeatCount = 1;
-            subOpts.repeatMinutes = 0;
-            subOpts.repeatSeconds = 0; // serviceEvents checks the caller's deadline.
-            auto configureSub = [&](ScriptEngine& sub) {
-                sub.m_callDepth = m_callDepth + 1;
-                sub.m_caller = this;
-                sub.setScriptArgument(sp("argument"));
-                sub.m_preserveStateOnPrepare = true;
-                sub.m_vars = m_vars;
-                sub.m_arrays = m_arrays;
-                sub.m_mockFiles = m_mockFiles;
-                sub.m_mockClipboard = m_mockClipboard;
-                sub.m_formHandler = m_formHandler;
-                sub.m_inputHandler = m_inputHandler;
-                sub.m_data = m_data;
-                sub.m_lastBmpRegion = m_lastBmpRegion;
-                sub.m_baseDir = QFileInfo(path).absolutePath();
-                sub.setMessageHandler(m_messageHandler);
-            };
-            const QString subName = QFileInfo(path).fileName();
-            if (m_debugMode && m_stepIntoRequested) {
-                auto subPtr = std::make_unique<ScriptEngine>(m_platform);
-                configureSub(*subPtr);
-                connect(subPtr.get(), &ScriptEngine::logMessage, this, [this, subName](const QString& msg) {
-                    emitLog(QStringLiteral("[%1] %2").arg(subName, msg));
-                });
-                connect(subPtr.get(), &ScriptEngine::beepRequested, this, &ScriptEngine::beepRequested);
-                subPtr->prepare(subScript, subOpts, true);
-                if (subPtr->state() == EngineState::Error) {
-                    outDetail = QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subPtr->lastError());
-                    return false;
-                }
-                m_subEngine = std::move(subPtr);
-                m_subReturnVar = act.params.value("var").toString().trimmed();
-                m_subScriptName = subName;
-                m_subCallPc = m_pc;
-                m_skipStepDelay = true;
-                outDetail = QStringLiteral("Stepping into %1").arg(subName);
-                return true;
-            }
-            ScriptEngine sub(m_platform);
-            configureSub(sub);
-            connect(&sub, &ScriptEngine::logMessage, this, &ScriptEngine::logMessage);
-            connect(&sub, &ScriptEngine::beepRequested, this, &ScriptEngine::beepRequested);
-            const ExecutionResult subRes = sub.executeSync(subScript, subOpts);
-
-            m_vars = sub.m_vars;
-            m_arrays = sub.m_arrays;
-            m_mockFiles = sub.m_mockFiles;
-            m_mockClipboard = sub.m_mockClipboard;
-            m_data=sub.m_data;
-            m_lastBmpRegion=sub.m_lastBmpRegion;
-            emit variablesChanged(m_vars);
-
-            if (!subRes.success) {
-                outDetail = QStringLiteral("Sub-script '%1' failed: %2").arg(QFileInfo(path).fileName(), subRes.errorMessage);
-                return false;
-            }
-            auto destination=act.params.value("var").toString().trimmed();
-            if(!destination.isEmpty())setVariable(destination,subRes.returnValue);
-            outDetail = QStringLiteral("Executed %1 sub-step(s)").arg(subRes.stepsExecuted);
-            return true;
+            return runSubscript(sp("path").trimmed(), sp("argument"),
+                                act.params.value("var").toString().trimmed(),
+                                m_debugMode && m_stepIntoRequested, outDetail);
         }
 
 #define AMK_ACTION(id, schema) case ActionType::id:
@@ -2390,6 +2317,100 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
     }
     outDetail = QStringLiteral("Unsupported action");
     return false;
+}
+
+bool ScriptEngine::runSubscript(const QString& rawPath, const QString& argument, const QString& returnVar,
+                                bool allowStepInto, QString& outDetail) {
+    if (m_callDepth >= 16) {
+        outDetail = QStringLiteral("Maximum CallScript recursion depth (16) exceeded");
+        return false;
+    }
+    QString path = rawPath.trimmed();
+    if (path.isEmpty()) {
+        outDetail = QStringLiteral("Sub-script path required");
+        return false;
+    }
+    if (!m_baseDir.isEmpty() && QFileInfo(path).isRelative()) {
+        const QString candidate = QDir(m_baseDir).filePath(path);
+        if ((m_platform.isDryRun && m_mockFiles.contains(candidate)) || QFileInfo::exists(candidate)) {
+            path = candidate;
+        }
+    }
+    Script subScript;
+    QString loadErr;
+    if (m_platform.isDryRun && m_mockFiles.contains(path)) {
+        if (!ScriptIO::deserializeFromJson(m_mockFiles.value(path).toUtf8(), subScript, &loadErr)) {
+            outDetail = loadErr;
+            return false;
+        }
+    } else if (!ScriptIO::loadFromFile(path, subScript, &loadErr)) {
+        outDetail = loadErr;
+        return false;
+    }
+
+    PlayOptions subOpts = m_options;
+    subOpts.repeatCount = 1;
+    subOpts.repeatMinutes = 0;
+    subOpts.repeatSeconds = 0; // serviceEvents checks the caller's deadline.
+    auto configureSub = [&](ScriptEngine& sub) {
+        sub.m_callDepth = m_callDepth + 1;
+        sub.m_caller = this;
+        sub.setScriptArgument(argument);
+        sub.m_preserveStateOnPrepare = true;
+        sub.m_vars = m_vars;
+        sub.m_arrays = m_arrays;
+        sub.m_mockFiles = m_mockFiles;
+        sub.m_mockClipboard = m_mockClipboard;
+        sub.m_formHandler = m_formHandler;
+        sub.m_inputHandler = m_inputHandler;
+        sub.m_data = m_data;
+        sub.m_lastBmpRegion = m_lastBmpRegion;
+        sub.m_baseDir = QFileInfo(path).absolutePath();
+        sub.setMessageHandler(m_messageHandler);
+    };
+    const QString subName = QFileInfo(path).fileName();
+    if (allowStepInto) {
+        auto subPtr = std::make_unique<ScriptEngine>(m_platform);
+        configureSub(*subPtr);
+        connect(subPtr.get(), &ScriptEngine::logMessage, this, [this, subName](const QString& msg) {
+            emitLog(QStringLiteral("[%1] %2").arg(subName, msg));
+        });
+        connect(subPtr.get(), &ScriptEngine::beepRequested, this, &ScriptEngine::beepRequested);
+        subPtr->prepare(subScript, subOpts, true);
+        if (subPtr->state() == EngineState::Error) {
+            outDetail = QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subPtr->lastError());
+            return false;
+        }
+        m_subEngine = std::move(subPtr);
+        m_subReturnVar = returnVar.trimmed();
+        m_subScriptName = subName;
+        m_subCallPc = m_pc;
+        m_skipStepDelay = true;
+        outDetail = QStringLiteral("Stepping into %1").arg(subName);
+        return true;
+    }
+    ScriptEngine sub(m_platform);
+    configureSub(sub);
+    connect(&sub, &ScriptEngine::logMessage, this, &ScriptEngine::logMessage);
+    connect(&sub, &ScriptEngine::beepRequested, this, &ScriptEngine::beepRequested);
+    const ExecutionResult subRes = sub.executeSync(subScript, subOpts);
+
+    m_vars = sub.m_vars;
+    m_arrays = sub.m_arrays;
+    m_mockFiles = sub.m_mockFiles;
+    m_mockClipboard = sub.m_mockClipboard;
+    m_data = sub.m_data;
+    m_lastBmpRegion = sub.m_lastBmpRegion;
+    emit variablesChanged(m_vars);
+
+    if (!subRes.success) {
+        outDetail = QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subRes.errorMessage);
+        return false;
+    }
+    const QString destination = returnVar.trimmed();
+    if (!destination.isEmpty()) setVariable(destination, subRes.returnValue);
+    outDetail = QStringLiteral("Executed %1 sub-step(s)").arg(subRes.stepsExecuted);
+    return true;
 }
 
 bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
@@ -2435,7 +2456,8 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
         m_lastBmpRegion = m_subEngine->m_lastBmpRegion;
         emit variablesChanged(m_vars);
         if (subMore) return true;
-        const bool subOk = (m_subEngine->state() != EngineState::Error);
+        const EngineState subState = m_subEngine->state();
+        const bool subOk = (subState != EngineState::Error);
         const QString subErr = m_subEngine->lastError();
         const QString subRet = m_subEngine->m_returnValue;
         const int callPc = m_subCallPc;
@@ -2445,6 +2467,13 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
         m_subCallPc = -1;
         m_subReturnVar.clear();
         m_subScriptName.clear();
+        if (m_stopRequested.load() || m_state == EngineState::Stopped ||
+            m_state == EngineState::Completed || subState == EngineState::Stopped) {
+            if (subState == EngineState::Stopped && m_state != EngineState::Stopped && m_state != EngineState::Completed) {
+                setState(EngineState::Stopped);
+            }
+            return false;
+        }
         if (!subOk) {
             m_lastError = QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subErr);
             if (m_options.stopOnError) {

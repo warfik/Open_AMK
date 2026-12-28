@@ -111,7 +111,8 @@ bool Automation::invoke(const QString& name,const QString& member,const QString&
     if(flags==DISPATCH_PROPERTYPUT || flags==DISPATCH_PROPERTYPUTREF){params.rgdispidNamedArgs=&put;params.cNamedArgs=1;}
     Result result;
     UINT badArgument=0;
-    hr=obj->Invoke(id,IID_NULL,LOCALE_USER_DEFAULT,flags,&params,&result.value,&result.ex,&badArgument);
+    const bool isPut=(flags==DISPATCH_PROPERTYPUT || flags==DISPATCH_PROPERTYPUTREF);
+    hr=obj->Invoke(id,IID_NULL,LOCALE_USER_DEFAULT,flags,&params,isPut?nullptr:&result.value,&result.ex,&badArgument);
     if(FAILED(hr)){
         if(result.ex.pfnDeferredFillIn)result.ex.pfnDeferredFillIn(&result.ex);
         error=hrMessage(member,hr)+" "+stringValue(result.ex.bstrDescription);
@@ -166,9 +167,10 @@ bool Automation::invoke(const QString& name,const QString& member,const QString&
     }
     if(v.vt==VT_DISPATCH || v.vt==VT_UNKNOWN){
         if(resultName.isEmpty()){value.clear();return true;}
-        Dispatch nested;
         IUnknown* ref=v.vt==VT_DISPATCH?static_cast<IUnknown*>(v.pdispVal):v.punkVal;
-        if(!ref || FAILED(ref->QueryInterface(IID_PPV_ARGS(nested.GetAddressOf())))){
+        if(!ref){state->objects.remove(resultName);value.clear();return true;}
+        Dispatch nested;
+        if(FAILED(ref->QueryInterface(IID_PPV_ARGS(nested.GetAddressOf())))){
             error="Returned object requires a named IDispatch result";return false;
         }
         state->objects.insert(resultName,nested);value=resultName;return true;

@@ -210,11 +210,16 @@ bool readArguments(const Fields& f,const QMap<A,QStringList>& table,Action& a,co
 QByteArray writeArguments(const Action& a,const QStringList& keys,const QString& step){
     QByteArray result;
     if(a.type==A::DateTimeFromString)require(a.params.value("format","yyyy-MM-dd HH:mm:ss")=="yyyy-MM-dd HH:mm:ss",step+" custom date format");
+    if(a.type==A::SaveImage)require(!a.params.value("overwrite").toBool(),step+" SaveImage overwrite unsupported");
+    if(a.type==A::OpenFileOrProgram)require(!a.params.value("waitUntilClose").toBool(),step+" waitUntilClose unsupported");
+    if(a.type==A::CallScript || a.type==A::PlayRandomScript)
+        require(a.params.value("var").toString().trimmed().isEmpty(),step+" return variable unsupported");
     for(int i=0;i<keys.size();++i){
         auto k=keys[i];
         const bool numeric=k.startsWith('#');
         if(numeric)k.remove(0,1);
-        require(a.params.contains(k),step+" missing "+k);
+        const bool optionalArg=(k=="argument" && (a.type==A::CallScript || a.type==A::PlayRandomScript));
+        if(!optionalArg)require(a.params.contains(k),step+" missing "+k);
         auto val=a.params.value(k).toString();
         QByteArray encoded;
         if(val.startsWith('%') && val.endsWith('%') && val.size()>2)
@@ -692,8 +697,11 @@ QByteArray encodeSteps(const Script& script,int& index,int depth) {
                     +field("SML"+suffix,v.value("similarity",95).toInt())+block("CMT"+suffix,wide(""));
             }
             const bool never=p.value("neverTimeout").toBool();
-            int ms=p.value("timeoutMs",3000).toInt();
+            bool msOk=false;
+            const int ms=p.value("timeoutMs",3000).toString().trimmed().toInt(&msOk);
+            require(never || (msOk && ms>=0 && ms<=86400000),step+" invalid timeout");
             auto unit=p.value("legacyUnit","sec").toString();
+            if(unit!="ms" && unit!="sec" && unit!="min") unit=QStringLiteral("sec");
             int multiplier=unit=="min"?60000:unit=="sec"?1000:1;
             if(!never && (ms%multiplier || (multiplier==1 && unit!="ms"))){
                 if(ms%1000==0 && unit!="ms"){multiplier=1000;unit="sec";}

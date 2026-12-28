@@ -80,8 +80,13 @@ TargetResult locateTarget(const QImage& frame, const QRect& capture,
         auto hit=locateTarget(frame,capture,image,marker,one,last,previousFrame,keepGoing);
         for (const auto& item:query.variants) {
             if (hit.match.found || (keepGoing && !keepGoing())) break;
+            if (item.first.isNull()) continue;
             one.primary.minSimilarity=item.second;
-            hit=locateTarget(frame,capture,item.first,marker,one,last,previousFrame,keepGoing);
+            const auto next=locateTarget(frame,capture,item.first,marker,one,last,previousFrame,keepGoing);
+            if (next.match.found || next.count > hit.count ||
+                (next.count == hit.count && next.primaryCount > hit.primaryCount)) {
+                hit = next;
+            }
         }
         return hit;
     }

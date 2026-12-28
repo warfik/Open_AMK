@@ -238,7 +238,7 @@ bool isValidPortablePackage(const QString& filePath) {
     if (file.read(reinterpret_cast<char*>(&tr), sizeof(tr)) != sizeof(tr)) return false;
     if (std::memcmp(tr.magic, kPortableMagic, sizeof(kPortableMagic)) != 0) return false;
     if (tr.compSize == 0 || tr.rawSize == 0 || tr.rawSize > 512ULL * 1024ULL * 1024ULL) return false;
-    return static_cast<quint64>(size) >= sizeof(PortableTrailer) + tr.compSize;
+    return tr.compSize <= static_cast<quint64>(size) - sizeof(PortableTrailer);
 }
 
 QString portableLauncherPath() {
@@ -308,6 +308,22 @@ bool isSafeZipRelativePath(const QString& rel) {
     return !parts.isEmpty();
 }
 
+bool hasForbiddenBatchChars(const QString& s) {
+    return s.contains(QLatin1Char('\r')) || s.contains(QLatin1Char('\n')) || s.contains(QLatin1Char('"'));
+}
+
+QString normalizeRobocopyDir(QString path) {
+    path = QDir::toNativeSeparators(path);
+    // Drive roots like "E:\" must become "E:\." so trailing \" does not escape the closing quote in robocopy.
+    if (path.size() == 3 && path.at(1) == QLatin1Char(':') && path.at(2) == QLatin1Char('\\')) {
+        return path + QLatin1Char('.');
+    }
+    while (path.size() > 3 && path.endsWith(QLatin1Char('\\'))) {
+        path.chop(1);
+    }
+    return path;
+}
+
 QString escapeBatchValue(QString s) {
     s.replace(QStringLiteral("%"), QStringLiteral("%%"));
     return s;
@@ -328,6 +344,10 @@ bool isDirectoryWritable(const QString& dirPath) {
 bool launchBatchScript(const QString& scriptPath, const QString& installDir, QString* errorOut) {
 #if defined(Q_OS_WIN)
     const QString nativeScript = QDir::toNativeSeparators(scriptPath);
+    if (hasForbiddenBatchChars(nativeScript)) {
+        if (errorOut) *errorOut = QStringLiteral("Invalid characters in updater script path");
+        return false;
+    }
     const QString args = QStringLiteral("/C \"\"%1\"\"").arg(nativeScript);
     if (isDirectoryWritable(installDir)) {
         const std::wstring cmdLine = (QStringLiteral("cmd.exe ") + args).toStdWString();
@@ -383,6 +403,8 @@ bool extractZipArchive(const QString& zipPath, const QString& destDir, QString* 
         if (errorOut) *errorOut = QStringLiteral("Update archive is empty");
         return false;
     }
+    constexpr qint64 kMaxTotalExtracted = 512LL * 1024 * 1024;
+    qint64 totalExtracted = 0;
     for (const auto& entry : entries) {
         const QString rel = entry.filePath;
         if (rel.isEmpty() || rel.endsWith('/') || rel.endsWith('\\') || entry.isDir) {
@@ -395,10 +417,19 @@ bool extractZipArchive(const QString& zipPath, const QString& destDir, QString* 
             if (errorOut) *errorOut = QStringLiteral("Unsafe path in update archive: ") + rel;
             return false;
         }
+        if (entry.size < 0 || entry.size > kMaxTotalExtracted - totalExtracted) {
+            if (errorOut) *errorOut = QStringLiteral("Update archive exceeds maximum safe extraction size");
+            return false;
+        }
         const QString outPath = root.filePath(rel);
         const QFileInfo outFi(outPath);
         if (!outFi.dir().exists() && !outFi.dir().mkpath(QStringLiteral("."))) {
             if (errorOut) *errorOut = QStringLiteral("Cannot create output directory for ") + rel;
+            return false;
+        }
+        const QByteArray data = zip.fileData(rel);
+        if (zip.status() != QZipReader::NoError || data.size() != entry.size) {
+            if (errorOut) *errorOut = QStringLiteral("Corrupted or unsupported entry in update archive: ") + rel;
             return false;
         }
         QFile out(outPath);
@@ -406,11 +437,15 @@ bool extractZipArchive(const QString& zipPath, const QString& destDir, QString* 
             if (errorOut) *errorOut = QStringLiteral("Cannot write extracted file: ") + out.errorString();
             return false;
         }
-        const QByteArray data = zip.fileData(rel);
         if (!data.isEmpty() && out.write(data) != data.size()) {
             if (errorOut) *errorOut = QStringLiteral("Failed writing extracted file: ") + rel;
             return false;
         }
+        if (!out.flush()) {
+            if (errorOut) *errorOut = QStringLiteral("Failed flushing extracted file: ") + rel;
+            return false;
+        }
+        totalExtracted += data.size();
     }
     return true;
 #else
@@ -471,17 +506,29 @@ bool stageDirectoryUpdateScript(const QString& extractedDir,
     stageDir.cdUp();
     const QString scriptPath = stageDir.filePath(QStringLiteral("apply_update.cmd"));
 
-    QString quotedArgs;
-    for (const QString& a : relaunchArgs) {
-        QString escaped = escapeBatchValue(a);
-        escaped.replace(QStringLiteral("\""), QStringLiteral("\"\""));
-        quotedArgs += QStringLiteral(" \"%1\"").arg(escaped);
+    const QString rawSrc = normalizeRobocopyDir(sourceDir);
+    const QString rawDst = normalizeRobocopyDir(installDir);
+    const QString rawExe = QDir::toNativeSeparators(curFi.absoluteFilePath());
+    const QString rawStage = normalizeRobocopyDir(stageDir.absolutePath());
+    if (hasForbiddenBatchChars(rawSrc) || hasForbiddenBatchChars(rawDst) ||
+        hasForbiddenBatchChars(rawExe) || hasForbiddenBatchChars(rawStage)) {
+        if (errorOut) *errorOut = QStringLiteral("Update path contains unsupported control or quote characters");
+        return false;
     }
 
-    const QString nativeSrc = escapeBatchValue(QDir::toNativeSeparators(sourceDir));
-    const QString nativeDst = escapeBatchValue(QDir::toNativeSeparators(installDir));
-    const QString nativeExe = escapeBatchValue(QDir::toNativeSeparators(curFi.absoluteFilePath()));
-    const QString nativeStage = escapeBatchValue(QDir::toNativeSeparators(stageDir.absolutePath()));
+    QString quotedArgs;
+    for (const QString& a : relaunchArgs) {
+        if (hasForbiddenBatchChars(a)) {
+            if (errorOut) *errorOut = QStringLiteral("Relaunch argument contains unsupported control or quote characters");
+            return false;
+        }
+        quotedArgs += QStringLiteral(" \"%1\"").arg(escapeBatchValue(a));
+    }
+
+    const QString nativeSrc = escapeBatchValue(rawSrc);
+    const QString nativeDst = escapeBatchValue(rawDst);
+    const QString nativeExe = escapeBatchValue(rawExe);
+    const QString nativeStage = escapeBatchValue(rawStage);
 
     const QString script = QStringLiteral(
         "@echo off\r\n"
@@ -500,7 +547,7 @@ bool stageDirectoryUpdateScript(const QString& extractedDir,
         ":copy\r\n"
         "robocopy \"%SRC%\" \"%DST%\" /E /IS /IT /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS >nul\r\n"
         "start \"\" \"%EXE%\"%6\r\n"
-        "start \"\" /b cmd /c \"ping -n 3 127.0.0.1 >nul & rmdir /s /q \"%STAGE%\"\"\r\n"
+        "start \"\" /b cmd /v:on /c \"ping -n 3 127.0.0.1 >nul & rmdir /s /q ^\"!STAGE!^\"\"\r\n"
         "exit /b 0\r\n")
         .arg(QString::number(pid), nativeSrc, nativeDst, nativeExe, nativeStage, quotedArgs);
 

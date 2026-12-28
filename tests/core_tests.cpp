@@ -1405,31 +1405,31 @@ int main(int argc, char** argv) {
             CHECK(formatRemainingClock(0) == QStringLiteral("00:00"));
             CHECK(formatRemainingClock(3661000) == QStringLiteral("01:01:01"));
 
-            Script s = script({act(A::SetVariable, {{"var", "x"}, {"value", "1"}})});
-            ScriptEngine e(createDryRunPlatform());
+            Script remScr = script({act(A::SetVariable, {{"var", "x"}, {"value", "1"}})});
+            ScriptEngine remEng(createDryRunPlatform());
             PlayOptions opts;
             opts.repeatCount = 3;
-            e.prepare(s, opts, false);
-            CHECK(e.remainingTimeMs() == -1);
-            CHECK(e.remainingIterations() == 3);
-            CHECK(e.stepOnce()); // completes iteration 1
-            CHECK(e.stepOnce()); // starts & completes iteration 2
-            CHECK(e.remainingIterations() == 2);
-            CHECK(!e.stepOnce()); // starts & completes iteration 3 -> finished
-            CHECK(e.remainingIterations() == 1);
+            remEng.prepare(remScr, opts, false);
+            CHECK(remEng.remainingTimeMs() == -1);
+            CHECK(remEng.remainingIterations() == 3);
+            CHECK(remEng.stepOnce()); // completes iteration 1
+            CHECK(remEng.stepOnce()); // starts & completes iteration 2
+            CHECK(remEng.remainingIterations() == 2);
+            CHECK(!remEng.stepOnce()); // starts & completes iteration 3 -> finished
+            CHECK(remEng.remainingIterations() == 1);
 
             PlayOptions infOpts;
             infOpts.repeatCount = 0;
-            e.prepare(s, infOpts, false);
-            CHECK(e.remainingIterations() == -1);
-            CHECK(e.remainingTimeMs() == -1);
+            remEng.prepare(remScr, infOpts, false);
+            CHECK(remEng.remainingIterations() == -1);
+            CHECK(remEng.remainingTimeMs() == -1);
 
             PlayOptions timeOpts;
             timeOpts.repeatCount = 0;
             timeOpts.repeatSeconds = 120;
-            e.prepare(s, timeOpts, false);
-            CHECK(e.remainingIterations() == -1);
-            const qint64 rem = e.remainingTimeMs();
+            remEng.prepare(remScr, timeOpts, false);
+            CHECK(remEng.remainingIterations() == -1);
+            const qint64 rem = remEng.remainingTimeMs();
             CHECK(rem > 0 && rem <= 120000);
         }
 
@@ -1589,6 +1589,185 @@ int main(int argc, char** argv) {
             exprErr.clear();
             CHECK(!ExpressionEvaluator::evaluate(QStringLiteral("1e308 / 1e-10"), &exprErr).has_value());
             CHECK(exprErr.contains(QStringLiteral("Numeric overflow")));
+
+            // v1.4.6 swarm bug-fix regression tests
+            {
+                // H1 & H2: Updater uint64 overflow guard + safe batch cleanup & arg validation
+                const QString badPort = tmp.path() + "/overflow_portable.exe";
+                {
+                    QFile bf(badPort);
+                    CHECK(bf.open(QIODevice::WriteOnly));
+                    bf.write(QByteArray(64, 'A'));
+                    struct { quint64 comp; quint64 raw; quint64 hash; char magic[8]; } tr{
+                        0xFFFFFFFFFFFFFFF0ULL, 32, 1, {'O','A','M','K','P','O','R','T'}};
+                    bf.write(reinterpret_cast<const char*>(&tr), sizeof(tr));
+                }
+                CHECK(!isValidPortablePackage(badPort));
+
+                const QString ampStage = tmp.path() + "/R&D_stage";
+                const QString ampExt = ampStage + "/extracted";
+                CHECK(QDir().mkpath(ampExt + "/OpenAMK-1.4.6-win64/bin"));
+                {
+                    QFile fe(ampExt + "/OpenAMK-1.4.6-win64/bin/OpenAMK.exe");
+                    CHECK(fe.open(QIODevice::WriteOnly));
+                    fe.write("MZ");
+                }
+                QString ampScript, ampInstall, ampErr;
+                CHECK(stageDirectoryUpdateScript(ampExt, tmp.path() + "/app/bin/OpenAMK.exe", 999, {},
+                                                 &ampScript, &ampInstall, &ampErr));
+                {
+                    QFile sf(ampScript);
+                    CHECK(sf.open(QIODevice::ReadOnly));
+                    const QString body = QString::fromUtf8(sf.readAll());
+                    CHECK(body.contains(QStringLiteral("cmd /v:on /c")));
+                    CHECK(body.contains(QStringLiteral("^\"!STAGE!^\"")));
+                }
+                // Reject newline / quote injection in relaunchArgs
+                CHECK(!stageDirectoryUpdateScript(ampExt, tmp.path() + "/app/bin/OpenAMK.exe", 999,
+                                                  {QStringLiteral("ok\r\ncalc.exe")}, &ampScript, &ampInstall, &ampErr));
+                CHECK(!stageDirectoryUpdateScript(ampExt, tmp.path() + "/app/bin/OpenAMK.exe", 999,
+                                                  {QStringLiteral("bad\"arg")}, &ampScript, &ampInstall, &ampErr));
+
+                // H7: Debug Step-Into sub-script StopScript halts parent cleanly
+                const QString stopChild = tmp.path() + "/dbg_stop_child.oamk";
+                CHECK(ScriptIO::saveToFile(stopChild, script({
+                    act(A::SetVariable, {{"var", "c1"}, {"value", "1"}}),
+                    act(A::StopScript, {})
+                })));
+                const Script stopParent = script({
+                    act(A::SetVariable, {{"var", "ret"}, {"value", "initial"}}),
+                    act(A::CallScript, {{"path", stopChild}, {"var", "ret"}}),
+                    act(A::SetVariable, {{"var", "after"}, {"value", "should_not_run"}})
+                });
+                ScriptEngine sdbg(createDryRunPlatform());
+                sdbg.prepare(stopParent, PlayOptions{}, true);
+                CHECK(sdbg.stepOnce(true, true));  // ret=initial
+                CHECK(sdbg.stepOnce(true, true));  // Step Into CallScript
+                CHECK(sdbg.isInSubscript());
+                CHECK(sdbg.stepOnce(true, true));  // child c1=1
+                CHECK(!sdbg.stepOnce(true, true)); // child StopScript -> stops parent too
+                CHECK(!sdbg.isInSubscript());
+                CHECK(sdbg.state() == EngineState::Stopped);
+                CHECK(sdbg.variables().value("ret") == "initial");
+                CHECK(!sdbg.variables().contains("after"));
+
+                // H9: WhileLoop condition error on iteration 2 pops its LoopFrame cleanly
+                ScriptEngine weng(createDryRunPlatform());
+                PlayOptions contOpts;
+                contOpts.stopOnError = false;
+                const Script nestedWhile = script({
+                    act(A::SetVariable, {{"var", "outerRuns"}, {"value", "0"}}),
+                    act(A::ForLoop, {{"var", "i"}, {"start", "1"}, {"end", "3"}, {"step", "1"}}),
+                    act(A::AddVariable, {{"var", "outerRuns"}, {"value", "1"}}),
+                    act(A::SetVariable, {{"var", "pat"}, {"value", "a"}}),
+                    act(A::SetVariable, {{"var", "val"}, {"value", "a"}}),
+                    act(A::WhileLoop, {{"var", "val"}, {"op", "regex"}, {"value", "${pat}"}}),
+                    act(A::SetVariable, {{"var", "pat"}, {"value", "["}}), // invalid regex on iter 2
+                    act(A::EndWhile, {}),
+                    act(A::EndFor, {})
+                });
+                const auto wres = weng.executeSync(nestedWhile, contOpts);
+                CHECK(wres.finalVariables.value("outerRuns") == "3");
+
+                // M1, M2, M3, M5, M6, M7, L1, L2: Data & Engine regressions
+                ScriptEngine deng(createDryRunPlatform());
+                const QString argChild = tmp.path() + "/arg_child.oamk";
+                CHECK(ScriptIO::saveToFile(argChild, script({
+                    act(A::GetScriptArgument, {{"var", "gotArg"}})
+                })));
+                const Script dataReg = script({
+                    act(A::Array_Create, {{"name", "arr"}}),
+                    act(A::Array_Push, {{"name", "arr"}, {"value", "first"}}),
+                    act(A::Array_Push, {{"name", "arr"}, {"value", "second"}}),
+                    act(A::Array_Pop, {{"name", "arr"}, {"var", "popped"}}),
+                    act(A::NamedData_FromJSON, {{"name", "nd"}, {"value", "{\"n\":42,\"ok\":true,\"arr\":[1,2],\"s\":\"hi\"}"}}),
+                    act(A::NamedData_Print, {{"name", "nd"}, {"var", "ndOut"}}),
+                    act(A::StringFormat, {{"format", "{0}"}, {"params", "[[1,2,3]]"}, {"var", "fmtArr"}}),
+                    act(A::XLS_Create, {{"book", "b"}, {"sheet", "Data"}}),
+                    act(A::XLS_AddSheet, {{"book", "b"}, {"sheet", "Summary"}}),
+                    act(A::XLS_DelSheet, {{"book", "b"}, {"sheet", ""}}), // deletes Data
+                    act(A::SetVariable, {{"var", "secret"}, {"value", "LEAK"}}),
+                    act(A::SetVariable, {{"var", "untrusted"}, {"value", "%secret%"}, {"literalText", true}}),
+                    act(A::PlayRandomScript, {{"paths", argChild}, {"argument", "${untrusted}"}})
+                });
+                const auto dres = deng.executeSync(dataReg);
+                CHECK(dres.success);
+                CHECK(dres.finalVariables.value("popped") == "second");
+                CHECK(dres.finalVariables.value("arr_len") == "1");
+                CHECK(dres.finalVariables.value("ndOut") == "arr=[1,2]\nn=42\nok=true\ns=hi");
+                CHECK(dres.finalVariables.value("fmtArr") == "[1,2,3]");
+                CHECK(dres.finalVariables.value("gotArg") == "%secret%");
+
+                // M6: Solve rejects vertical asymptote 1/(x - 0.3) = 0
+                ScriptEngine poleEng(createDryRunPlatform());
+                const auto poleRes = poleEng.executeSync(script({
+                    act(A::CreateSolver, {{"name", "p"}, {"equation", "1/(x - 0.3) = 0"}}),
+                    act(A::Solve, {{"name", "p"}, {"var", "r"}})
+                }));
+                CHECK(!poleRes.success);
+
+                // M7: WaitClipboardText & EnableScreenMonitor reject non-numeric timeoutMs
+                ScriptEngine clipEng(createDryRunPlatform());
+                CHECK(!clipEng.executeSync(script({
+                    act(A::WaitClipboardText, {{"var", "c"}, {"timeoutMs", "abc"}})
+                })).success);
+                CHECK(!clipEng.executeSync(script({
+                    act(A::EnableScreenMonitor, {{"var", "m"}, {"timeoutMs", "abc"}})
+                })).success);
+
+                // L1: CSV UTF-8 BOM & trailing empty quoted row
+                const QString csvBomPath = QStringLiteral("bom_empty.csv");
+                ScriptEngine csvEng(createDryRunPlatform());
+                const auto csvRes = csvEng.executeSync(script({
+                    act(A::WriteFile, {{"path", csvBomPath}, {"text", QString(QChar(0xFEFF)) + QStringLiteral("\"Name\",Age\n\"\"")}}),
+                    act(A::CsvReadCell, {{"path", csvBomPath}, {"row", "0"}, {"col", "0"}, {"var", "c00"}}),
+                    act(A::CsvReadCell, {{"path", csvBomPath}, {"row", "1"}, {"col", "0"}, {"var", "c10"}})
+                }));
+                CHECK(csvRes.success);
+                CHECK(csvRes.finalVariables.value("c00") == "Name");
+                CHECK(csvRes.finalVariables.value("c10") == "");
+
+                // M16: record::expand relative mode does not emit absolute MouseMove on first event
+                Action recAct;
+                recAct.type = A::PlayRecord;
+                recAct.delayMs = 250;
+                recAct.params = {{"mode", "relative"}, {"speedPercent", 100}};
+                RecordedEvent ev1; ev1.type = RecordedEventType::MouseMove; ev1.x = 500; ev1.y = 400; ev1.delayMs = 0;
+                RecordedEvent ev2; ev2.type = RecordedEventType::MouseDown; ev2.x = 500; ev2.y = 400; ev2.button = MouseButton::Left; ev2.delayMs = 0;
+                RecordedEvent ev3; ev3.type = RecordedEventType::MouseMove; ev3.x = 520; ev3.y = 410; ev3.delayMs = 10;
+                recAct.recordedEvents = {ev1, ev2, ev3};
+                const auto expanded = record::expand(recAct);
+                CHECK(!expanded.isEmpty());
+                for (const auto& st : expanded) CHECK(st.type != A::MouseMove);
+                CHECK(expanded.last().type == A::MouseMoveRelative);
+                CHECK(expanded.last().params.value("dx").toInt() == 20);
+                CHECK(expanded.last().params.value("dy").toInt() == 10);
+                CHECK(expanded.last().delayMs == 250);
+
+                // M17 & M18: AMK 109 export rejects unsupported overwrite/waitUntilClose/var and negative timeoutMs
+                QString legErr;
+                CHECK(!ScriptIO::writeLegacy(tmp.path() + "/bad1.amk", script({
+                    act(A::OpenFileOrProgram, {{"path", "notepad.exe"}, {"waitUntilClose", true}})
+                }), &legErr));
+                CHECK(!ScriptIO::writeLegacy(tmp.path() + "/bad2.amk", script({
+                    act(A::CallScript, {{"path", "a.oamk"}, {"var", "ret"}})
+                }), &legErr));
+                CHECK(!ScriptIO::writeLegacy(tmp.path() + "/bad3.amk", script({
+                    act(A::SaveImage, {{"name", "img"}, {"path", "a.png"}, {"overwrite", true}})
+                }), &legErr));
+
+                // L8: Packager::hasEmbeddedPayload supports macOS .app sidecar
+                CHECK(Packager::hasEmbeddedPayload(appOut + "/Contents/MacOS/MetaTest"));
+
+                // L12: New Updater.cpp strings translated in all non-English languages
+                for (const auto lang : allLanguages()) {
+                    if (lang == Language::En) continue;
+                    Localization::instance().setLanguage(lang, false);
+                    CHECK(T("Extracting update...", "Распаковка обновления…", "Update wird entpackt...") != QStringLiteral("Extracting update..."));
+                    CHECK(T("Cannot create temporary update directory.", "Не удалось создать временную папку обновления.", "Temporärer Update-Ordner konnte nicht erstellt werden.") != QStringLiteral("Cannot create temporary update directory."));
+                }
+                Localization::instance().setFollowSystemLanguage(false);
+            }
         }
     }
     std::cout << checks << " checks, " << failed << " failures." << std::endl;
