@@ -496,9 +496,23 @@ int main(int argc, char** argv) {
         newTabBtn->click();
         app.processEvents();
         check(tabBar->count() == 2 && tabBar->currentIndex() == 1, "New tab added and activated");
+        newTabBtn->click();
+        app.processEvents();
+        check(tabBar->count() == 3 && tabBar->currentIndex() == 2, "Third tab added and activated");
+        // Bug #10: closing a background tab must preserve the active document
         tabBar->setCurrentIndex(0);
         app.processEvents();
         check(tabBar->currentIndex() == 0, "Switched back to tab 0");
+        emit tabBar->tabCloseRequested(2);
+        app.processEvents();
+        check(tabBar->count() == 2 && tabBar->currentIndex() == 0, "Closing background tab 2 kept tab 0 active");
+        tabBar->setCurrentIndex(1);
+        app.processEvents();
+        const QString tab1Title = tabBar->tabText(1);
+        emit tabBar->tabCloseRequested(0);
+        app.processEvents();
+        check(tabBar->count() == 1 && tabBar->currentIndex() == 0 && tabBar->tabText(0) == tab1Title,
+              "Closing background tab 0 shifted active index to keep same document");
         // Verify Dark and Light theme switching succeeds cleanly
         applyTheme(UiTheme::Dark);
         check(isDarkThemeActive(), "Dark theme activated");

@@ -755,12 +755,30 @@ void MainWindow::newTab() {
 void MainWindow::closeTab(int index) {
     if (busy() || index < 0 || index >= tabs.size()) return;
     saveCurrentTabState();
-    if (index != activeTab) loadTabState(index);
-    if (!canReplace()) return;
     if (tabs.size() == 1) {
+        if (!canReplace()) return;
         resetDocument({}, {});
         return;
     }
+    const int prevActive = activeTab;
+    if (index != prevActive) {
+        if (tabs.at(index).dirty) {
+            loadTabState(index);
+            if (!canReplace()) {
+                loadTabState(prevActive);
+                return;
+            }
+            tabs.removeAt(index);
+            const int restored = (index < prevActive) ? (prevActive - 1) : prevActive;
+            loadTabState(qBound(0, restored, int(tabs.size()) - 1));
+        } else {
+            tabs.removeAt(index);
+            if (index < activeTab) --activeTab;
+            updateTabBar();
+        }
+        return;
+    }
+    if (!canReplace()) return;
     tabs.removeAt(index);
     const int nextIdx = qBound(0, index, int(tabs.size()) - 1);
     loadTabState(nextIdx);
@@ -2067,7 +2085,7 @@ void MainWindow::start(bool debug, const QString& externalFile, int startIndex) 
             return;
         }
     }
-    startScript(std::move(target), debug, isExt ? externalFile : filename, startIndex, isExt);
+    startScript(std::move(target), debug, isExt ? externalFile : filename, startIndex, isExt, !isExt);
 }
 
 void MainWindow::runSelectedSteps() {
@@ -2082,10 +2100,10 @@ void MainWindow::runSelectedSteps() {
     for (const QString& id : referencedImages(subset.actions)) {
         if (script.embeddedImages.contains(id)) subset.embeddedImages.insert(id, script.embeddedImages.value(id));
     }
-    startScript(std::move(subset), false, filename, 0, true);
+    startScript(std::move(subset), false, filename, 0, true, true);
 }
 
-void MainWindow::startScript(Script target, bool debug, const QString& baseFile, int startIndex, bool isExternal) {
+void MainWindow::startScript(Script target, bool debug, const QString& baseFile, int startIndex, bool isExternal, bool useCurrentTabOptions) {
     external = isExternal;
     if (target.actions.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("OpenAMK"),
@@ -2102,7 +2120,9 @@ void MainWindow::startScript(Script target, bool debug, const QString& baseFile,
 
     engine.setPlatform(dry->isChecked() ? createDryRunPlatform() : native);
     engine.setBaseDirectory(baseFile.isEmpty() ? QDir::currentPath() : QFileInfo(baseFile).absolutePath());
-    PlayOptions opts = (isExternal && target.hasPlayOptions) ? target.playOptions : playOptions();
+    PlayOptions opts = useCurrentTabOptions
+        ? playOptions()
+        : (target.hasPlayOptions ? target.playOptions : PlayOptions{});
     opts.logExecution = options.enableLog;
     opts.showStatusWindow = options.showStatusWindow;
     opts.defaultDelayMs = options.defaultDelayMs;

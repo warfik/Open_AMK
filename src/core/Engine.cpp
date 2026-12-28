@@ -135,6 +135,11 @@ QJsonValue parseJsonScalarOrDoc(const QString& raw) {
     if (t == QStringLiteral("true")) return true;
     if (t == QStringLiteral("false")) return false;
     if (t == QStringLiteral("null")) return QJsonValue::Null;
+    if (!t.isEmpty()) {
+        bool intOk = false;
+        const qint64 i64 = t.toLongLong(&intOk);
+        if (intOk) return QJsonValue(i64);
+    }
     bool numOk = false;
     const double d = t.toDouble(&numOk);
     if (numOk && std::isfinite(d) && !t.isEmpty()) return d;
@@ -209,6 +214,10 @@ QString serializeCsvTable(const QVector<QStringList>& rows, QChar delim) {
     QStringList lines;
     lines.reserve(rows.size());
     for (const auto& r : rows) {
+        if (r.isEmpty() || (r.size() == 1 && r.first().isEmpty())) {
+            lines.append(QStringLiteral("\"\""));
+            continue;
+        }
         QStringList encoded;
         encoded.reserve(r.size());
         for (const QString& cell : r) {
@@ -943,6 +952,10 @@ void ScriptEngine::prepare(const Script& script, const PlayOptions& options, boo
     m_breakpointPc = -1;
     m_script = script;
     m_options = options;
+    if (m_options.repeatMode == 2 && m_options.repeatCount == 1 &&
+        (m_options.repeatSeconds > 0 || m_options.repeatMinutes > 0)) {
+        m_options.repeatCount = 0;
+    }
     m_subEngine.reset();
     m_subReturnVar.clear();
     m_subScriptName.clear();
@@ -1821,10 +1834,16 @@ bool ScriptEngine::executeHttpRequest(const Action& act, QString& outDetail) {
         const QString mockBody = m_mockFiles.contains(method + QLatin1Char(' ') + urlStr)
             ? m_mockFiles.value(method + QLatin1Char(' ') + urlStr)
             : m_mockFiles.value(urlStr);
-        const QString mockStatus = m_mockFiles.value(QStringLiteral("status://") + urlStr, QStringLiteral("200"));
+        const QString mockStatusStr = m_mockFiles.value(QStringLiteral("status://") + urlStr, QStringLiteral("200")).trimmed();
+        bool statusOk = false;
+        const int mockStatus = mockStatusStr.toInt(&statusOk);
         if (!outVar.isEmpty()) setVariable(outVar, mockBody);
-        if (!statusVar.isEmpty()) setVariable(statusVar, mockStatus);
-        outDetail = QStringLiteral("[dry] HTTP %1 -> %2").arg(method, mockStatus);
+        if (!statusVar.isEmpty()) setVariable(statusVar, mockStatusStr);
+        if (statusOk && mockStatus >= 400 && !ignoreStatus) {
+            outDetail = QStringLiteral("[dry] HTTP %1 error (status %2)").arg(method).arg(mockStatus);
+            return false;
+        }
+        outDetail = QStringLiteral("[dry] HTTP %1 -> %2").arg(method, mockStatusStr);
         return true;
     }
 
@@ -2246,12 +2265,26 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
         }
         case ActionType::StringSubstring: {
             const QString var = act.params.value("var").toString();
-            setVariable(var, sp("value").mid(ip("start", 0), ip("length", 4)));
+            const std::u32string u32 = sp("value").toStdU32String();
+            const int rawLen = ip("length", 4);
+            int start = ip("start", 0);
+            int len = rawLen;
+            if (start < 0) {
+                if (rawLen >= 0) len = std::max(0, rawLen + start);
+                start = 0;
+            }
+            if (size_t(start) >= u32.size() || (rawLen >= 0 && len <= 0)) {
+                setVariable(var, QString());
+            } else if (rawLen < 0) {
+                setVariable(var, QString::fromStdU32String(u32.substr(size_t(start))));
+            } else {
+                setVariable(var, QString::fromStdU32String(u32.substr(size_t(start), size_t(len))));
+            }
             return true;
         }
         case ActionType::StringLength: {
             const QString var = act.params.value("var").toString();
-            setVariable(var, QString::number(sp("value").size()));
+            setVariable(var, QString::number(sp("value").toStdU32String().size()));
             return true;
         }
         case ActionType::StringRegexMatch: {
@@ -2442,7 +2475,11 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
         }
         case ActionType::ContinueLoop: {
             if (m_loopStack.isEmpty()) return true;
-            nextPcOverride = m_loopStack.last().endIndex;
+            const LoopFrame& f = m_loopStack.last();
+            while (!m_tryStack.isEmpty() && m_tryStack.last().tryIndex > f.startIndex) {
+                m_tryStack.removeLast();
+            }
+            nextPcOverride = f.endIndex;
             return true;
         }
         case ActionType::Goto: {
@@ -2904,7 +2941,15 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                 nextPcOverride = m_forToEndFor.value(m_pc, m_pc) + 1;
                 return true;
             }
-            if (!alreadyOnTop) {
+            if (alreadyOnTop) {
+                const LoopFrame& cur = m_loopStack.last();
+                if (cur.maxIterations > 0 && cur.iterationsDone >= cur.maxIterations) {
+                    outDetail = QStringLiteral("WHILE loop exceeded maxIterations (%1)").arg(cur.maxIterations);
+                    m_loopStack.removeLast();
+                    nextPcOverride = m_forToEndFor.value(m_pc, m_pc) + 1;
+                    return false;
+                }
+            } else {
                 LoopFrame frame;
                 frame.startIndex = m_pc;
                 frame.endIndex = m_forToEndFor.value(m_pc, m_pc);
@@ -2919,11 +2964,6 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
             if (m_loopStack.isEmpty() || !m_loopStack.last().isWhile) return true;
             LoopFrame& f = m_loopStack.last();
             ++f.iterationsDone;
-            if (f.maxIterations > 0 && f.iterationsDone >= f.maxIterations) {
-                outDetail = QStringLiteral("WHILE loop exceeded maxIterations (%1)").arg(f.maxIterations);
-                m_loopStack.removeLast();
-                return false;
-            }
             nextPcOverride = f.startIndex;
             return true;
         }
@@ -3033,7 +3073,16 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
             }
             if (extracted.isString()) setVariable(var, extracted.toString());
             else if (extracted.isBool()) setVariable(var, extracted.toBool() ? QStringLiteral("true") : QStringLiteral("false"));
-            else if (extracted.isDouble()) setVariable(var, formatNumber(extracted.toDouble()));
+            else if (extracted.isDouble()) {
+                const QVariant varVal = extracted.toVariant();
+                if (varVal.typeId() == QMetaType::LongLong) {
+                    setVariable(var, QString::number(varVal.toLongLong()));
+                } else if (varVal.typeId() == QMetaType::ULongLong) {
+                    setVariable(var, QString::number(varVal.toULongLong()));
+                } else {
+                    setVariable(var, formatNumber(extracted.toDouble()));
+                }
+            }
             else if (extracted.isNull() || extracted.isUndefined()) setVariable(var, QString());
             else if (extracted.isArray()) setVariable(var, QString::fromUtf8(QJsonDocument(extracted.toArray()).toJson(QJsonDocument::Compact)));
             else setVariable(var, QString::fromUtf8(QJsonDocument(extracted.toObject()).toJson(QJsonDocument::Compact)));

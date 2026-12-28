@@ -697,6 +697,24 @@ bool ScriptIO::deserializeFromJson(const QByteArray& jsonBytes, Script& outScrip
             !checkInt("repeatTimeUnit", 0, 2, inferredUnit, po.repeatTimeUnit)) {
             return fail(QStringLiteral("Invalid repeat mode or time unit in playOptions."));
         }
+        if (po.repeatMode == 0) {
+            po.repeatCount = 1;
+            po.repeatSeconds = 0;
+            po.repeatMinutes = 0;
+        } else if (po.repeatMode == 1) {
+            po.repeatSeconds = 0;
+            po.repeatMinutes = 0;
+        } else if (po.repeatMode == 2) {
+            po.repeatCount = 0;
+            if (po.repeatSeconds <= 0 && po.repeatMinutes <= 0) {
+                const int mult = (po.repeatTimeUnit == 2) ? 3600 : (po.repeatTimeUnit == 1 ? 60 : 1);
+                const qint64 secs = std::min<qint64>(qint64(po.repeatTimeValue) * mult, 86400LL * 30LL);
+                po.repeatSeconds = int(secs);
+                po.repeatMinutes = mult >= 60 ? int(secs / 60) : 0;
+            } else if (po.repeatSeconds <= 0 && po.repeatMinutes > 0) {
+                po.repeatSeconds = int(std::min<qint64>(qint64(po.repeatMinutes) * 60LL, 86400LL * 30LL));
+            }
+        }
         result.hasPlayOptions = true;
         result.playOptions = po;
     }

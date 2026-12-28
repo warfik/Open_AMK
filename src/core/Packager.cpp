@@ -84,6 +84,10 @@ bool deserializeBundle(const QByteArray& raw, PackagedPayload& out, QString* err
     out.playOptions.humanizeMouse = optsObj.value(QStringLiteral("humanizeMouse")).toBool(false);
     out.playOptions.clickJitterPx = optsObj.value(QStringLiteral("clickJitterPx")).toInt(0);
     out.playOptions.delayJitterPercent = optsObj.value(QStringLiteral("delayJitterPercent")).toInt(0);
+    if (out.playOptions.repeatMode == 2 && out.playOptions.repeatCount == 1 &&
+        (out.playOptions.repeatSeconds > 0 || out.playOptions.repeatMinutes > 0)) {
+        out.playOptions.repeatCount = 0;
+    }
     return true;
 }
 

@@ -580,11 +580,13 @@ void TriggerService::start() {
     m_windowsInitialized = false;
     m_seenWindows.clear();
     m_idleFired.clear();
-    if (auto* cb = QGuiApplication::clipboard()) {
-        m_lastClipboardText = cb->text();
-        if (!m_clipboardConnected) {
-            connect(cb, &QClipboard::dataChanged, this, &TriggerService::onClipboardChanged);
-            m_clipboardConnected = true;
+    if (qobject_cast<QGuiApplication*>(QCoreApplication::instance())) {
+        if (auto* cb = QGuiApplication::clipboard()) {
+            m_lastClipboardText = cb->text();
+            if (!m_clipboardConnected) {
+                connect(cb, &QClipboard::dataChanged, this, &TriggerService::onClipboardChanged);
+                m_clipboardConnected = true;
+            }
         }
     }
     rebuildFileWatches();
@@ -598,6 +600,27 @@ void TriggerService::stop() {
     if (!m_watcher.directories().isEmpty()) m_watcher.removePaths(m_watcher.directories());
 }
 
+namespace {
+QString normalizeWatchPath(const QString& p) {
+    return QDir::cleanPath(QDir::fromNativeSeparators(p));
+}
+
+bool isPathWatched(const QFileSystemWatcher& watcher, const QString& normPath) {
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    constexpr Qt::CaseSensitivity cs = Qt::CaseInsensitive;
+#else
+    constexpr Qt::CaseSensitivity cs = Qt::CaseSensitive;
+#endif
+    for (const QString& f : watcher.files()) {
+        if (normalizeWatchPath(f).compare(normPath, cs) == 0) return true;
+    }
+    for (const QString& d : watcher.directories()) {
+        if (normalizeWatchPath(d).compare(normPath, cs) == 0) return true;
+    }
+    return false;
+}
+} // namespace
+
 void TriggerService::rebuildFileWatches() {
     if (!m_watcher.files().isEmpty()) m_watcher.removePaths(m_watcher.files());
     if (!m_watcher.directories().isEmpty()) m_watcher.removePaths(m_watcher.directories());
@@ -605,7 +628,9 @@ void TriggerService::rebuildFileWatches() {
         if (!tr.enabled || tr.kind != QLatin1String("file") || tr.target.trimmed().isEmpty()) continue;
         const QFileInfo fi(tr.target.trimmed());
         if (fi.exists()) m_watcher.addPath(fi.absoluteFilePath());
-        else if (fi.dir().exists()) m_watcher.addPath(fi.dir().absolutePath());
+        if ((!fi.exists() || !fi.isDir()) && fi.dir().exists()) {
+            m_watcher.addPath(fi.dir().absolutePath());
+        }
     }
 }
 
@@ -689,35 +714,44 @@ void TriggerService::pollTriggers() {
 
 void TriggerService::onFileOrDirChanged(const QString& path) {
     if (!m_running) return;
-    // Re-add watched path if an editor atomically replaced the file
-    if (QFileInfo::exists(path) && !m_watcher.files().contains(path) && !m_watcher.directories().contains(path)) {
-        m_watcher.addPath(path);
-    }
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    constexpr Qt::CaseSensitivity cs = Qt::CaseInsensitive;
+#else
+    constexpr Qt::CaseSensitivity cs = Qt::CaseSensitive;
+#endif
     const QDateTime now = QDateTime::currentDateTime();
-    const QString normPath = QDir::cleanPath(QDir::fromNativeSeparators(path));
+    const QString normPath = normalizeWatchPath(path);
+    int toFire = -1;
+
+    // Maintain watches across delete/recreate/atomic-save even when a trigger is in cooldown.
     for (int i = 0; i < m_triggers.size(); ++i) {
         const auto& tr = m_triggers.at(i);
-        if (tr.kind != QLatin1String("file") || !canFireTrigger(tr, now)) continue;
+        if (!tr.enabled || tr.kind != QLatin1String("file") || tr.target.trimmed().isEmpty()) continue;
         const QFileInfo targetInfo(tr.target.trimmed());
         const QString absTarget = targetInfo.absoluteFilePath();
-        const QString normTarget = QDir::cleanPath(QDir::fromNativeSeparators(absTarget));
-        if (normTarget.compare(normPath, Qt::CaseInsensitive) == 0) {
-            fire(i, now);
-            return;
-        }
-        const QString normParent = QDir::cleanPath(QDir::fromNativeSeparators(targetInfo.dir().absolutePath()));
-        if (normParent.compare(normPath, Qt::CaseInsensitive) == 0 &&
-            !m_watcher.files().contains(absTarget) && !m_watcher.directories().contains(absTarget) &&
-            targetInfo.exists()) {
-            m_watcher.addPath(absTarget);
-            fire(i, now);
-            return;
+        const QString normTarget = normalizeWatchPath(absTarget);
+        const QString absParent = targetInfo.dir().absolutePath();
+        const QString normParent = normalizeWatchPath(absParent);
+
+        if (normTarget.compare(normPath, cs) == 0) {
+            if (targetInfo.exists()) {
+                if (!isPathWatched(m_watcher, normTarget)) m_watcher.addPath(absTarget);
+            } else if (targetInfo.dir().exists()) {
+                if (!isPathWatched(m_watcher, normParent)) m_watcher.addPath(absParent);
+            }
+            if (toFire < 0 && canFireTrigger(tr, now)) toFire = i;
+        } else if (normParent.compare(normPath, cs) == 0 && (!targetInfo.exists() || !targetInfo.isDir())) {
+            if (!isPathWatched(m_watcher, normTarget) && targetInfo.exists()) {
+                m_watcher.addPath(absTarget);
+                if (toFire < 0 && canFireTrigger(tr, now)) toFire = i;
+            }
         }
     }
+    if (toFire >= 0) fire(toFire, now);
 }
 
 void TriggerService::onClipboardChanged() {
-    if (!m_running) return;
+    if (!m_running || !qobject_cast<QGuiApplication*>(QCoreApplication::instance())) return;
     auto* cb = QGuiApplication::clipboard();
     if (!cb) return;
     const QString txt = cb->text();

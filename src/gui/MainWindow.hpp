@@ -98,7 +98,7 @@ private:
     void refreshVariablesTable(const QMap<QString, QString>& vars, const QMap<QString, QStringList>& arrays);
     void start(bool debug = false, const QString& externalFile = {}, int startIndex = 0);
     void runSelectedSteps();
-    void startScript(Script target, bool debug, const QString& baseFile, int startIndex, bool isExternal);
+    void startScript(Script target, bool debug, const QString& baseFile, int startIndex, bool isExternal, bool useCurrentTabOptions);
     void pause();
     void runStep(bool manual = false, bool stepInto = false);
     void updatePlayback();

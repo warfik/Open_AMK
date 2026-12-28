@@ -2187,6 +2187,194 @@ int main(int argc, char** argv) {
                     CHECK(!redRes.errorMessage.contains(secretToken));
                     CHECK(SecretsStore::remove(kRedact));
                 }
+
+                // 14. Windows 11 Audit (10-bug batch) regression tests
+                // 14a. Bug #2: ContinueLoop inside Try unwinds inner Try but preserves outer Try
+                {
+                    ScriptEngine clEng(createDryRunPlatform());
+                    const auto clRes = clEng.executeSync(script({
+                        act(A::SetVariable, {{"var", "hits"}, {"value", "0"}}),
+                        act(A::ForLoop, {{"var", "i"}, {"start", "1"}, {"end", "2"}, {"step", "1"}}),
+                        act(A::Try),
+                        act(A::ContinueLoop),
+                        act(A::Catch, {{"var", "e"}}),
+                        act(A::SetVariable, {{"var", "caught"}, {"value", "bad"}}),
+                        act(A::EndTry),
+                        act(A::EndFor),
+                        act(A::AddVariable, {{"var", "hits"}, {"value", "1"}}),
+                        act(A::DivVariable, {{"var", "hits"}, {"value", "0"}})
+                    }));
+                    CHECK(!clRes.success);
+                    CHECK(clRes.finalVariables.value("hits") == "1");
+                    CHECK(!clRes.finalVariables.contains("caught"));
+
+                    // Outer Try surrounding the loop must still catch after ContinueLoop
+                    const auto outerRes = clEng.executeSync(script({
+                        act(A::Try),
+                        act(A::ForLoop, {{"var", "i"}, {"start", "1"}, {"end", "2"}, {"step", "1"}}),
+                        act(A::Try),
+                        act(A::ContinueLoop),
+                        act(A::Catch, {{"var", "innerErr"}}),
+                        act(A::EndTry),
+                        act(A::EndFor),
+                        act(A::DivVariable, {{"var", "x"}, {"value", "0"}}),
+                        act(A::Catch, {{"var", "outerErr"}}),
+                        act(A::SetVariable, {{"var", "handled"}, {"value", "outer"}}),
+                        act(A::EndTry)
+                    }));
+                    CHECK(outerRes.success && outerRes.finalVariables.value("handled") == "outer" &&
+                          !outerRes.finalVariables.contains("innerErr"));
+                }
+
+                // 14b. Bug #3: PlayOptions normalization on load (repeatMode=0+repeatCount=3 and repeatSeconds=1)
+                {
+                    Script onceLoaded;
+                    CHECK(ScriptIO::deserializeFromJson(
+                        R"({"format":"openamk","version":1,"actions":[{"type":"Delay","params":{"ms":1}}],"playOptions":{"repeatMode":0,"repeatCount":3}})",
+                        onceLoaded));
+                    CHECK(onceLoaded.hasPlayOptions && onceLoaded.playOptions.repeatMode == 0 &&
+                          onceLoaded.playOptions.repeatCount == 1 && onceLoaded.playOptions.repeatSeconds == 0);
+
+                    Script secLoaded;
+                    CHECK(ScriptIO::deserializeFromJson(
+                        R"({"format":"openamk","version":1,"actions":[{"type":"Delay","params":{"ms":1}}],"playOptions":{"repeatSeconds":1}})",
+                        secLoaded));
+                    CHECK(secLoaded.hasPlayOptions && secLoaded.playOptions.repeatMode == 2 &&
+                          secLoaded.playOptions.repeatCount == 0 && secLoaded.playOptions.repeatSeconds == 1 &&
+                          secLoaded.playOptions.repeatTimeValue == 1 && secLoaded.playOptions.repeatTimeUnit == 0);
+                }
+
+                // 14c. Bug #4: File trigger continues firing after file deletion and recreation
+                {
+                    const QString watchedFile = tmp.path() + QStringLiteral("/recreate_watch.txt");
+                    {
+                        QFile f(watchedFile);
+                        CHECK(f.open(QIODevice::WriteOnly));
+                        f.write("v1");
+                    }
+                    TriggerService ts;
+                    int firedCount = 0;
+                    QObject::connect(&ts, &TriggerService::triggerFired, [&](const EventTrigger&) { ++firedCount; });
+                    EventTrigger ft;
+                    ft.kind = QStringLiteral("file");
+                    ft.target = watchedFile;
+                    ft.cooldownSec = 0;
+                    ft.scriptPath = tmp.path() + QStringLiteral("/dummy.oamk");
+                    ft.enabled = true;
+                    ts.setTriggers({ft});
+                    ts.start();
+                    auto waitFired = [&](int expected) {
+                        QElapsedTimer et;
+                        et.start();
+                        while (firedCount < expected && et.elapsed() < 2000) {
+                            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                            QThread::msleep(15);
+                        }
+                    };
+                    // 1) Modify
+                    { QFile f(watchedFile); CHECK(f.open(QIODevice::WriteOnly)); f.write("v2"); }
+                    waitFired(1);
+                    const int afterMod1 = firedCount;
+                    CHECK(afterMod1 >= 1);
+                    // 2) Delete
+                    CHECK(QFile::remove(watchedFile));
+                    waitFired(afterMod1 + 1);
+                    const int afterDel = firedCount;
+                    CHECK(afterDel > afterMod1);
+                    // 3) Recreate
+                    { QFile f(watchedFile); CHECK(f.open(QIODevice::WriteOnly)); f.write("v3"); }
+                    waitFired(afterDel + 1);
+                    const int afterRecreate = firedCount;
+                    CHECK(afterRecreate > afterDel);
+                    // 4) Modify again after recreation
+                    { QFile f(watchedFile); CHECK(f.open(QIODevice::WriteOnly)); f.write("v4"); }
+                    waitFired(afterRecreate + 1);
+                    CHECK(firedCount > afterRecreate);
+                    ts.stop();
+                }
+
+                // 14d. Bug #5: While finishes cleanly when condition becomes false on maxIterations boundary
+                {
+                    ScriptEngine wEng(createDryRunPlatform());
+                    const auto wRes = wEng.executeSync(script({
+                        act(A::SetVariable, {{"var", "x"}, {"value", "0"}}),
+                        act(A::WhileLoop, {{"var", "x"}, {"op", "=="}, {"value", "0"}, {"maxIterations", 1}}),
+                        act(A::SetVariable, {{"var", "x"}, {"value", "1"}}),
+                        act(A::EndWhile),
+                        act(A::SetVariable, {{"var", "done"}, {"value", "yes"}})
+                    }));
+                    CHECK(wRes.success && wRes.finalVariables.value("x") == "1" && wRes.finalVariables.value("done") == "yes");
+                }
+
+                // 14e. Bug #6: CSV preserves trailing single empty cell row (dry-run & disk)
+                {
+                    ScriptEngine cDry(createDryRunPlatform());
+                    const auto cDryRes = cDry.executeSync(script({
+                        act(A::CsvWriteCell, {{"path", "empty_last.csv"}, {"row", "0"}, {"col", "0"}, {"value", "A"}}),
+                        act(A::CsvWriteCell, {{"path", "empty_last.csv"}, {"row", "1"}, {"col", "0"}, {"value", ""}}),
+                        act(A::CsvReadCell, {{"path", "empty_last.csv"}, {"row", "1"}, {"col", "0"}, {"var", "cell"}})
+                    }));
+                    CHECK(cDryRes.success && cDryRes.finalVariables.contains("cell") && cDryRes.finalVariables.value("cell").isEmpty());
+
+                    const QString diskCsv = tmp.path() + QStringLiteral("/empty_last_disk.csv");
+                    auto diskPlat = createDryRunPlatform();
+                    diskPlat.isDryRun = false;
+                    ScriptEngine cDisk(diskPlat);
+                    const auto cDiskRes = cDisk.executeSync(script({
+                        act(A::CsvWriteCell, {{"path", diskCsv}, {"row", "0"}, {"col", "0"}, {"value", "A"}}),
+                        act(A::CsvWriteCell, {{"path", diskCsv}, {"row", "1"}, {"col", "0"}, {"value", ""}}),
+                        act(A::CsvReadCell, {{"path", diskCsv}, {"row", "1"}, {"col", "0"}, {"var", "cell"}})
+                    }));
+                    CHECK(cDiskRes.success && cDiskRes.finalVariables.contains("cell") && cDiskRes.finalVariables.value("cell").isEmpty());
+                }
+
+                // 14f. Bug #7: Dry-run HttpRequest enforces 4xx/5xx status unless ignoreHttpStatus is true
+                {
+                    ScriptEngine hEng(createDryRunPlatform());
+                    const auto fail404 = hEng.executeSync(script({
+                        act(A::WriteFile, {{"path", "status://https://api.example.com/miss"}, {"text", "404"}}),
+                        act(A::WriteFile, {{"path", "https://api.example.com/miss"}, {"text", "missing"}}),
+                        act(A::HttpRequest, {{"method", "GET"}, {"url", "https://api.example.com/miss"},
+                                             {"var", "body"}, {"statusVar", "code"}, {"ignoreHttpStatus", false}})
+                    }));
+                    CHECK(!fail404.success && fail404.errorMessage.contains("404"));
+
+                    const auto ok404 = hEng.executeSync(script({
+                        act(A::WriteFile, {{"path", "status://https://api.example.com/miss"}, {"text", "404"}}),
+                        act(A::WriteFile, {{"path", "https://api.example.com/miss"}, {"text", "missing"}}),
+                        act(A::HttpRequest, {{"method", "GET"}, {"url", "https://api.example.com/miss"},
+                                             {"var", "body"}, {"statusVar", "code"}, {"ignoreHttpStatus", true}})
+                    }));
+                    CHECK(ok404.success && ok404.finalVariables.value("code") == "404" && ok404.finalVariables.value("body") == "missing");
+                }
+
+                // 14g. Bug #8: JsonGet & JsonSet preserve 64-bit integer precision
+                {
+                    ScriptEngine jIntEng(createDryRunPlatform());
+                    const auto jIntRes = jIntEng.executeSync(script({
+                        act(A::JsonGet, {{"json", "{\"id\":1234567890123456789}"}, {"path", "id"}, {"var", "gotId"}}),
+                        act(A::JsonSet, {{"var", "doc"}, {"path", "big"}, {"value", "1234567890123456789"}}),
+                        act(A::JsonGet, {{"json", "${doc}"}, {"path", "big"}, {"var", "rtId"}})
+                    }));
+                    CHECK(jIntRes.success);
+                    CHECK(jIntRes.finalVariables.value("gotId") == "1234567890123456789");
+                    CHECK(jIntRes.finalVariables.value("rtId") == "1234567890123456789");
+                }
+
+                // 14h. Bug #9: StringSubstring & StringLength operate on Unicode codepoints (surrogate-safe)
+                {
+                    const QString globe = QString::fromUtf8("\xF0\x9F\x8C\x8D"); // U+1F30D 🌍
+                    ScriptEngine uniEng(createDryRunPlatform());
+                    const auto uniRes = uniEng.executeSync(script({
+                        act(A::StringSubstring, {{"var", "s0"}, {"value", globe + QStringLiteral("B")}, {"start", "0"}, {"length", "1"}}),
+                        act(A::StringSubstring, {{"var", "s1"}, {"value", globe + QStringLiteral("B")}, {"start", "1"}, {"length", "1"}}),
+                        act(A::StringLength, {{"var", "ulen"}, {"value", globe + QStringLiteral("B")}})
+                    }));
+                    CHECK(uniRes.success);
+                    CHECK(uniRes.finalVariables.value("s0") == globe);
+                    CHECK(uniRes.finalVariables.value("s1") == "B");
+                    CHECK(uniRes.finalVariables.value("ulen") == "2");
+                }
             }
         }
     }
