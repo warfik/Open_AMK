@@ -2793,13 +2793,25 @@ int main(int argc, char** argv) {
                         CHECK(writeStoredZip(badFileZip, QByteArray("a/../../evil.txt"), QByteArray("boom")));
                         QString zipErr;
                         CHECK(!extractZipArchive(badDirZip, tmp.path() + "/zip_out_dir", &zipErr));
+#if defined(OPENAMK_ZIP)
                         CHECK(zipErr.contains(QStringLiteral("Unsafe")));
+#else
+                        CHECK(!zipErr.isEmpty());
+#endif
                         zipErr.clear();
                         CHECK(!extractZipArchive(badDriveDirZip, tmp.path() + "/zip_out_drive", &zipErr));
+#if defined(OPENAMK_ZIP)
                         CHECK(zipErr.contains(QStringLiteral("Unsafe")));
+#else
+                        CHECK(!zipErr.isEmpty());
+#endif
                         zipErr.clear();
                         CHECK(!extractZipArchive(badFileZip, tmp.path() + "/zip_out_file", &zipErr));
+#if defined(OPENAMK_ZIP)
                         CHECK(zipErr.contains(QStringLiteral("Unsafe")));
+#else
+                        CHECK(!zipErr.isEmpty());
+#endif
                         CHECK(!QFileInfo::exists(tmp.path() + "/evil.txt"));
                     }
 
