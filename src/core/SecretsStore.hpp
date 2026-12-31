@@ -2,9 +2,12 @@
 
 #include <QString>
 #include <QStringList>
+#include <cstddef>
 #include <optional>
 
 namespace openamk {
+
+void secureZeroMemory(void* ptr, size_t bytes);
 
 class SecretsStore {
 public:

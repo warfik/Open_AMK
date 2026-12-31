@@ -5,6 +5,7 @@
 #include "core/TargetFinder.hpp"
 
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QClipboard>
 #include <QColorDialog>
 #include <QComboBox>
@@ -145,20 +146,34 @@ QRect physicalToLogicalRect(const QRect& physicalRect) {
         std::max(4, int(std::lround(physicalRect.height() / dpr))));
 #endif
 }
+QRect toWindowRelativeRoi(const QRect& screenRegion, const QRect& windowGeometry) {
+    if (windowGeometry.isEmpty() || !windowGeometry.isValid()) return screenRegion;
+    const QRect clipped = screenRegion.intersected(windowGeometry);
+    if (!clipped.isEmpty()) return clipped.translated(-windowGeometry.topLeft());
+    const int rx = qBound(0, screenRegion.x() - windowGeometry.left(), qMax(0, windowGeometry.width() - 1));
+    const int ry = qBound(0, screenRegion.y() - windowGeometry.top(), qMax(0, windowGeometry.height() - 1));
+    const int rw = qBound(1, screenRegion.width(), qMax(1, windowGeometry.width() - rx));
+    const int rh = qBound(1, screenRegion.height(), qMax(1, windowGeometry.height() - ry));
+    return QRect(rx, ry, rw, rh);
+}
+
 void showSmartClickHelp(QWidget* parent) {
     QDialog guide(parent);
     guide.setWindowTitle(T("Smart Click help","Как настроить умный клик","Hilfe zu Smart-Klick"));
     auto* layout = new QVBoxLayout(&guide);
     auto* page = new QTextBrowser;
     page->setOpenLinks(false);
+    const auto pal = themePalette();
     page->setStyleSheet(
-        "QTextBrowser{background:#ffffff;color:#17283d;border:1px solid #b8c7dc;border-radius:4px;"
-        "selection-background-color:#2463cc;selection-color:#ffffff;}");
+        QStringLiteral("QTextBrowser{background:%1;color:%2;border:1px solid %3;border-radius:4px;"
+                       "selection-background-color:%4;selection-color:#ffffff;}")
+            .arg(pal.surface.name(), pal.textPrimary.name(), pal.border.name(), pal.accent.name()));
     page->document()->setDefaultStyleSheet(
-        "body{color:#17283d;}"
-        "h1,h2,h3{color:#142538;}"
-        "code,pre{background:#eef3fa;color:#142538;}"
-        "a{color:#17499e;}");
+        QStringLiteral("body{color:%1;}"
+                       "h1,h2,h3{color:%1;}"
+                       "code,pre{background:%2;color:%1;}"
+                       "a{color:%3;}")
+            .arg(pal.textPrimary.name(), pal.surfaceAlt.name(), pal.link.name()));
     page->document()->setDocumentMargin(16);
     auto font = page->font();
     if (font.pointSize()>0) font.setPointSize(font.pointSize()+1);
@@ -208,12 +223,13 @@ private:
     }
 
     void paintEvent(QPaintEvent*) override {
+        const auto pal = themePalette();
         QPainter p(this);
-        p.fillRect(rect(), QColor("#ffffff"));
-        p.setPen(QColor("#b8c7dc"));
+        p.fillRect(rect(), pal.surface);
+        p.setPen(pal.border);
         p.drawRect(rect().adjusted(0, 0, -1, -1));
         if (original.isNull()) {
-            p.setPen(QColor("#4a5d75"));
+            p.setPen(pal.textMuted);
             p.drawText(rect().adjusted(8, 8, -8, -8), Qt::AlignCenter | Qt::TextWordWrap,
                        T("Cut region from screen\nor load image",
                          "Вырежьте область с экрана\nили загрузите картинку",
@@ -527,9 +543,29 @@ struct PictureEditor::Impl {
     QPushButton* clearMarker = nullptr;
     QImage marker;
     QVariantList variants;
+    QPointer<QThread> activeWorker;
     bool markerChanged = false;
     bool changed = false;
     bool busy = false;
+
+    void setBusy(bool next) {
+        if (busy == next) return;
+        busy = next;
+        if (ui && ui->onBusyChanged) ui->onBusyChanged(busy);
+    }
+
+    void stopWorker() {
+        if (activeWorker) {
+            QThread* w = activeWorker.data();
+            activeWorker = nullptr;
+            w->disconnect(ui);
+            w->requestInterruption();
+            w->quit();
+            w->wait();
+            delete w;
+        }
+        setBusy(false);
+    }
 
     Impl(PictureEditor* editor, const Action& act, const Script& script, PlatformBackend& backend)
         : ui(editor), platform(backend), condition(act.type == ActionType::IfPictureExists) {
@@ -784,7 +820,11 @@ struct PictureEditor::Impl {
         loadMarker->setObjectName("loadNeighbor");
         badge->setAlignment(Qt::AlignCenter);
         badge->setFixedSize(72,46);
-        badge->setStyleSheet("background:#ffffff;color:#4a5d75;border:1px solid #b8c7dc;border-radius:4px;");
+        {
+            const auto pal = themePalette();
+            badge->setStyleSheet(QStringLiteral("background:%1;color:%2;border:1px solid %3;border-radius:4px;")
+                                     .arg(pal.surface.name(), pal.textMuted.name(), pal.border.name()));
+        }
         auto* markerRow = new QHBoxLayout;
         markerRow->setSpacing(4);
         markerRow->addWidget(badge);
@@ -1073,7 +1113,7 @@ struct PictureEditor::Impl {
 
     void start(Task task) {
         if (busy) return;
-        busy = true;
+        setBusy(true);
         auto hidden = std::make_shared<FadedWindows>(ui);
         QTimer::singleShot(platform.isDryRun ? 10 : 150, ui, [this, hidden, task]() mutable {
             if (!platform.screen) {
@@ -1137,7 +1177,20 @@ struct PictureEditor::Impl {
 #else
                     const auto selection = overlay.mapped(frame.size());
 #endif
-                    const QRect chosen = selection.translated(physicalScreenOrigin(display));
+                    QRect chosen = selection.translated(physicalScreenOrigin(display));
+                    const QString winTitle = windowCombo->currentText().trimmed();
+                    if (!winTitle.isEmpty() && platform.windows) {
+                        const uint64_t hwnd = platform.windows->findWindowByTitle(winTitle);
+                        QRect winGeom;
+                        if (hwnd != 0) {
+                            for (const auto& w : platform.windows->listWindows()) {
+                                if (w.handle == hwnd) { winGeom = w.geometry; break; }
+                            }
+                        }
+                        if (!winGeom.isEmpty()) {
+                            chosen = toWindowRelativeRoi(chosen, winGeom);
+                        }
+                    }
                     region->setChecked(true);
                     x->setValue(chosen.x());
                     y->setValue(chosen.y());
@@ -1146,13 +1199,13 @@ struct PictureEditor::Impl {
                 }
             }
             hidden.reset();
-            busy = false;
+            setBusy(false);
             ui->window()->activateWindow();
         });
     }
 
     void failed() {
-        busy = false;
+        setBusy(false);
         QMessageBox::warning(ui, L("dlg.search_pic.title"),
             T("Cannot capture this screen area. Check the region and screen recording permissions.",
               "Не удалось получить снимок. Проверьте границы области и разрешения на захват экрана.",
@@ -1162,6 +1215,8 @@ struct PictureEditor::Impl {
     // Preview uses the same candidate selection and physical-to-screen mapping
     // as playback, but has no injector and never moves the pointer.
     void search(const QImage& frame, const QRect& area, const TargetQuery& query, const QImage& previous) {
+        stopWorker();
+        setBusy(true);
         ui->setEnabled(false);
         test->setText(T("Searching…", "Идёт поиск…", "Suche läuft…"));
         const auto result = std::make_shared<TargetResult>();
@@ -1170,11 +1225,12 @@ struct PictureEditor::Impl {
                 return !QThread::currentThread()->isInterruptionRequested();
             });
         });
-        connect(ui,&QObject::destroyed,worker,&QThread::requestInterruption);
-        connect(worker,&QThread::finished,worker,&QObject::deleteLater);
-        connect(worker,&QThread::finished,ui,[this,frame,area,result] {
+        activeWorker = worker;
+        connect(worker,&QThread::finished,ui,[this,worker,frame,area,result] {
+            if (activeWorker == worker) activeWorker = nullptr;
+            worker->deleteLater();
             ui->setEnabled(true);
-            busy = false;
+            setBusy(false);
             test->setText(L("dlg.search_pic.view_pos"));
             const auto& hit = result->match;
             if (!hit.found) {
@@ -1279,7 +1335,17 @@ struct PictureEditor::Impl {
 PictureEditor::PictureEditor(QWidget* parent, const Action& action, const Script& script, PlatformBackend& platform)
     : QWidget(parent), d(std::make_unique<Impl>(this, action, script, platform)) {}
 
-PictureEditor::~PictureEditor() = default;
+PictureEditor::~PictureEditor() {
+    onBusyChanged = {};
+    if (d) d->stopWorker();
+}
+
+void PictureEditor::closeEvent(QCloseEvent* event) {
+    if (d) d->stopWorker();
+    QWidget::closeEvent(event);
+}
+
+bool PictureEditor::isBusy() const { return d && d->busy; }
 
 void PictureEditor::startSnip() { d->start(Task::Snip); }
 

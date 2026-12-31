@@ -359,6 +359,9 @@ struct PlayOptions {
         return maxRepeatSeconds / (unit == 2 ? 3600 : (unit == 1 ? 60 : 1));
     }
 
+    int effectiveDurationSeconds() const;
+    void normalize();
+
     int repeatMode = 0;               // 0 = once, 1 = count, 2 = time
     int repeatCount = 1;              // 0 = infinite
     int repeatMinutes = 0;            // 0 = no time limit

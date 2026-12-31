@@ -42,6 +42,52 @@ inline QVector<StepNode> stepOutline(const QVector<Action>& actions){
     return rows;
 }
 
+inline QList<int> expandCollapsedSelection(const QVector<Action>& actions,
+                                           const QSet<QString>& collapsed,
+                                           const QList<int>& rows) {
+    if (rows.isEmpty() || actions.isEmpty()) return {};
+    const auto outline = stepOutline(actions);
+    QSet<int> expanded;
+    for (int r : rows) {
+        if (r < 0 || r >= actions.size()) continue;
+        expanded.insert(r);
+        if (collapsed.contains(actions.at(r).id) && outline.at(r).last > r) {
+            for (int k = r + 1; k <= outline.at(r).last && k < actions.size(); ++k) {
+                expanded.insert(k);
+            }
+        }
+    }
+    QList<int> sorted = expanded.values();
+    std::sort(sorted.begin(), sorted.end());
+    return sorted;
+}
+
+inline QList<int> expandCollapsedSelection(const Script& script,
+                                           const QSet<QString>& collapsed,
+                                           const QList<int>& rows) {
+    return expandCollapsedSelection(script.actions, collapsed, rows);
+}
+
+inline int resolveDropInsertRow(const QVector<Action>& actions,
+                                const QSet<QString>& collapsed,
+                                int targetRow,
+                                bool belowItem) {
+    if (targetRow < 0 || targetRow >= actions.size()) return int(actions.size());
+    if (!belowItem) return targetRow;
+    const auto outline = stepOutline(actions);
+    if (collapsed.contains(actions.at(targetRow).id) && outline.at(targetRow).last > targetRow) {
+        return outline.at(targetRow).last + 1;
+    }
+    return targetRow + 1;
+}
+
+inline int resolveDropInsertRow(const Script& script,
+                                const QSet<QString>& collapsed,
+                                int targetRow,
+                                bool belowItem) {
+    return resolveDropInsertRow(script.actions, collapsed, targetRow, belowItem);
+}
+
 class StepDelegate final:public QStyledItemDelegate {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
@@ -78,6 +124,7 @@ class StepsTableWidget final : public QTableWidget {
 public:
     using QTableWidget::QTableWidget;
     std::function<void(const QList<int>& rows, int insertBeforeRow)> onRowsMoved;
+    std::function<int(int targetRow, bool belowItem)> resolveInsertRow;
 
 protected:
     void mousePressEvent(QMouseEvent* e) override {
@@ -117,8 +164,15 @@ protected:
         int insertRow = rowCount();
         if (targetIdx.isValid()) {
             const auto pos = dropIndicatorPosition();
-            if (pos == QAbstractItemView::BelowItem) insertRow = targetIdx.row() + 1;
-            else insertRow = targetIdx.row();
+            const bool below = (pos == QAbstractItemView::BelowItem);
+            if (resolveInsertRow) {
+                insertRow = resolveInsertRow(targetIdx.row(), below);
+            } else if (below) {
+                insertRow = targetIdx.row() + 1;
+                while (insertRow < rowCount() && isRowHidden(insertRow)) ++insertRow;
+            } else {
+                insertRow = targetIdx.row();
+            }
         }
         e->ignore();
         onRowsMoved(rows, insertRow);

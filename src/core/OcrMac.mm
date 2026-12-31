@@ -8,6 +8,28 @@
 
 namespace openamk::detail {
 
+namespace {
+
+bool isCjkChar(unichar ch) {
+    return (ch >= 0x3000 && ch <= 0x30FF) ||
+           (ch >= 0x3130 && ch <= 0x318F) ||
+           (ch >= 0x31F0 && ch <= 0x31FF) ||
+           (ch >= 0x3400 && ch <= 0x4DBF) ||
+           (ch >= 0x4E00 && ch <= 0x9FFF) ||
+           (ch >= 0xAC00 && ch <= 0xD7AF) ||
+           (ch >= 0xF900 && ch <= 0xFAFF) ||
+           (ch >= 0xFF00 && ch <= 0xFFEF);
+}
+
+bool rangeContainsCjk(NSString* text, NSRange range) {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        if (isCjkChar([text characterAtIndex:range.location + i])) return true;
+    }
+    return false;
+}
+
+} // namespace
+
 OcrResult recognizeImageMac(const QImage& image, const QString& language) {
     OcrResult res;
     @autoreleasepool {
@@ -42,6 +64,10 @@ OcrResult recognizeImageMac(const QImage& image, const QString& language) {
         if (!langTrimmed.isEmpty()) {
             NSString* nsLang = [NSString stringWithUTF8String:langTrimmed.toUtf8().constData()];
             request.recognitionLanguages = @[nsLang];
+        } else if (@available(macOS 13.0, *)) {
+            if ([request respondsToSelector:@selector(setAutomaticallyDetectsLanguage:)]) {
+                request.automaticallyDetectsLanguage = YES;
+            }
         }
 
         VNImageRequestHandler* handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
@@ -64,18 +90,12 @@ OcrResult recognizeImageMac(const QImage& image, const QString& language) {
             if (!text || text.length == 0) continue;
             lines.append(QString::fromUtf8([text UTF8String]));
 
-            NSUInteger pos = 0;
-            const NSUInteger len = text.length;
-            NSCharacterSet* ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
-            while (pos < len) {
-                while (pos < len && [ws characterIsMember:[text characterAtIndex:pos]]) ++pos;
-                if (pos >= len) break;
-                NSUInteger start = pos;
-                while (pos < len && ![ws characterIsMember:[text characterAtIndex:pos]]) ++pos;
-                NSRange wordRange = NSMakeRange(start, pos - start);
-                NSString* wordStr = [text substringWithRange:wordRange];
+            auto appendWordRange = [&](NSRange range) {
+                if (range.length == 0) return;
+                NSString* wordStr = [text substringWithRange:range];
+                if (!wordStr || wordStr.length == 0) return;
                 NSError* boxErr = nil;
-                VNRectangleObservation* boxObs = [best boundingBoxForRange:wordRange error:&boxErr];
+                VNRectangleObservation* boxObs = [best boundingBoxForRange:range error:&boxErr];
                 CGRect box = boxObs ? boxObs.boundingBox : obs.boundingBox;
                 OcrWord ow;
                 ow.text = QString::fromUtf8([wordStr UTF8String]);
@@ -85,6 +105,51 @@ OcrResult recognizeImageMac(const QImage& image, const QString& language) {
                     std::max(1, int(std::lround(box.size.width * w))),
                     std::max(1, int(std::lround(box.size.height * h))));
                 res.words.append(std::move(ow));
+            };
+
+            NSUInteger pos = 0;
+            const NSUInteger len = text.length;
+            NSCharacterSet* ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+            while (pos < len) {
+                while (pos < len && [ws characterIsMember:[text characterAtIndex:pos]]) ++pos;
+                if (pos >= len) break;
+                NSUInteger start = pos;
+                while (pos < len && ![ws characterIsMember:[text characterAtIndex:pos]]) ++pos;
+                NSRange wordRange = NSMakeRange(start, pos - start);
+                if (!rangeContainsCjk(text, wordRange) || wordRange.length <= 1) {
+                    appendWordRange(wordRange);
+                    continue;
+                }
+                NSMutableArray<NSValue*>* subRanges = [NSMutableArray array];
+                [text enumerateSubstringsInRange:wordRange
+                                         options:NSStringEnumerationByWords
+                                      usingBlock:^(NSString* /*sub*/, NSRange subRange, NSRange /*enclosing*/, BOOL* /*stop*/) {
+                    if (subRange.length > 0) {
+                        [subRanges addObject:[NSValue valueWithRange:subRange]];
+                    }
+                }];
+                if (subRanges.count > 1) {
+                    for (NSValue* val in subRanges) {
+                        appendWordRange([val rangeValue]);
+                    }
+                } else {
+                    // Fallback: split unspaced CJK run into per-character sub-boxes
+                    NSMutableArray<NSValue*>* charRanges = [NSMutableArray array];
+                    [text enumerateSubstringsInRange:wordRange
+                                             options:NSStringEnumerationByComposedCharacterSequences
+                                          usingBlock:^(NSString* /*sub*/, NSRange charRange, NSRange /*enclosing*/, BOOL* /*stop*/) {
+                        if (charRange.length > 0) {
+                            [charRanges addObject:[NSValue valueWithRange:charRange]];
+                        }
+                    }];
+                    if (charRanges.count > 0) {
+                        for (NSValue* val in charRanges) {
+                            appendWordRange([val rangeValue]);
+                        }
+                    } else {
+                        appendWordRange(wordRange);
+                    }
+                }
             }
         }
         res.fullText = lines.join(QLatin1Char('\n'));

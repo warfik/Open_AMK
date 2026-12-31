@@ -1,4 +1,5 @@
 #include "gui/ToolsDialogs.hpp"
+#include "gui/Icons.hpp"
 
 #include "core/Localization.hpp"
 #include "core/SecretsStore.hpp"
@@ -23,6 +24,7 @@
 #include <QLocale>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -116,7 +118,7 @@ public:
     template<class Validate>
     bool run(Validate validate) {
         auto* error = note({});
-        error->setStyleSheet("color:#a61b1b;font-weight:600;");
+        error->setStyleSheet(QStringLiteral("color:%1;font-weight:600;").arg(themePalette().accentError.name()));
         error->hide();
         layoutBox->addWidget(error);
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -190,11 +192,45 @@ bool editOptions(QWidget* parent, AppOptions& options) {
     auto* reset = new QPushButton(T("Restore defaults", "Вернуть стандартные сочетания", "Standard wiederherstellen"));
     reset->setAutoDefault(false);
     hotkeys->addRow(reset);
-    QObject::connect(reset, &QPushButton::clicked, &dialog, [fields] {
+    auto* collisionWarn = note({});
+    collisionWarn->setObjectName(QStringLiteral("hotkeyCollisionWarn"));
+    collisionWarn->setStyleSheet(QStringLiteral("color:%1;font-weight:600;").arg(themePalette().accentError.name()));
+    collisionWarn->hide();
+    hotkeys->addRow(collisionWarn);
+    const auto updateCollisionWarning = [fields, collisionWarn] {
+        static const QSet<QString> kEditorShortcuts = {
+            QStringLiteral("ctrl+c"), QStringLiteral("ctrl+v"), QStringLiteral("ctrl+x"),
+            QStringLiteral("ctrl+s"), QStringLiteral("ctrl+z"), QStringLiteral("ctrl+y"),
+            QStringLiteral("f5"), QStringLiteral("del"), QStringLiteral("delete")
+        };
+        QStringList conflicts;
+        for (auto* field : fields) {
+            const QString val = portableKey(field);
+            if (!val.isEmpty() && kEditorShortcuts.contains(val.toCaseFolded()) && !conflicts.contains(val)) {
+                conflicts << val;
+            }
+        }
+        if (conflicts.isEmpty()) {
+            collisionWarn->hide();
+        } else {
+            collisionWarn->setText(
+                T("Warning: %1 conflicts with a built-in editor shortcut.",
+                  "Предупреждение: %1 совпадает со встроенным сочетанием редактора.",
+                  "Warnung: %1 überschneidet sich mit einer Editor-Tastenkombination.")
+                    .arg(conflicts.join(QStringLiteral(", "))));
+            collisionWarn->show();
+        }
+    };
+    for (auto* field : fields) {
+        QObject::connect(field, &QKeySequenceEdit::keySequenceChanged, &dialog, updateCollisionWarning);
+    }
+    QObject::connect(reset, &QPushButton::clicked, &dialog, [fields, updateCollisionWarning] {
         const HotkeyOptions defaults;
         int i = 0;
         for (auto key : keyFields) fields.at(i++)->setKeySequence(QKeySequence::fromString(defaults.*key, QKeySequence::PortableText));
+        updateCollisionWarning();
     });
+    updateCollisionWarning();
 
     auto* record = page("dlg.options.tab_record");
     const auto& r = options.record;
@@ -359,9 +395,7 @@ bool editTask(QWidget* parent, ScheduledTask& task) {
     recurrence->addItem(T("Week","Еженедельно","Wöchentlich"),"week");
     recurrence->addItem(T("Month","Ежемесячно","Monatlich"),"month");
     recurrence->addItem(T("Custom interval","Свой интервал","Eigenes Intervall"),"custom");
-#ifdef Q_OS_WIN
     recurrence->addItem(T("Computer idle","Простой компьютера","Computer inaktiv"),"idle");
-#endif
     recurrence->setCurrentIndex(recurrence->findData(task.recurrence));
     auto* time = new QTimeEdit(task.triggerTime);
     time->setDisplayFormat("HH:mm");
@@ -454,13 +488,21 @@ bool editTrigger(QWidget* parent, EventTrigger& tr) {
     auto* targetEdit = new QLineEdit(tr.target);
     auto* browseTarget = new QPushButton(L("dlg.compile.browse"));
     browseTarget->setAutoDefault(false);
+    auto* browseFolder = new QPushButton(T("Folder…", "Папка…", "Ordner…"));
+    browseFolder->setObjectName(QStringLiteral("browseFolderBtn"));
+    browseFolder->setAutoDefault(false);
     auto* targetRow = new QHBoxLayout;
     targetRow->addWidget(targetEdit, 1);
     targetRow->addWidget(browseTarget);
+    targetRow->addWidget(browseFolder);
     form->addRow(T("Target (title / path / text)", "Цель (окно / путь / текст)", "Ziel (Fenster / Pfad / Text)"), targetRow);
     QObject::connect(browseTarget, &QPushButton::clicked, &dialog, [targetEdit] {
         const QString f = QFileDialog::getOpenFileName(targetEdit, T("Select file", "Выберите файл", "Datei wählen"), targetEdit->text());
         if (!f.isEmpty()) targetEdit->setText(QDir::toNativeSeparators(f));
+    });
+    QObject::connect(browseFolder, &QPushButton::clicked, &dialog, [targetEdit] {
+        const QString dir = QFileDialog::getExistingDirectory(targetEdit, T("Select folder", "Выберите папку", "Ordner wählen"), targetEdit->text());
+        if (!dir.isEmpty()) targetEdit->setText(QDir::toNativeSeparators(dir));
     });
     auto* regexBox = check(T("Use regular expression", "Использовать регулярное выражение", "Regulären Ausdruck verwenden"), tr.useRegex);
     form->addRow(regexBox);
@@ -478,6 +520,7 @@ bool editTrigger(QWidget* parent, EventTrigger& tr) {
         const bool isFile = (k == QLatin1String("file"));
         targetEdit->setEnabled(!isIdle);
         browseTarget->setVisible(isFile);
+        browseFolder->setVisible(isFile);
         regexBox->setEnabled(!isIdle && !isFile);
         idleSpin->setEnabled(isIdle);
     };
@@ -486,18 +529,27 @@ bool editTrigger(QWidget* parent, EventTrigger& tr) {
 
     return dialog.run([&]() -> QString {
         const QString k = kind->currentData().toString();
-        if (k == QLatin1String("file") && targetEdit->text().trimmed().isEmpty()) {
+        const QString targetText = targetEdit->text().trimmed();
+        if (k == QLatin1String("file") && targetText.isEmpty()) {
             return T("Specify a file or folder path to watch.", "Укажите путь к файлу или папке.", "Datei- oder Ordnerpfad angeben.");
         }
-        if (k == QLatin1String("window") && targetEdit->text().trimmed().isEmpty()) {
+        if (k == QLatin1String("window") && targetText.isEmpty()) {
             return T("Specify a window title pattern.", "Укажите заголовок окна.", "Fenstertitel angeben.");
+        }
+        if (regexBox->isEnabled() && regexBox->isChecked() && !targetText.isEmpty()) {
+            const QRegularExpression rx(targetText);
+            if (!rx.isValid()) {
+                targetEdit->setFocus();
+                return T("Invalid regular expression: %1", "Некорректное регулярное выражение: %1",
+                         "Ungültiger regulärer Ausdruck: %1").arg(rx.errorString());
+            }
         }
         const auto err = checkPath(path, tr.scriptPath);
         if (!err.isEmpty()) return err;
         tr.name = name->text().trimmed();
         if (tr.name.isEmpty()) tr.name = QFileInfo(tr.scriptPath).completeBaseName();
         tr.kind = k;
-        tr.target = targetEdit->text().trimmed();
+        tr.target = targetText;
         tr.useRegex = regexBox->isChecked();
         tr.idleSeconds = idleSpin->value();
         tr.cooldownSec = cooldownSpin->value();

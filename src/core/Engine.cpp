@@ -247,6 +247,39 @@ bool switchKey(QString& value, const QString& mode) {
     return true;
 }
 
+void secureWipeString(QString& s) {
+    if (s.isEmpty()) return;
+    secureZeroMemory(s.data(), static_cast<size_t>(s.size()) * sizeof(QChar));
+    s.clear();
+}
+
+bool isStructuralControlFlowAction(ActionType t) {
+    if (isIfAction(t)) return true;
+    switch (t) {
+        case ActionType::WhileLoop:
+        case ActionType::ForLoop:
+        case ActionType::ForEach:
+        case ActionType::EndWhile:
+        case ActionType::EndFor:
+        case ActionType::EndIf:
+        case ActionType::Else:
+        case ActionType::Switch:
+        case ActionType::Case:
+        case ActionType::Default:
+        case ActionType::EndSwitch:
+        case ActionType::Try:
+        case ActionType::Catch:
+        case ActionType::EndTry:
+        case ActionType::Goto:
+        case ActionType::Label:
+        case ActionType::ExitLoop:
+        case ActionType::ContinueLoop:
+            return true;
+        default:
+            return false;
+    }
+}
+
 } // namespace
 
 QString formatRemainingClock(qint64 remainingMs) {
@@ -270,6 +303,7 @@ ScriptEngine::ScriptEngine(PlatformBackend platform, QObject* parent)
 
 ScriptEngine::~ScriptEngine() {
     releaseInputs();
+    clearSecrets();
 }
 
 void ScriptEngine::setPlatform(PlatformBackend platform) {
@@ -291,13 +325,14 @@ bool ScriptEngine::mouseButton(MouseButton button, bool down) {
 }
 
 bool ScriptEngine::key(const QString& name, bool down) {
-    if (!m_platform.input || name.trimmed().isEmpty()) return false;
+    const QString token = name.trimmed().toUpper();
+    if (!m_platform.input || token.isEmpty()) return false;
     if (down) {
-        if (!m_platform.input->keyDown(name)) return false;
-        m_heldKeys.insert(name);
+        if (!m_platform.input->keyDown(token)) return false;
+        m_heldKeys.insert(token);
     } else {
-        if (!m_platform.input->keyUp(name)) return false;
-        m_heldKeys.remove(name);
+        if (!m_platform.input->keyUp(token)) return false;
+        m_heldKeys.remove(token);
     }
     return true;
 }
@@ -307,6 +342,7 @@ void ScriptEngine::releaseInputs() {
         for (auto button : std::as_const(m_heldButtons)) m_platform.input->mouseUp(button);
         for (const auto& name : std::as_const(m_scanKeys)) m_platform.input->scanKey(name,false);
         for (const auto& name : std::as_const(m_heldKeys)) m_platform.input->keyUp(name);
+        m_platform.input->releaseHeldInputs();
     }
     m_heldButtons.clear();
     m_heldKeys.clear();
@@ -315,6 +351,10 @@ void ScriptEngine::releaseInputs() {
 
 void ScriptEngine::setVariable(const QString& name, const QString& value) {
     m_vars.insert(name, value);
+    if (m_subEngine) {
+        m_subEngine->setVariable(name, value);
+        return;
+    }
     emit variablesChanged(m_vars);
 }
 
@@ -362,8 +402,52 @@ void ScriptEngine::setState(EngineState st) {
 
 void ScriptEngine::emitLog(const QString& msg) {
     if (m_options.logExecution) {
-        emit logMessage(msg);
+        emit logMessage(redactSecrets(msg));
     }
+}
+
+void ScriptEngine::rememberSecret(const QString& value) const {
+    if (value.isEmpty() || m_secretValues.contains(value)) return;
+    m_secretValues.append(value);
+    std::sort(m_secretValues.begin(), m_secretValues.end(),
+              [](const QString& a, const QString& b) { return a.size() > b.size(); });
+}
+
+void ScriptEngine::clearSecrets() {
+    for (auto it = m_secretCache.begin(); it != m_secretCache.end(); ++it) {
+        secureWipeString(it.value());
+    }
+    m_secretCache.clear();
+    m_secretMissing.clear();
+    for (QString& val : m_secretValues) {
+        secureWipeString(val);
+    }
+    m_secretValues.clear();
+}
+
+void ScriptEngine::mergeSecretsFrom(const ScriptEngine& other) {
+    for (auto it = other.m_secretCache.cbegin(); it != other.m_secretCache.cend(); ++it) {
+        if (!m_secretCache.contains(it.key())) {
+            m_secretCache.insert(it.key(), it.value());
+        }
+    }
+    for (const QString& val : other.m_secretValues) {
+        rememberSecret(val);
+    }
+}
+
+QString ScriptEngine::redactSecrets(const QString& text) const {
+    if (text.isEmpty() || m_secretValues.isEmpty()) return text;
+    QString out = text;
+    for (const QString& secret : m_secretValues) {
+        if (secret.isEmpty()) continue;
+        out.replace(secret, QStringLiteral("***"));
+        const QString pct = QString::fromLatin1(QUrl::toPercentEncoding(secret));
+        if (!pct.isEmpty() && pct != secret) {
+            out.replace(pct, QStringLiteral("***"));
+        }
+    }
+    return out;
 }
 
 void ScriptEngine::stop() {
@@ -371,6 +455,7 @@ void ScriptEngine::stop() {
     m_pauseRequested.store(false);
     if (m_subEngine) m_subEngine->stop();
     setState(EngineState::Stopped);
+    if (!m_busy) clearSecrets();
 }
 
 void ScriptEngine::setPaused(bool paused) {
@@ -381,6 +466,9 @@ void ScriptEngine::setPaused(bool paused) {
         setState(EngineState::Paused);
     } else {
         setState(EngineState::Running);
+    }
+    if (m_subEngine) {
+        m_subEngine->setPaused(paused);
     }
 }
 
@@ -462,7 +550,7 @@ QString ScriptEngine::expandVariables(const QString& input) const {
                             out += ExpressionEvaluator::formatNumber(*val);
                         } else {
                             out += QStringLiteral("${=");
-                            out += expanded;
+                            out += redactSecrets(expanded);
                             out += QLatin1Char('}');
                         }
                         i = close + 1;
@@ -480,16 +568,33 @@ QString ScriptEngine::expandVariables(const QString& input) const {
                     }
                     if (end > i + 9 && end < n && text.at(end) == QLatin1Char('}')) {
                         const QString secretName = text.mid(i + 9, end - (i + 9));
-                        const QString mockKey = QStringLiteral("secret://") + secretName;
-                        if (m_platform.isDryRun && m_mockFiles.contains(mockKey)) {
-                            out += m_mockFiles.value(mockKey);
+                        if (m_platform.isDryRun) {
+                            const QString mockKey = QStringLiteral("secret://") + secretName;
+                            if (m_mockFiles.contains(mockKey)) {
+                                const QString mockVal = m_mockFiles.value(mockKey);
+                                rememberSecret(mockVal);
+                                out += mockVal;
+                            } else {
+                                out += QStringLiteral("<dry-secret:%1>").arg(secretName);
+                            }
                             i = end + 1;
                             continue;
                         }
-                        if (auto val = SecretsStore::get(secretName)) {
-                            out += *val;
+                        const auto cached = m_secretCache.constFind(secretName);
+                        if (cached != m_secretCache.constEnd()) {
+                            out += cached.value();
                             i = end + 1;
                             continue;
+                        }
+                        if (!m_secretMissing.contains(secretName)) {
+                            if (auto val = SecretsStore::get(secretName)) {
+                                m_secretCache.insert(secretName, *val);
+                                rememberSecret(*val);
+                                out += *val;
+                                i = end + 1;
+                                continue;
+                            }
+                            m_secretMissing.insert(secretName);
                         }
                         out += text.mid(i, end + 1 - i);
                         i = end + 1;
@@ -528,9 +633,6 @@ QString ScriptEngine::expandVariables(const QString& input) const {
                         i = end + 1;
                         continue;
                     }
-                    out += text.mid(i, end + 1 - i);
-                    i = end + 1;
-                    continue;
                 }
             }
             out += ch;
@@ -676,7 +778,7 @@ QRect ScriptEngine::resolveCaptureBounds(const Action& act, QString* errorOut) c
 bool ScriptEngine::tryCatchFailure(const QString& errText) {
     if (m_tryStack.isEmpty()) return false;
     releaseInputs();
-    m_lastError = errText;
+    m_lastError = redactSecrets(errText);
     const TryFrame tf = m_tryStack.takeLast();
     if (m_loopStack.size() > tf.loopDepth) {
         m_loopStack.resize(tf.loopDepth);
@@ -737,6 +839,7 @@ bool ScriptEngine::buildJumpMaps(QString* errorOut) {
     m_parentLoop.fill(-1, n);
     for (int i = 0; i < n; ++i) {
         const Action& act = m_script.actions.at(i);
+        m_parentLoop[i] = forStack.isEmpty() ? -1 : forStack.last().index;
         const int switchIndex = switches.isEmpty() ? -1 : switches.last().index;
         const int inner = std::max({switchIndex,
                                     ifStack.isEmpty() ? -1 : ifStack.last(),
@@ -750,7 +853,6 @@ bool ScriptEngine::buildJumpMaps(QString* errorOut) {
             if (errorOut) *errorOut = QStringLiteral("Expected CASE or DEFAULT at step %1").arg(i + 1);
             return false;
         }
-        m_parentLoop[i] = forStack.isEmpty() ? -1 : forStack.last().index;
         if (act.type == ActionType::ContinueLoop || act.type == ActionType::ExitLoop) {
             if (forStack.isEmpty()) {
                 if (errorOut) *errorOut = QStringLiteral("Loop action outside FOR/WHILE at step %1").arg(i + 1);
@@ -943,6 +1045,7 @@ void ScriptEngine::prepare(const Script& script, const PlayOptions& options, boo
     QScopedValueRollback guard(m_busy, true);
     releaseInputs();
     if (!m_preserveStateOnPrepare) {
+        clearSecrets();
         m_mockFiles.clear();
         m_mockClipboard.clear();
         m_data.reset();
@@ -1279,19 +1382,20 @@ bool ScriptEngine::executeSearchPicture(const Action& act, bool clickIfFound, bo
         sampleEpoch = owner->m_pauseEpoch;
         QImage previous;
         if (query.onlyMoving) {
-            previous = m_platform.screen->capture(bounds);
+            previous = m_platform.screen->captureFrame(bounds).image;
             if (!waitInterval(interval)) {
                 restoreCursor();
                 return false;
             }
         }
-        const auto frame = m_platform.screen->capture(bounds);
-        if (frame.isNull()) {
+        const auto captured = m_platform.screen->captureFrame(bounds);
+        if (captured.image.isNull()) {
             restoreCursor();
             outDetail = QStringLiteral("Screen capture failed");
             return false;
         }
-        result = locateTarget(frame,bounds,image,marker,query,{},previous,keep);
+        const QRect effectiveBounds = captured.screenBounds.isEmpty() ? bounds : captured.screenBounds;
+        result = locateTarget(captured.image,effectiveBounds,image,marker,query,{},previous,keep);
         if (m_state == EngineState::Completed || m_stopRequested.load()) { restoreCursor(); return false; }
         if (!freshSample()) result = {};
         const bool goalMet = waitDisappear ? !result.match.found : result.match.found;
@@ -1333,8 +1437,9 @@ bool ScriptEngine::executeSearchPicture(const Action& act, bool clickIfFound, bo
             if (!freshSample()) return miss(QStringLiteral("Tracking interrupted by pause"));
             const auto area = query.trackingArea(match.center,image.size(),marker.size(),bounds);
             if (area.isEmpty()) return miss(QStringLiteral("Target left search area"));
-            const auto frame = m_platform.screen->capture(area);
-            auto fresh = locateTarget(frame,area,image,marker,query,match.center,{},[&]{return serviceEvents();});
+            const auto captured = m_platform.screen->captureFrame(area);
+            const QRect effectiveArea = captured.screenBounds.isEmpty() ? area : captured.screenBounds;
+            auto fresh = locateTarget(captured.image,effectiveArea,image,marker,query,match.center,{},[&]{return serviceEvents();});
             if (m_state == EngineState::Completed || m_stopRequested.load()) return false;
             if (!fresh.match.found) return miss(QStringLiteral("Target or neighbor condition lost during tracking"));
             match = fresh.match;
@@ -1403,13 +1508,17 @@ bool ScriptEngine::executeSearchPixelColor(const Action& act, QString& outDetail
     const qint64 started = activeTimeMs();
     auto elapsed = [&] { return activeTimeMs() - started; };
     std::optional<QPoint> found;
-    double dpr = 1.0;
+    QRect matchedBounds = captureRect;
+    double scaleX = 1.0;
+    double scaleY = 1.0;
     do {
         if (!serviceEvents()) return false;
-        const QImage img = m_platform.screen->capture(captureRect);
-        if (!img.isNull()) {
-            dpr = std::max(1.0, double(img.width()) / std::max(1, captureRect.width()));
-            found = VisionEngine::findPixelColor(img, target, tol);
+        const auto captured = m_platform.screen->captureFrame(captureRect);
+        if (!captured.image.isNull()) {
+            matchedBounds = captured.screenBounds.isEmpty() ? captureRect : captured.screenBounds;
+            scaleX = std::max(1e-6, captured.scaleX);
+            scaleY = std::max(1e-6, captured.scaleY);
+            found = VisionEngine::findPixelColor(captured.image, target, tol);
             if (found) break;
         }
         if (timeoutMs == 0 || elapsed() >= timeoutMs || m_platform.isDryRun) break;
@@ -1419,8 +1528,8 @@ bool ScriptEngine::executeSearchPixelColor(const Action& act, QString& outDetail
     } while (elapsed() < timeoutMs);
 
     if (found) {
-        const int lx = captureRect.x() + int(std::lround(found->x() / dpr));
-        const int ly = captureRect.y() + int(std::lround(found->y() / dpr));
+        const int lx = matchedBounds.x() + int(std::lround(found->x() / scaleX));
+        const int ly = matchedBounds.y() + int(std::lround(found->y() / scaleY));
         if (!varX.isEmpty()) m_vars.insert(varX, QString::number(lx));
         if (!varY.isEmpty()) m_vars.insert(varY, QString::number(ly));
         if (!varX.isEmpty() || !varY.isEmpty()) emit variablesChanged(m_vars);
@@ -1498,8 +1607,10 @@ bool ScriptEngine::executeOcrAction(const Action& act, bool& outCondResult, QStr
     QString boundsErr;
     QRect bounds;
 
-    auto recognizeOnce = [&](const QRect& capBounds, OcrResult& outOcr, double& outDpr) -> bool {
-        outDpr = 1.0;
+    auto recognizeOnce = [&](const QRect& capBounds, OcrResult& outOcr, double& outScaleX, double& outScaleY, QRect& outEffectiveBounds) -> bool {
+        outScaleX = 1.0;
+        outScaleY = 1.0;
+        outEffectiveBounds = capBounds;
         if (m_platform.isDryRun) {
             outOcr.ok = true;
             outOcr.words.clear();
@@ -1518,13 +1629,16 @@ bool ScriptEngine::executeOcrAction(const Action& act, bool& outCondResult, QStr
             }
             return true;
         }
-        const QImage frame = m_platform.screen->capture(capBounds);
-        if (frame.isNull()) {
+        const auto captured = m_platform.screen->captureFrame(capBounds);
+        if (captured.image.isNull()) {
             outDetail = QStringLiteral("Screen capture failed for OCR");
             return false;
         }
-        outDpr = std::max(1.0, double(frame.width()) / std::max(1, capBounds.width()));
-        outOcr = OcrEngine::recognizeImage(frame, language);
+        outEffectiveBounds = captured.screenBounds.isEmpty() ? capBounds : captured.screenBounds;
+        outScaleX = std::max(1e-6, captured.scaleX);
+        outScaleY = std::max(1e-6, captured.scaleY);
+        outOcr = OcrEngine::recognizeImage(captured.image, language, [this] { return serviceEvents(); });
+        if (m_stopRequested.load() || m_state == EngineState::Completed) return false;
         if (!outOcr.ok) {
             outDetail = outOcr.error.isEmpty() ? QStringLiteral("OCR failed") : outOcr.error;
             return false;
@@ -1541,10 +1655,12 @@ bool ScriptEngine::executeOcrAction(const Action& act, bool& outCondResult, QStr
         const QString var = p.value(QStringLiteral("var"), QStringLiteral("ocrText")).toString().trimmed();
         if (var.isEmpty()) { outDetail = QStringLiteral("Output variable required"); return false; }
         OcrResult ocr;
-        double dpr = 1.0;
-        if (!recognizeOnce(bounds, ocr, dpr)) return false;
+        double scaleX = 1.0;
+        double scaleY = 1.0;
+        QRect effectiveBounds;
+        if (!recognizeOnce(bounds, ocr, scaleX, scaleY, effectiveBounds)) return false;
         setVariable(var, ocr.fullText);
-        emit visualHighlight(bounds, QStringLiteral("OCR"));
+        emit visualHighlight(effectiveBounds, QStringLiteral("OCR"));
         outDetail = QStringLiteral("OCR read %1 chars").arg(ocr.fullText.size());
         return true;
     }
@@ -1565,8 +1681,10 @@ bool ScriptEngine::executeOcrAction(const Action& act, bool& outCondResult, QStr
             return false;
         }
         OcrResult ocr;
-        double dpr = 1.0;
-        if (!recognizeOnce(bounds, ocr, dpr)) return false;
+        double scaleX = 1.0;
+        double scaleY = 1.0;
+        QRect effectiveBounds;
+        if (!recognizeOnce(bounds, ocr, scaleX, scaleY, effectiveBounds)) return false;
         const QString var = p.value(QStringLiteral("var")).toString().trimmed();
         if (!var.isEmpty()) setVariable(var, ocr.fullText);
         bool matched = false;
@@ -1577,7 +1695,7 @@ bool ScriptEngine::executeOcrAction(const Action& act, bool& outCondResult, QStr
             return false;
         }
         outCondResult = matched;
-        if (matched) emit visualHighlight(bounds, QStringLiteral("OCR: ") + search);
+        if (matched) emit visualHighlight(effectiveBounds, QStringLiteral("OCR: ") + search);
         outDetail = matched ? QStringLiteral("OCR text matched") : QStringLiteral("OCR text not found");
         return true;
     }
@@ -1622,7 +1740,9 @@ bool ScriptEngine::executeOcrAction(const Action& act, bool& outCondResult, QStr
     };
 
     QRect matchedImgRect;
-    double matchedDpr = 1.0;
+    QRect matchedBounds;
+    double matchedScaleX = 1.0;
+    double matchedScaleY = 1.0;
     bool found = false;
     do {
         if (!serviceEvents()) return false;
@@ -1641,7 +1761,7 @@ bool ScriptEngine::executeOcrAction(const Action& act, bool& outCondResult, QStr
             continue;
         }
         OcrResult ocr;
-        if (!recognizeOnce(bounds, ocr, matchedDpr)) return false;
+        if (!recognizeOnce(bounds, ocr, matchedScaleX, matchedScaleY, matchedBounds)) return false;
         if (findWordsRect(ocr, matchedImgRect)) {
             found = true;
             break;
@@ -1657,10 +1777,10 @@ bool ScriptEngine::executeOcrAction(const Action& act, bool& outCondResult, QStr
 
     const QRect full = m_platform.screen->virtualScreenGeometry();
     const QRect screenRect(
-        bounds.x() + int(std::lround(matchedImgRect.x() / matchedDpr)),
-        bounds.y() + int(std::lround(matchedImgRect.y() / matchedDpr)),
-        std::max(1, int(std::lround(matchedImgRect.width() / matchedDpr))),
-        std::max(1, int(std::lround(matchedImgRect.height() / matchedDpr))));
+        matchedBounds.x() + int(std::lround(matchedImgRect.x() / matchedScaleX)),
+        matchedBounds.y() + int(std::lround(matchedImgRect.y() / matchedScaleY)),
+        std::max(1, int(std::lround(matchedImgRect.width() / matchedScaleX))),
+        std::max(1, int(std::lround(matchedImgRect.height() / matchedScaleY))));
     const int ox = p.value(QStringLiteral("offsetX"), 0).toInt();
     const int oy = p.value(QStringLiteral("offsetY"), 0).toInt();
     QPoint clickPt = screenRect.center() + QPoint(ox, oy);
@@ -1722,11 +1842,14 @@ bool ScriptEngine::executeUiAutomationAction(const Action& act, QString& outDeta
     const qint64 started = activeTimeMs();
     auto expired = [&] { return timeoutMs > 0 && activeTimeMs() - started >= timeoutMs; };
 
+    const auto pump = [this] { return serviceEvents(); };
+
     if (act.type == ActionType::WaitUiElement) {
         const bool disappear = p.value(QStringLiteral("disappear")).toBool();
         do {
             if (!serviceEvents()) return false;
-            const UiElementInfo info = UiAutomation::findElement(winTitle, name, autoId, ctrlType);
+            const UiElementInfo info = UiAutomation::findElement(winTitle, name, autoId, ctrlType, nullptr, pump);
+            if (m_stopRequested.load() || m_state == EngineState::Completed) return false;
             if (info.valid != disappear) {
                 if (info.valid && !info.bounds.isEmpty()) {
                     emit visualHighlight(info.bounds, QStringLiteral("UI: ") + (!info.name.isEmpty() ? info.name : autoId));
@@ -1749,12 +1872,14 @@ bool ScriptEngine::executeUiAutomationAction(const Action& act, QString& outDeta
         QRect bounds;
         do {
             if (!serviceEvents()) return false;
-            if (UiAutomation::getElementText(winTitle, name, autoId, ctrlType, text, &bounds, &err)) {
+            if (UiAutomation::getElementText(winTitle, name, autoId, ctrlType, text, &bounds, &err, pump)) {
+                if (m_stopRequested.load() || m_state == EngineState::Completed) return false;
                 setVariable(var, text);
                 if (!bounds.isEmpty()) emit visualHighlight(bounds, QStringLiteral("UI: ") + (!name.isEmpty() ? name : autoId));
                 outDetail = QStringLiteral("UI text (%1 chars)").arg(text.size());
                 return true;
             }
+            if (m_stopRequested.load() || m_state == EngineState::Completed) return false;
             if ((!timeoutMs && !waitForever) || expired()) break;
             if (!waitInterval(100)) return false;
         } while (!expired());
@@ -1771,12 +1896,13 @@ bool ScriptEngine::executeUiAutomationAction(const Action& act, QString& outDeta
         QRect bounds;
         bool found = false;
         if (useMouseClick) {
-            const UiElementInfo info = UiAutomation::findElement(winTitle, name, autoId, ctrlType, &err);
+            const UiElementInfo info = UiAutomation::findElement(winTitle, name, autoId, ctrlType, &err, pump);
             found = info.valid;
             bounds = info.bounds;
         } else {
-            found = UiAutomation::invokeElement(winTitle, name, autoId, ctrlType, &invokedByPattern, &bounds, &err);
+            found = UiAutomation::invokeElement(winTitle, name, autoId, ctrlType, &invokedByPattern, &bounds, &err, pump);
         }
+        if (m_stopRequested.load() || m_state == EngineState::Completed) return false;
         if (found) {
             if (!bounds.isEmpty()) emit visualHighlight(bounds, QStringLiteral("UI: ") + (!name.isEmpty() ? name : autoId));
             if (!invokedByPattern) {
@@ -1923,11 +2049,14 @@ bool ScriptEngine::executeHttpRequest(const Action& act, QString& outDetail) {
         outDetail = QStringLiteral("HTTP %1 error (status %2)").arg(method).arg(httpStatus);
         return false;
     }
-    if (netErr != QNetworkReply::NoError && !(httpStatus > 0 && ignoreStatus)) {
+    const bool isHttpStatusError =
+        (netErr >= QNetworkReply::ContentAccessDenied && netErr <= QNetworkReply::UnknownContentError) ||
+        (netErr >= QNetworkReply::InternalServerError && netErr <= QNetworkReply::UnknownServerError);
+    if (netErr != QNetworkReply::NoError && !(ignoreStatus && httpStatus >= 400 && isHttpStatusError)) {
         const bool urlHasSecret = p.value(QStringLiteral("url")).toString().contains(QStringLiteral("${SECRET:"));
         outDetail = urlHasSecret
             ? QStringLiteral("HTTP %1 failed (network error %2)").arg(method).arg(int(netErr))
-            : QStringLiteral("HTTP %1 failed: %2").arg(method, netErrStr);
+            : redactSecrets(QStringLiteral("HTTP %1 failed: %2").arg(method, netErrStr));
         return false;
     }
     return true;
@@ -1942,10 +2071,65 @@ bool ScriptEngine::executeSendNotification(const Action& act, QString& outDetail
     const QString token = expandVariables(p.value(QStringLiteral("token")).toString()).trimmed();
 
     if (channel == QLatin1String("system")) {
-        emit notificationRequested(title.isEmpty() ? QStringLiteral("OpenAMK") : title, text);
-        outDetail = QStringLiteral("System notification: %1").arg(title);
+        const QString effectiveTitle = title.isEmpty() ? QStringLiteral("OpenAMK") : title;
+        if (m_platform.isDryRun) {
+            emitLog(QStringLiteral("[DRY RUN] System notification suppressed: %1 — %2").arg(effectiveTitle, text));
+            outDetail = QStringLiteral("[dry] System notification: %1").arg(effectiveTitle);
+            return true;
+        }
+        emit notificationRequested(effectiveTitle, text);
+        outDetail = QStringLiteral("System notification: %1").arg(effectiveTitle);
         return true;
     }
+    auto sendBoundedPost = [&](const QUrl& postUrl, const QByteArray& body, const QByteArray& authHeader,
+                               int& outStatus, QNetworkReply::NetworkError& outErr, bool& outTooLarge, bool& outTimedOut) -> bool {
+        outStatus = 0;
+        outErr = QNetworkReply::NoError;
+        outTooLarge = false;
+        outTimedOut = false;
+        static constexpr int kNotifyTimeoutMs = 15000;
+        static constexpr qint64 kMaxNotifyBytes = 1LL * 1024 * 1024;
+        QNetworkAccessManager nam;
+        QNetworkRequest req(postUrl);
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(kNotifyTimeoutMs);
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("OpenAMK/" OPENAMK_VERSION));
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        if (!authHeader.isEmpty()) req.setRawHeader("Authorization", authHeader);
+        QNetworkReply* reply = nam.post(req, body);
+        qint64 bytesRead = 0;
+        bool interrupted = false;
+        QElapsedTimer wallClock;
+        wallClock.start();
+        const auto drain = [&] {
+            if (outTooLarge) return;
+            const QByteArray chunk = reply->readAll();
+            if (chunk.isEmpty()) return;
+            bytesRead += chunk.size();
+            if (bytesRead > kMaxNotifyBytes) outTooLarge = true;
+        };
+        QObject::connect(reply, &QNetworkReply::readyRead, reply, [&] {
+            drain();
+            if (outTooLarge) reply->abort();
+        });
+        while (!reply->isFinished() && !outTooLarge) {
+            drain();
+            if (outTooLarge) break;
+            if (wallClock.elapsed() >= kNotifyTimeoutMs) {
+                outTimedOut = true;
+                reply->abort();
+                break;
+            }
+            if (!waitInterval(25)) { interrupted = true; break; }
+        }
+        QObject::disconnect(reply, &QNetworkReply::readyRead, nullptr, nullptr);
+        outStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        outErr = reply->error();
+        if (!outTooLarge && !outTimedOut) drain();
+        if (!reply->isFinished()) reply->abort();
+        reply->deleteLater();
+        return !(interrupted || m_stopRequested.load() || playbackExpired());
+    };
     if (channel == QLatin1String("telegram")) {
         if (token.isEmpty() || target.isEmpty()) {
             outDetail = QStringLiteral("Telegram requires Bot Token and Chat ID");
@@ -1959,20 +2143,15 @@ bool ScriptEngine::executeSendNotification(const Action& act, QString& outDetail
         QJsonObject payload;
         payload.insert(QStringLiteral("chat_id"), target);
         payload.insert(QStringLiteral("text"), title.isEmpty() ? text : (title + QStringLiteral("\n") + text));
-        QNetworkAccessManager nam;
-        QNetworkRequest req(url);
-        req.setTransferTimeout(15000);
-        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-        QNetworkReply* reply = nam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-        bool interrupted = false;
-        while (!reply->isFinished()) {
-            if (!waitInterval(25)) { interrupted = true; break; }
+        int status = 0;
+        QNetworkReply::NetworkError err = QNetworkReply::NoError;
+        bool tooLarge = false;
+        bool timedOut = false;
+        if (!sendBoundedPost(url, QJsonDocument(payload).toJson(QJsonDocument::Compact), {}, status, err, tooLarge, timedOut)) {
+            return false;
         }
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const auto err = reply->error();
-        if (!reply->isFinished()) reply->abort();
-        reply->deleteLater();
-        if (interrupted || m_stopRequested.load() || playbackExpired()) return false;
+        if (tooLarge) { outDetail = QStringLiteral("Telegram response exceeded 1 MiB limit"); return false; }
+        if (timedOut) { outDetail = QStringLiteral("Telegram API timed out"); return false; }
         if (err != QNetworkReply::NoError || status >= 400) {
             outDetail = QStringLiteral("Telegram API failed (status %1)").arg(status);
             return false;
@@ -1999,23 +2178,19 @@ bool ScriptEngine::executeSendNotification(const Action& act, QString& outDetail
         payload.insert(QStringLiteral("text"), combined);
         payload.insert(QStringLiteral("title"), title);
         payload.insert(QStringLiteral("message"), text);
-        QNetworkAccessManager nam;
-        QNetworkRequest req(url);
-        req.setTransferTimeout(15000);
-        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        QByteArray authHeader;
         if (!token.isEmpty()) {
-            req.setRawHeader("Authorization", token.contains(QLatin1Char(' ')) ? token.toUtf8() : (QByteArray("Bearer ") + token.toUtf8()));
+            authHeader = token.contains(QLatin1Char(' ')) ? token.toUtf8() : (QByteArray("Bearer ") + token.toUtf8());
         }
-        QNetworkReply* reply = nam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-        bool interrupted = false;
-        while (!reply->isFinished()) {
-            if (!waitInterval(25)) { interrupted = true; break; }
+        int status = 0;
+        QNetworkReply::NetworkError err = QNetworkReply::NoError;
+        bool tooLarge = false;
+        bool timedOut = false;
+        if (!sendBoundedPost(url, QJsonDocument(payload).toJson(QJsonDocument::Compact), authHeader, status, err, tooLarge, timedOut)) {
+            return false;
         }
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const auto err = reply->error();
-        if (!reply->isFinished()) reply->abort();
-        reply->deleteLater();
-        if (interrupted || m_stopRequested.load() || playbackExpired()) return false;
+        if (tooLarge) { outDetail = QStringLiteral("Webhook response exceeded 1 MiB limit"); return false; }
+        if (timedOut) { outDetail = QStringLiteral("Webhook timed out"); return false; }
         if (err != QNetworkReply::NoError || status >= 400) {
             outDetail = QStringLiteral("Webhook failed (status %1)").arg(status);
             return false;
@@ -2061,8 +2236,7 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
         ((act.type <= ActionType::PasteText && act.type != ActionType::MouseClick &&
           act.type != ActionType::MouseDoubleClick && act.type != ActionType::KeyPress &&
           act.type != ActionType::TypeText && act.type != ActionType::PasteText) ||
-         act.type == ActionType::PlayRecord || act.type == ActionType::SearchPicture ||
-         act.type == ActionType::IfPictureExists || act.type == ActionType::ClickText ||
+         act.type == ActionType::PlayRecord || act.type == ActionType::ClickText ||
          act.type == ActionType::MouseMoveSmooth ||
          (act.type == ActionType::SearchPixelColor && act.params.value("clickOnFound").toBool()))) {
         outDetail = QStringLiteral("This input action does not support background mode");
@@ -2187,12 +2361,12 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
             const bool down=act.type==ActionType::KeyDown;
             const auto name=sp("key","Shift");
             const auto token=name.trimmed().toUpper();
-            if(m_scanKeys.contains(token) || (act.params.value("scanCode").toBool() && !m_heldKeys.contains(name))){
+            if(m_scanKeys.contains(token) || (act.params.value("scanCode").toBool() && !m_heldKeys.contains(token))){
                 if(!m_platform.input || !m_platform.input->scanKey(token,down))return false;
                 if(down)m_scanKeys.insert(token);else m_scanKeys.remove(token);
                 return true;
             }
-            return key(name,down);
+            return key(token,down);
         }
         case ActionType::TypeText:
         case ActionType::PasteText: {
@@ -2533,8 +2707,14 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                 return false;
             }
             m_loopStack.resize(depth);
-            while (!m_tryStack.isEmpty() && (dest < m_tryStack.last().tryIndex || dest > m_tryStack.last().endIndex)) {
-                m_tryStack.removeLast();
+            while (!m_tryStack.isEmpty()) {
+                const TryFrame& tf = m_tryStack.last();
+                const int bodyEnd = (tf.catchIndex >= 0) ? tf.catchIndex : tf.endIndex;
+                if (dest <= tf.tryIndex || dest >= bodyEnd) {
+                    m_tryStack.removeLast();
+                } else {
+                    break;
+                }
             }
             nextPcOverride = dest;
             return true;
@@ -3117,12 +3297,13 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
             if (arrName.isEmpty() || var.isEmpty()) return false;
             bool idxOk = false;
             const int idx = sp("index", QStringLiteral("0")).toInt(&idxOk);
-            const QStringList& list = m_arrays[arrName];
-            if (!idxOk || idx < 0 || idx >= list.size()) {
-                outDetail = QStringLiteral("Array '%1' index %2 out of bounds (size %3)").arg(arrName).arg(idx).arg(list.size());
+            const auto arrIt = m_arrays.constFind(arrName);
+            const int arrSize = (arrIt == m_arrays.constEnd()) ? 0 : int(arrIt->size());
+            if (!idxOk || idx < 0 || idx >= arrSize) {
+                outDetail = QStringLiteral("Array '%1' index %2 out of bounds (size %3)").arg(arrName).arg(idx).arg(arrSize);
                 return false;
             }
-            setVariable(var, list.at(idx));
+            setVariable(var, arrIt->at(idx));
             return true;
         }
         case ActionType::ArraySet: {
@@ -3382,6 +3563,9 @@ bool ScriptEngine::runSubscript(const QString& rawPath, const QString& argument,
         sub.m_arrays = m_arrays;
         sub.m_mockFiles = m_mockFiles;
         sub.m_mockClipboard = m_mockClipboard;
+        sub.m_secretCache = m_secretCache;
+        sub.m_secretMissing = m_secretMissing;
+        sub.m_secretValues = m_secretValues;
         sub.m_formHandler = m_formHandler;
         sub.m_inputHandler = m_inputHandler;
         sub.m_data = m_data;
@@ -3399,6 +3583,14 @@ bool ScriptEngine::runSubscript(const QString& rawPath, const QString& argument,
         connect(subPtr.get(), &ScriptEngine::beepRequested, this, &ScriptEngine::beepRequested);
         connect(subPtr.get(), &ScriptEngine::visualHighlight, this, &ScriptEngine::visualHighlight);
         connect(subPtr.get(), &ScriptEngine::notificationRequested, this, &ScriptEngine::notificationRequested);
+        connect(subPtr.get(), &ScriptEngine::variablesChanged, this, [this](const QMap<QString, QString>& vars) {
+            m_vars = vars;
+            emit variablesChanged(m_vars);
+        });
+        connect(subPtr.get(), &ScriptEngine::breakpointHit, this, [this](int) {
+            setPaused(true);
+            emit breakpointHit(m_subCallPc);
+        });
         subPtr->prepare(subScript, subOpts, true);
         if (subPtr->state() == EngineState::Error) {
             outDetail = QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subPtr->lastError());
@@ -3424,6 +3616,7 @@ bool ScriptEngine::runSubscript(const QString& rawPath, const QString& argument,
     m_arrays = sub.m_arrays;
     m_mockFiles = sub.m_mockFiles;
     m_mockClipboard = sub.m_mockClipboard;
+    mergeSecretsFrom(sub);
     m_data = sub.m_data;
     m_lastBmpRegion = sub.m_lastBmpRegion;
     emit variablesChanged(m_vars);
@@ -3446,6 +3639,7 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
         if (m_subEngine) m_subEngine->stop();
         m_subEngine.reset();
         setState(EngineState::Stopped);
+        clearSecrets();
         return false;
     }
     if (manual) {
@@ -3477,6 +3671,7 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
         m_arrays = m_subEngine->m_arrays;
         m_mockFiles = m_subEngine->m_mockFiles;
         m_mockClipboard = m_subEngine->m_mockClipboard;
+        mergeSecretsFrom(*m_subEngine);
         m_data = m_subEngine->m_data;
         m_lastBmpRegion = m_subEngine->m_lastBmpRegion;
         emit variablesChanged(m_vars);
@@ -3497,10 +3692,11 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
             if (subState == EngineState::Stopped && m_state != EngineState::Stopped && m_state != EngineState::Completed) {
                 setState(EngineState::Stopped);
             }
+            if (m_stopRequested.load() || m_state == EngineState::Stopped) clearSecrets();
             return false;
         }
         if (!subOk) {
-            const QString errMsg = QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subErr);
+            const QString errMsg = redactSecrets(QStringLiteral("Sub-script '%1' failed: %2").arg(subName, subErr));
             if (tryCatchFailure(errMsg)) {
                 return advance(m_pc);
             }
@@ -3512,6 +3708,13 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
             }
         } else if (!retVar.isEmpty()) {
             setVariable(retVar, subRet);
+        }
+        if (callPc >= 0 && callPc < m_script.actions.size()) {
+            const int callDelay = m_script.actions.at(callPc).delayMs;
+            if (callDelay > 0 && !waitScaled(callDelay)) {
+                if (m_stopRequested.load()) clearSecrets();
+                return false;
+            }
         }
         // Finish the CallScript through the same advance path as a normal
         // step so a branch ending in a stepped sub-script cannot fall through.
@@ -3550,11 +3753,14 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
     emit stepStarted(curIdx, desc);
     emitLog(QStringLiteral("[#%1] %2").arg(curIdx + 1).arg(desc));
 
-    if (!serviceEvents()) return false;
+    if (!serviceEvents()) {
+        if (m_stopRequested.load()) clearSecrets();
+        return false;
+    }
     QString detail;
     int nextPcOverride = -1;
     m_skipStepDelay = false;
-    const int maxRetries = std::clamp(act.retryCount, 0, 100);
+    const int maxRetries = isStructuralControlFlowAction(act.type) ? 0 : std::clamp(act.retryCount, 0, 100);
     int attempt = 0;
     bool ok = false;
     while (true) {
@@ -3563,6 +3769,7 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
         m_skipStepDelay = false;
         ok = executeAction(act, detail, nextPcOverride);
         if (ok || attempt >= maxRetries || m_stopRequested.load() || m_state == EngineState::Completed) break;
+        releaseInputs();
         ++attempt;
         emitLog(QStringLiteral("   [RETRY %1/%2] %3").arg(attempt).arg(maxRetries).arg(detail));
         if (act.retryDelayMs > 0 && !waitScaled(act.retryDelayMs)) {
@@ -3571,13 +3778,17 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
         }
     }
     ++m_stepsExecuted;
+    detail = redactSecrets(detail);
     emit stepFinished(curIdx, ok, detail);
 
     if (!detail.isEmpty()) {
         emitLog(QStringLiteral("   -> %1").arg(detail));
     }
 
-    if (m_stopRequested.load() || m_state == EngineState::Completed) return false;
+    if (m_stopRequested.load() || m_state == EngineState::Completed) {
+        if (m_stopRequested.load()) clearSecrets();
+        return false;
+    }
     if (!ok) {
         releaseInputs();
         const QString errMsg = detail.isEmpty() ? QStringLiteral("Action failed at step %1").arg(curIdx + 1) : detail;
@@ -3588,7 +3799,9 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
         // A failed IF is not a successful match. Never run its body simply
         // because "continue on error" was selected.
         if (m_ifToEndIf.contains(curIdx)) nextPcOverride = m_ifToEndIf.value(curIdx) + 1;
-        const bool stopOnMiss = act.type == ActionType::SearchPicture &&
+        const bool stopOnMiss = (act.type == ActionType::SearchPicture ||
+                                 act.type == ActionType::SearchPixelColor ||
+                                 act.type == ActionType::ClickText) &&
                                 act.params.value("onNotFound").toString() == "stop";
         if (m_options.stopOnError || stopOnMiss) {
             setState(EngineState::Error);
@@ -3597,7 +3810,10 @@ bool ScriptEngine::stepOnce(bool manual, bool stepInto) {
         }
     }
 
-    if (!m_skipStepDelay && act.delayMs > 0 && act.type != ActionType::Delay && !waitScaled(act.delayMs)) return false;
+    if (!m_skipStepDelay && act.delayMs > 0 && act.type != ActionType::Delay && !waitScaled(act.delayMs)) {
+        if (m_stopRequested.load()) clearSecrets();
+        return false;
+    }
     // Start measuring the body only after the header's one-off post-step delay.
     if (act.type == ActionType::ForLoop && !m_loopStack.isEmpty() &&
         m_loopStack.last().startIndex == curIdx && m_loopStack.last().durationMs)

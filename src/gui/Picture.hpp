@@ -3,7 +3,10 @@
 #include "core/Platform.hpp"
 #include <QImage>
 #include <QWidget>
+#include <functional>
 #include <memory>
+
+class QCloseEvent;
 
 namespace openamk {
 
@@ -13,6 +16,7 @@ bool captureScreenTemplate(QWidget* parent, PlatformBackend& platform, QImage& o
 void measureScreenDistance(QWidget* parent, PlatformBackend& platform);
 void showSmartClickHelp(QWidget* parent);
 QRect physicalToLogicalRect(const QRect& physicalRect);
+QRect toWindowRelativeRoi(const QRect& screenRegion, const QRect& windowGeometry);
 
 class PictureEditor : public QWidget {
 public:
@@ -21,6 +25,11 @@ public:
 
     void startSnip();
     bool commit(Action& action, Script& script);
+    bool isBusy() const;
+    std::function<void(bool)> onBusyChanged;
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
 
 private:
     struct Impl;

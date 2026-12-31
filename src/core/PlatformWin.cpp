@@ -11,7 +11,15 @@
 #include <QTimer>
 #include <QScreen>
 #include <QThread>
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <iterator>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 
 namespace openamk {
@@ -64,7 +72,18 @@ WORD keyNameToVk(const QString& keyName) {
         {QStringLiteral("LSHIFT"), VK_LSHIFT},
         {QStringLiteral("RSHIFT"), VK_RSHIFT},
         {QStringLiteral("WIN"), VK_LWIN},
+        {QStringLiteral("LWIN"), VK_LWIN},
+        {QStringLiteral("RWIN"), VK_RWIN},
         {QStringLiteral("META"), VK_LWIN},
+        {QStringLiteral("LMETA"), VK_LWIN},
+        {QStringLiteral("RMETA"), VK_RWIN},
+        {QStringLiteral("SUPER"), VK_LWIN},
+        {QStringLiteral("LSUPER"), VK_LWIN},
+        {QStringLiteral("RSUPER"), VK_RWIN},
+        {QStringLiteral("CMD"), VK_LWIN},
+        {QStringLiteral("COMMAND"), VK_LWIN},
+        {QStringLiteral("LCMD"), VK_LWIN},
+        {QStringLiteral("RCMD"), VK_RWIN},
         {QStringLiteral("CAPSLOCK"), VK_CAPITAL},
         {QStringLiteral("NUMLOCK"), VK_NUMLOCK},
         {QStringLiteral("SCROLLLOCK"), VK_SCROLL},
@@ -87,6 +106,7 @@ WORD keyNameToVk(const QString& keyName) {
         {QStringLiteral("NUM+"), VK_ADD},
         {QStringLiteral("NUMPLUS"), VK_ADD},
         {QStringLiteral("NUM."), VK_DECIMAL},
+        {QStringLiteral("NUMENTER"), VK_RETURN},
     };
     if (map.contains(k)) return map.value(k);
 
@@ -118,36 +138,18 @@ bool isPureModifierToken(const QString& p) {
 bool parseShortcut(const QString& shortcut, UINT& outMods, UINT& outVk) {
     outMods = 0;
     outVk = 0;
-    QString s = shortcut.trimmed();
-    if (s.isEmpty()) return false;
-    s.replace(QStringLiteral("Num++"), QStringLiteral("NUMPLUS"), Qt::CaseInsensitive);
-    s.replace(QStringLiteral("Num+"), QStringLiteral("NUM"), Qt::CaseInsensitive);
-
     QStringList mods;
-    QString keyTok;
-    if (s == QStringLiteral("+")) {
-        keyTok = QStringLiteral("+");
-    } else if (s.endsWith(QStringLiteral("++"))) {
-        const QString prefix = s.left(s.size() - 2);
-        if (!prefix.isEmpty()) mods = prefix.split(QLatin1Char('+'), Qt::KeepEmptyParts);
-        keyTok = QStringLiteral("+");
-    } else {
-        QStringList parts = s.split(QLatin1Char('+'), Qt::KeepEmptyParts);
-        if (parts.isEmpty()) return false;
-        keyTok = parts.takeLast();
-        mods = std::move(parts);
-    }
+    QString keyUpper;
+    if (!normalizeHotkeyTokens(shortcut, mods, keyUpper)) return false;
 
-    for (const QString& rawMod : mods) {
-        const QString p = rawMod.trimmed().toUpper();
+    for (const QString& p : mods) {
         if (p == QStringLiteral("CTRL") || p == QStringLiteral("CONTROL")) outMods |= MOD_CONTROL;
         else if (p == QStringLiteral("ALT")) outMods |= MOD_ALT;
         else if (p == QStringLiteral("SHIFT")) outMods |= MOD_SHIFT;
         else if (p == QStringLiteral("WIN") || p == QStringLiteral("META")) outMods |= MOD_WIN;
         else return false;
     }
-    const QString keyUpper = keyTok.trimmed().toUpper();
-    if (keyUpper.isEmpty() || isPureModifierToken(keyUpper)) return false;
+    if (isPureModifierToken(keyUpper)) return false;
     outVk = keyNameToVk(keyUpper);
     return outVk != 0;
 }
@@ -237,13 +239,47 @@ public:
     }
 
     bool keyPress(const QString& keyName, bool alt = false, bool ctrl = false, bool shift = false) override {
-        if (ctrl)  keyDown(QStringLiteral("Ctrl"));
-        if (alt)   keyDown(QStringLiteral("Alt"));
-        if (shift) keyDown(QStringLiteral("Shift"));
-        const bool ok = keyDown(keyName) && (QThread::msleep(15), keyUp(keyName));
-        if (shift) keyUp(QStringLiteral("Shift"));
-        if (alt)   keyUp(QStringLiteral("Alt"));
-        if (ctrl)  keyUp(QStringLiteral("Ctrl"));
+        bool effAlt = alt;
+        bool effCtrl = ctrl;
+        bool effShift = shift;
+        WORD vk = 0;
+        const QString trimmed = keyName.trimmed();
+        if (trimmed.size() == 1) {
+            const wchar_t ch = trimmed.at(0).unicode();
+            if (!((ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9'))) {
+                const SHORT scan = VkKeyScanW(ch);
+                if (scan != -1 && LOBYTE(scan) != 0) {
+                    vk = static_cast<WORD>(LOBYTE(scan));
+                    const BYTE state = HIBYTE(scan);
+                    if (state != 0xFF) {
+                        if (state & 1) effShift = true;
+                        if (state & 2) effCtrl = true;
+                        if (state & 4) effAlt = true;
+                    }
+                }
+            }
+        }
+        if (vk == 0) vk = keyNameToVk(keyName);
+        if (vk == 0) return false;
+
+        auto sendVk = [](WORD code, bool up) -> bool {
+            const UINT sc = MapVirtualKeyW(code, MAPVK_VK_TO_VSC_EX);
+            INPUT inp{};
+            inp.type = INPUT_KEYBOARD;
+            inp.ki.wVk = code;
+            inp.ki.wScan = static_cast<WORD>(sc & 0xFF);
+            if (up) inp.ki.dwFlags |= KEYEVENTF_KEYUP;
+            if ((sc >> 8) == 0xE0 || (sc >> 8) == 0xE1) inp.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+            return SendInput(1, &inp, sizeof(INPUT)) == 1;
+        };
+
+        if (effCtrl)  keyDown(QStringLiteral("Ctrl"));
+        if (effAlt)   keyDown(QStringLiteral("Alt"));
+        if (effShift) keyDown(QStringLiteral("Shift"));
+        const bool ok = sendVk(vk, false) && (QThread::msleep(15), sendVk(vk, true));
+        if (effShift) keyUp(QStringLiteral("Shift"));
+        if (effAlt)   keyUp(QStringLiteral("Alt"));
+        if (effCtrl)  keyUp(QStringLiteral("Ctrl"));
         return ok;
     }
 
@@ -274,7 +310,14 @@ public:
             inputs.append(down);
             inputs.append(up);
         }
-        return SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) == static_cast<UINT>(inputs.size());
+        constexpr qsizetype kBatchSize = 256;
+        for (qsizetype offset = 0; offset < inputs.size(); offset += kBatchSize) {
+            const UINT count = static_cast<UINT>(std::min<qsizetype>(kBatchSize, inputs.size() - offset));
+            if (SendInput(count, inputs.data() + offset, sizeof(INPUT)) != count) {
+                return false;
+            }
+        }
+        return true;
     }
 
     QPoint cursorPos() const override {
@@ -481,6 +524,22 @@ public:
             info.title = QString::fromWCharArray(buf.c_str());
             info.geometry = QRect(r.left, r.top, r.right - r.left, r.bottom - r.top);
             info.visible = true;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid != 0) {
+                HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                if (proc) {
+                    wchar_t pathBuf[MAX_PATH * 2]{};
+                    DWORD pathLen = static_cast<DWORD>(std::size(pathBuf));
+                    if (QueryFullProcessImageNameW(proc, 0, pathBuf, &pathLen) && pathLen > 0) {
+                        const QString fullPath = QString::fromWCharArray(pathBuf, static_cast<qsizetype>(pathLen));
+                        const qsizetype slash = std::max(fullPath.lastIndexOf(QLatin1Char('\\')),
+                                                         fullPath.lastIndexOf(QLatin1Char('/')));
+                        info.processName = (slash >= 0) ? fullPath.mid(slash + 1) : fullPath;
+                    }
+                    CloseHandle(proc);
+                }
+            }
             out->append(info);
             return TRUE;
         }, reinterpret_cast<LPARAM>(&list));
@@ -502,7 +561,25 @@ public:
         HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(handle));
         if (!hwnd || !IsWindow(hwnd)) return false;
         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-        return SetForegroundWindow(hwnd) != FALSE;
+        HWND fg = GetForegroundWindow();
+        if (fg == hwnd) return true;
+
+        const DWORD curTid = GetCurrentThreadId();
+        const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        const DWORD targetTid = GetWindowThreadProcessId(hwnd, nullptr);
+        bool attachedFg = false;
+        bool attachedTarget = false;
+        if (fgTid != 0 && fgTid != curTid) {
+            attachedFg = AttachThreadInput(curTid, fgTid, TRUE) != FALSE;
+        }
+        if (targetTid != 0 && targetTid != curTid && targetTid != fgTid) {
+            attachedTarget = AttachThreadInput(curTid, targetTid, TRUE) != FALSE;
+        }
+        BringWindowToTop(hwnd);
+        const BOOL ok = SetForegroundWindow(hwnd);
+        if (attachedTarget) AttachThreadInput(curTid, targetTid, FALSE);
+        if (attachedFg) AttachThreadInput(curTid, fgTid, FALSE);
+        return ok != FALSE || GetForegroundWindow() == hwnd;
     }
 
     bool closeWindow(uint64_t handle) override {
@@ -600,48 +677,66 @@ QString vkToKeyName(DWORD vk) {
 }
 
 // Mouse & keyboard events are observed only for the lifetime of an explicit user recording.
-class WinInputRecorder final : public IInputRecorder {
-    inline static WinInputRecorder* current = nullptr;
+// Low-level hooks run on a dedicated Win32 message-pump thread so GUI stalls never trigger
+// LowLevelHooksTimeout, and queued events are drained safely onto the Qt thread.
+class WinInputRecorder final : public QObject, public IInputRecorder {
+    inline static std::atomic<WinInputRecorder*> current{nullptr};
     RecordOptions options;
-    HHOOK mouseHook = nullptr;
-    HHOOK keyHook = nullptr;
     std::array<bool, 256> keyState{};
     EventCallback callback;
     QVector<RecordedEvent> events;
-    QElapsedTimer clock;
-    qint64 previous = 0;
+    QTimer drainTimer;
+
+    std::atomic<bool> active{false};
+    std::thread hookThread;
+    DWORD hookThreadId = 0;
+
+    std::mutex pendingMutex;
+    std::vector<RecordedEvent> pending;
+    qsizetype totalHookEvents = 0;
+    std::chrono::steady_clock::time_point startTime;
+    qint64 previousMs = 0;
 
     static LRESULT CALLBACK receiveMouse(int code, WPARAM msg, LPARAM data) {
-        if (code == HC_ACTION && current) {
-            const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
-            if (!(ms->flags & LLMHF_INJECTED)) current->handleMouse(msg, *ms);
+        if (code == HC_ACTION) {
+            WinInputRecorder* rec = current.load(std::memory_order_acquire);
+            if (rec && rec->active.load(std::memory_order_relaxed)) {
+                const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
+                if (ms && !(ms->flags & LLMHF_INJECTED)) rec->handleMouse(msg, *ms);
+            }
         }
         return CallNextHookEx(nullptr, code, msg, data);
     }
 
     static LRESULT CALLBACK receiveKey(int code, WPARAM msg, LPARAM data) {
-        if (code == HC_ACTION && current) {
-            const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
-            if (!(kb->flags & LLKHF_INJECTED)) current->handleKey(msg, *kb);
+        if (code == HC_ACTION) {
+            WinInputRecorder* rec = current.load(std::memory_order_acquire);
+            if (rec && rec->active.load(std::memory_order_relaxed)) {
+                const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+                if (kb && !(kb->flags & LLKHF_INJECTED)) rec->handleKey(msg, *kb);
+            }
         }
         return CallNextHookEx(nullptr, code, msg, data);
     }
 
-    void push(RecordedEvent& ev) {
-        const auto now = clock.elapsed();
-        ev.delayMs = now - previous;
-        previous = now;
-        events.append(ev);
-        if (callback) callback(ev);
+    void enqueueFromHook(RecordedEvent&& ev) {
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - startTime).count();
+        ev.delayMs = nowMs - previousMs;
+        previousMs = nowMs;
+        std::lock_guard<std::mutex> lock(pendingMutex);
+        if (totalHookEvents >= 500000) return;
+        pending.push_back(std::move(ev));
+        ++totalHookEvents;
     }
 
     void handleMouse(WPARAM msg, const MSLLHOOKSTRUCT& ms) {
-        if (events.size() >= 500000) return;
         RecordedEvent ev;
         ev.x = ms.pt.x;
         ev.y = ms.pt.y;
         if (msg == WM_MOUSEMOVE) {
             if (!options.recordMouseMove) return;
+            ev.type = RecordedEventType::MouseMove;
         } else {
             if (!options.recordMouseClick) return;
             switch (msg) {
@@ -657,11 +752,11 @@ class WinInputRecorder final : public IInputRecorder {
                 (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) ?
                     RecordedEventType::MouseDown : RecordedEventType::MouseUp;
         }
-        push(ev);
+        enqueueFromHook(std::move(ev));
     }
 
     void handleKey(WPARAM msg, const KBDLLHOOKSTRUCT& kb) {
-        if (!options.recordKeyboard || events.size() >= 500000) return;
+        if (!options.recordKeyboard) return;
         if (kb.vkCode == VK_ESCAPE || kb.vkCode >= 256) return;
         const bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
         const bool up = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
@@ -676,62 +771,158 @@ class WinInputRecorder final : public IInputRecorder {
         ev.type = down ? RecordedEventType::KeyDown : RecordedEventType::KeyUp;
         ev.keyCode = static_cast<int>(kb.vkCode);
         ev.keyName = name;
-        push(ev);
+        enqueueFromHook(std::move(ev));
+    }
+
+    void drainPending(bool invokeCallback) {
+        std::vector<RecordedEvent> batch;
+        {
+            std::lock_guard<std::mutex> lock(pendingMutex);
+            if (pending.empty()) return;
+            batch.swap(pending);
+        }
+        events.reserve(events.size() + static_cast<qsizetype>(batch.size()));
+        for (auto& ev : batch) {
+            events.append(ev);
+            if (invokeCallback && callback) callback(ev);
+        }
     }
 
 public:
+    WinInputRecorder() {
+        drainTimer.setInterval(16);
+        QObject::connect(&drainTimer, &QTimer::timeout, this, [this] { drainPending(true); });
+    }
     ~WinInputRecorder() override { stop(); }
+
     bool start(const RecordOptions& opts, EventCallback cb) override {
-        if (current) return false;
+        if (!opts.recordMouseMove && !opts.recordMouseClick && !opts.recordKeyboard) return false;
+        WinInputRecorder* expected = nullptr;
+        if (!current.compare_exchange_strong(expected, this, std::memory_order_acq_rel)) {
+            return false;
+        }
         options = opts;
         callback = std::move(cb);
+        events.clear();
         keyState.fill(false);
-        previous = 0;
-        clock.start();
-        HINSTANCE mod = GetModuleHandleW(nullptr);
-        if (opts.recordMouseMove || opts.recordMouseClick) {
-            mouseHook = SetWindowsHookExW(WH_MOUSE_LL, receiveMouse, mod, 0);
-            if (!mouseHook) { callback = {}; return false; }
+        {
+            std::lock_guard<std::mutex> lock(pendingMutex);
+            pending.clear();
+            pending.reserve(1024);
+            totalHookEvents = 0;
         }
-        if (opts.recordKeyboard) {
-            keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, receiveKey, mod, 0);
-            if (!keyHook) {
-                if (mouseHook) UnhookWindowsHookEx(mouseHook);
-                mouseHook = nullptr;
-                callback = {};
-                return false;
+        startTime = std::chrono::steady_clock::now();
+        previousMs = 0;
+        hookThreadId = 0;
+
+        std::mutex initMutex;
+        std::condition_variable initCv;
+        bool initDone = false;
+        bool initOk = false;
+
+        active.store(true, std::memory_order_release);
+        hookThread = std::thread([this, &initMutex, &initCv, &initDone, &initOk] {
+            MSG msg{};
+            // Force message queue creation before signaling thread ID.
+            PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+            HINSTANCE mod = GetModuleHandleW(nullptr);
+            HHOOK mHook = nullptr;
+            HHOOK kHook = nullptr;
+            bool ok = true;
+            if (options.recordMouseMove || options.recordMouseClick) {
+                mHook = SetWindowsHookExW(WH_MOUSE_LL, receiveMouse, mod, 0);
+                if (!mHook) ok = false;
             }
+            if (ok && options.recordKeyboard) {
+                kHook = SetWindowsHookExW(WH_KEYBOARD_LL, receiveKey, mod, 0);
+                if (!kHook) ok = false;
+            }
+            if (!ok) {
+                if (mHook) UnhookWindowsHookEx(mHook);
+                if (kHook) UnhookWindowsHookEx(kHook);
+            }
+            {
+                std::lock_guard<std::mutex> lock(initMutex);
+                hookThreadId = ok ? GetCurrentThreadId() : 0;
+                initOk = ok;
+                initDone = true;
+            }
+            initCv.notify_one();
+            if (!ok) return;
+
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (mHook) UnhookWindowsHookEx(mHook);
+            if (kHook) UnhookWindowsHookEx(kHook);
+        });
+
+        {
+            std::unique_lock<std::mutex> lock(initMutex);
+            initCv.wait(lock, [&] { return initDone; });
         }
-        if (!mouseHook && !keyHook) { callback = {}; return false; }
-        current = this;
+        if (!initOk) {
+            active.store(false, std::memory_order_release);
+            if (hookThread.joinable()) hookThread.join();
+            current.store(nullptr, std::memory_order_release);
+            callback = {};
+            return false;
+        }
+        if (QCoreApplication::instance()) drainTimer.start();
         return true;
     }
+
     QVector<RecordedEvent> stop() override {
-        if (current == this) current = nullptr;
-        if (mouseHook) UnhookWindowsHookEx(mouseHook);
-        if (keyHook) UnhookWindowsHookEx(keyHook);
-        mouseHook = nullptr;
-        keyHook = nullptr;
+        drainTimer.stop();
+        active.store(false, std::memory_order_release);
+        if (hookThreadId != 0) {
+            PostThreadMessageW(hookThreadId, WM_QUIT, 0, 0);
+        }
+        if (hookThread.joinable()) {
+            hookThread.join();
+        }
+        hookThreadId = 0;
+        WinInputRecorder* expected = this;
+        current.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+        drainPending(false);
         keyState.fill(false);
         callback = {};
         return std::exchange(events, {});
     }
-    bool isRecording() const override { return mouseHook != nullptr || keyHook != nullptr; }
+
+    bool isRecording() const override { return active.load(std::memory_order_acquire); }
 };
 
 class WinHotkeyService final : public QObject, public IGlobalHotkeyService, public QAbstractNativeEventFilter {
 public:
-    WinHotkeyService() { if (qApp) qApp->installNativeEventFilter(this); }
+    WinHotkeyService() {
+        createMessageWindow();
+        if (!m_hwnd && qApp) {
+            qApp->installNativeEventFilter(this);
+            m_filterInstalled = true;
+        }
+    }
     ~WinHotkeyService() override {
         unregisterAll();
-        if (qApp) qApp->removeNativeEventFilter(this);
+        if (m_hwnd) {
+            DestroyWindow(m_hwnd);
+            m_hwnd = nullptr;
+        }
+        if (m_filterInstalled && qApp) {
+            qApp->removeNativeEventFilter(this);
+            m_filterInstalled = false;
+        }
     }
+
     bool nativeEventFilter(const QByteArray&, void* payload, qintptr*) override {
+        if (!payload) return false;
         const auto* message = static_cast<MSG*>(payload);
-        if (message->message != WM_HOTKEY || !m_registeredIds.contains(int(message->wParam))) return false;
-        QTimer::singleShot(0, this, [this, id = int(message->wParam)] {
-            if (m_cb && m_registeredIds.contains(id)) m_cb(id);
-        });
+        if (message->message != WM_HOTKEY || !m_registeredIds.contains(static_cast<int>(message->wParam))) {
+            return false;
+        }
+        dispatchHotkey(static_cast<int>(message->wParam));
         return true;
     }
 
@@ -741,7 +932,7 @@ public:
         UINT mods = 0, vk = 0;
         if (!parseShortcut(shortcut, mods, vk)) return false;
         unregisterHotkey(id);
-        if (RegisterHotKey(nullptr, id, mods | MOD_NOREPEAT, vk)) {
+        if (RegisterHotKey(m_hwnd, id, mods | MOD_NOREPEAT, vk)) {
             m_registeredIds.append(id);
             return true;
         }
@@ -749,17 +940,60 @@ public:
     }
 
     void unregisterHotkey(int id) override {
-        if (m_registeredIds.removeAll(id)) UnregisterHotKey(nullptr, id);
+        if (m_registeredIds.removeAll(id)) UnregisterHotKey(m_hwnd, id);
     }
 
     void unregisterAll() override {
         for (int id : m_registeredIds) {
-            UnregisterHotKey(nullptr, id);
+            UnregisterHotKey(m_hwnd, id);
         }
         m_registeredIds.clear();
     }
 
 private:
+    static constexpr const wchar_t* kWindowClassName = L"OpenAMK_HotkeyMessageWindow";
+
+    void dispatchHotkey(int id) {
+        QTimer::singleShot(0, this, [this, id] {
+            if (m_cb && m_registeredIds.contains(id)) m_cb(id);
+        });
+    }
+
+    static LRESULT CALLBACK hotkeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_NCCREATE) {
+            const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+            if (cs) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+        if (msg == WM_HOTKEY) {
+            auto* self = reinterpret_cast<WinHotkeyService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            const int id = static_cast<int>(wParam);
+            if (self && self->m_registeredIds.contains(id)) {
+                self->dispatchHotkey(id);
+                return 0;
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    void createMessageWindow() {
+        HINSTANCE hInst = GetModuleHandleW(nullptr);
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(WNDCLASSEXW);
+        wc.lpfnWndProc = hotkeyWndProc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = kWindowClassName;
+        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return;
+        }
+        m_hwnd = CreateWindowExW(0, kWindowClassName, L"", 0, 0, 0, 0, 0,
+                                 HWND_MESSAGE, nullptr, hInst, this);
+    }
+
+    HWND m_hwnd = nullptr;
+    bool m_filterInstalled = false;
     HotkeyCallback m_cb;
     QVector<int> m_registeredIds;
 };

@@ -172,7 +172,135 @@ RecordedEventType eventTypeFromString(const QString& s) {
     return RecordedEventType::MouseMove;
 }
 
+ActionCategory actionCategoryForDataAction(ActionType t) {
+    if ((t >= ActionType::Array_Create && t <= ActionType::Array_Sort) ||
+        t == ActionType::Array_Print ||
+        (t >= ActionType::NamedData_Create && t <= ActionType::NamedData_FromJSON) ||
+        t == ActionType::NamedData_Print ||
+        (t >= ActionType::Database_Connect && t <= ActionType::Database_Close) ||
+        (t >= ActionType::XLS_Open && t <= ActionType::XLS_SheetColumnCount) ||
+        (t >= ActionType::DateTime && t <= ActionType::DayOfWeek) ||
+        (t >= ActionType::TimeSpanDays && t <= ActionType::TimeSpanSeconds) ||
+        t == ActionType::GetCurrentDateTime || t == ActionType::Tomorrow || t == ActionType::Yesterday ||
+        (t >= ActionType::CreateRect && t <= ActionType::Rect_SetHeight) ||
+        t == ActionType::GetRectInParent ||
+        (t >= ActionType::BinData_FromText && t <= ActionType::BinData_ToHex) ||
+        t == ActionType::CreateSolver || t == ActionType::Solve ||
+        t == ActionType::Alias || t == ActionType::MD5) {
+        return ActionCategory::Variables;
+    }
+    if ((t >= ActionType::String_Trim && t <= ActionType::String_Right) ||
+        t == ActionType::CharToNumber || t == ActionType::NumberToChar ||
+        t == ActionType::CompareString || t == ActionType::StringFormat ||
+        t == ActionType::ReverseFindSubString || t == ActionType::StringGetChar ||
+        t == ActionType::StringSetChar || t == ActionType::StringToNumber) {
+        return ActionCategory::Text;
+    }
+    if (t == ActionType::IsFileExist || t == ActionType::GetFileSize ||
+        t == ActionType::GetFileCreationTime || t == ActionType::GetFileLastModifyTime ||
+        t == ActionType::SetFileCreationTime || t == ActionType::SetFileLastModifyTime ||
+        t == ActionType::GetCurrentDirectory || t == ActionType::IsDir ||
+        t == ActionType::CreateLog || t == ActionType::PlaySound ||
+        t == ActionType::LoadImage || t == ActionType::SaveImage ||
+        t == ActionType::HttpGet) {
+        return ActionCategory::File;
+    }
+    if (t == ActionType::GetImageWidth || t == ActionType::GetImageHeight ||
+        t == ActionType::CreateImage || t == ActionType::CopyImage || t == ActionType::GetSubImage ||
+        t == ActionType::GetClipboardImage || t == ActionType::SetClipboardImage ||
+        t == ActionType::CaptureWindow || t == ActionType::FindScreenImages ||
+        t == ActionType::EnableScreenMonitor ||
+        (t >= ActionType::GetLastBmpRegionX && t <= ActionType::GetLastBmpRegionHeight) ||
+        t == ActionType::GetScreenWidth || t == ActionType::GetScreenHeight) {
+        return ActionCategory::Picture;
+    }
+    if (t == ActionType::GetMousePositionX || t == ActionType::GetMousePositionY) {
+        return ActionCategory::Mouse;
+    }
+    if ((t >= ActionType::CreateWindow && t <= ActionType::EndWindow) ||
+        (t >= ActionType::SetWindowCommandHandler && t <= ActionType::GetDlgCtrlID) ||
+        t == ActionType::EnableControl || t == ActionType::InvokeDefaultHandler ||
+        t == ActionType::GetWindowTitle || t == ActionType::ListWindows ||
+        t == ActionType::TaskKill || t == ActionType::SendMessage ||
+        t == ActionType::WindowFromPoint || t == ActionType::MoveWindowToCenter ||
+        (t >= ActionType::AlignLeft && t <= ActionType::AlignVMid) ||
+        t == ActionType::GetClientWidth || t == ActionType::GetClientHeight) {
+        return ActionCategory::Window;
+    }
+    return ActionCategory::System;
+}
+
+QString formatDataActionDescription(const char* actionName, const QVariantMap& params) {
+    QStringList parts;
+    static constexpr const char* kHighlightKeys[] = {
+        "path", "url", "title", "sql", "dsn", "db", "book", "sheet",
+        "name", "key", "form", "id", "proc", "object", "member",
+        "equation", "format", "prompt", "message", "value"
+    };
+    for (const char* k : kHighlightKeys) {
+        if (parts.size() >= 3) break;
+        const QString key = QString::fromLatin1(k);
+        if (!params.contains(key)) continue;
+        QString v = params.value(key).toString().trimmed();
+        if (v.isEmpty()) continue;
+        if (v.size() > 40) v = v.left(37) + QStringLiteral("...");
+        parts.append(QStringLiteral("%1=%2").arg(key, v));
+    }
+    const QString outVar = params.value(QStringLiteral("var")).toString().trimmed();
+    QString base = QString::fromLatin1(actionName);
+    if (!parts.isEmpty()) base += QStringLiteral(" (") + parts.join(QStringLiteral(", ")) + QLatin1Char(')');
+    if (!outVar.isEmpty()) base += QStringLiteral(" -> ") + outVar;
+    return base;
+}
+
 } // namespace
+
+int PlayOptions::effectiveDurationSeconds() const {
+    if (repeatSeconds > 0) return std::min(maxRepeatSeconds, repeatSeconds);
+    if (repeatMinutes > 0) return std::min(maxRepeatSeconds, repeatMinutes * 60);
+    return 0;
+}
+
+void PlayOptions::normalize() {
+    speedPercent = std::clamp(speedPercent, 10, 1000);
+    clickJitterPx = std::clamp(clickJitterPx, 0, 50);
+    delayJitterPercent = std::clamp(delayJitterPercent, 0, 80);
+    repeatCount = std::clamp(repeatCount, 0, maxRepeatCount);
+    repeatMinutes = std::clamp(repeatMinutes, 0, 525600);
+    repeatSeconds = std::clamp(repeatSeconds, 0, maxRepeatSeconds);
+    repeatMode = std::clamp(repeatMode, 0, 2);
+    repeatTimeUnit = std::clamp(repeatTimeUnit, 0, 2);
+    repeatTimeValue = std::clamp(repeatTimeValue, 1, maxTimeValue(repeatTimeUnit));
+
+    const int duration = effectiveDurationSeconds();
+    if (repeatMode == 0) {
+        repeatCount = 1;
+        repeatSeconds = 0;
+        repeatMinutes = 0;
+    } else if (repeatMode == 1) {
+        repeatSeconds = 0;
+        repeatMinutes = 0;
+    } else {
+        repeatCount = 0;
+        const int mult = (repeatTimeUnit == 2) ? 3600 : (repeatTimeUnit == 1 ? 60 : 1);
+        const int uiSeconds = std::min(maxRepeatSeconds, repeatTimeValue * mult);
+        const int effective = (duration > 0) ? duration : uiSeconds;
+        if (effective != uiSeconds) {
+            if (effective % 3600 == 0) {
+                repeatTimeUnit = 2;
+                repeatTimeValue = effective / 3600;
+            } else if (effective % 60 == 0) {
+                repeatTimeUnit = 1;
+                repeatTimeValue = effective / 60;
+            } else {
+                repeatTimeUnit = 0;
+                repeatTimeValue = effective;
+            }
+        }
+        repeatSeconds = effective;
+        repeatMinutes = (repeatTimeUnit == 0) ? 0 : (repeatSeconds / 60);
+    }
+}
 
 QString actionTypeToString(ActionType type) {
     for (const auto& m : kActionMeta) {
@@ -191,6 +319,9 @@ ActionType actionTypeFromString(const QString& name) {
 }
 
 ActionCategory actionCategoryFor(ActionType type) {
+    if (type >= ActionType::Array_Create && type < ActionType::PlayRecord) {
+        return actionCategoryForDataAction(type);
+    }
     for (const auto& m : kActionMeta) {
         if (m.type == type) return m.cat;
     }
@@ -469,7 +600,7 @@ QString Action::formatDescription() const {
         case ActionType::SendNotification:
             return QStringLiteral("Notify [%1] \"%2\"").arg(s("channel", "system"), s("title", "OpenAMK"));
 
-#define AMK_ACTION(id, schema) case ActionType::id: return QStringLiteral(#id);
+#define AMK_ACTION(id, schema) case ActionType::id: return formatDataActionDescription(#id, params);
 #include "core/DataActions.inc"
 #undef AMK_ACTION
         case ActionType::PlayRecord:
@@ -711,26 +842,7 @@ bool ScriptIO::deserializeFromJson(const QByteArray& jsonBytes, Script& outScrip
             !checkInt("repeatTimeValue", 1, po.repeatTimeUnit == 0 ? maxDuration : 99999, inferredVal, po.repeatTimeValue)) {
             return fail(QStringLiteral("Invalid repeat mode or time unit in playOptions."));
         }
-        if (po.repeatMode == 0) {
-            po.repeatCount = 1;
-            po.repeatSeconds = 0;
-            po.repeatMinutes = 0;
-        } else if (po.repeatMode == 1) {
-            po.repeatSeconds = 0;
-            po.repeatMinutes = 0;
-        } else if (po.repeatMode == 2) {
-            po.repeatCount = 0;
-            const int mult = po.repeatTimeUnit == 2 ? 3600 : (po.repeatTimeUnit == 1 ? 60 : 1);
-            po.repeatTimeValue = std::min(po.repeatTimeValue, PlayOptions::maxTimeValue(po.repeatTimeUnit));
-            const int uiSeconds = po.repeatTimeValue * mult;
-            // The stored execution duration takes precedence over stale editor fields.
-            if (duration > 0 && duration != uiSeconds) {
-                po.repeatTimeUnit = inferredUnit;
-                po.repeatTimeValue = inferredVal;
-            }
-            po.repeatSeconds = duration > 0 ? duration : uiSeconds;
-            po.repeatMinutes = po.repeatTimeUnit == 0 ? 0 : po.repeatSeconds / 60;
-        }
+        po.normalize();
         result.hasPlayOptions = true;
         result.playOptions = po;
     }
@@ -788,10 +900,11 @@ int ScriptIO::renameVariable(Script& script, const QString& oldName, const QStri
             if (it.value().typeId() != QMetaType::QString) continue;
             const QString k = it.key();
             QString v = it.value().toString();
-            if ((k == QStringLiteral("var") || k == QStringLiteral("varX") ||
-                 k == QStringLiteral("varY") || k == QStringLiteral("varCount") ||
-                 k == QStringLiteral("varLen") || k == QStringLiteral("varAngle") ||
-                 k == QStringLiteral("varIndex") || k == QStringLiteral("statusVar")) &&
+            if (((k == QStringLiteral("var") || k == QStringLiteral("varX") ||
+                  k == QStringLiteral("varY") || k == QStringLiteral("varCount") ||
+                  k == QStringLiteral("varLen") || k == QStringLiteral("varAngle") ||
+                  k == QStringLiteral("varIndex") || k == QStringLiteral("statusVar")) ||
+                 (act.type == ActionType::Alias && k == QStringLiteral("name"))) &&
                 v == oldName) {
                 it.value() = newName;
                 ++count;

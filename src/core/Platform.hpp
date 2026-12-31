@@ -5,6 +5,7 @@
 #include <QPoint>
 #include <QRect>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include <functional>
 #include <memory>
@@ -29,6 +30,8 @@ public:
 
     virtual QPoint cursorPos() const = 0;
 
+    virtual void releaseHeldInputs() {}
+
     virtual uint64_t childTarget(uint64_t parent,const QString& path) {
         return path.isEmpty()?parent:0;
     }
@@ -51,6 +54,13 @@ public:
     }
 };
 
+struct CapturedFrame {
+    QImage image;
+    QRect screenBounds;
+    double scaleX = 1.0;
+    double scaleY = 1.0;
+};
+
 class IScreenCapturer {
 public:
     virtual ~IScreenCapturer() = default;
@@ -59,6 +69,23 @@ public:
     virtual double devicePixelRatio() const = 0;
     // Empty rect captures full primary/virtual screen
     virtual QImage capture(const QRect& region = QRect()) = 0;
+
+    virtual CapturedFrame captureFrame(const QRect& region = QRect()) {
+        CapturedFrame frame;
+        const QRect full = virtualScreenGeometry();
+        frame.screenBounds = region.isEmpty() ? full : region.intersected(full);
+        const double dpr = devicePixelRatio();
+        const double fallbackScale = dpr > 0.0 ? dpr : 1.0;
+        frame.scaleX = fallbackScale;
+        frame.scaleY = fallbackScale;
+        if (frame.screenBounds.isEmpty()) return frame;
+        frame.image = capture(region.isEmpty() ? QRect() : frame.screenBounds);
+        if (!frame.image.isNull() && frame.screenBounds.width() > 0 && frame.screenBounds.height() > 0) {
+            frame.scaleX = static_cast<double>(frame.image.width()) / static_cast<double>(frame.screenBounds.width());
+            frame.scaleY = static_cast<double>(frame.image.height()) / static_cast<double>(frame.screenBounds.height());
+        }
+        return frame;
+    }
 };
 
 class IWindowManager {
@@ -117,5 +144,63 @@ PlatformBackend createDryRunPlatform(const QImage& mockScreen = QImage());
 
 // Shared ActionType helpers implemented in ScriptIO.cpp or Types helper
 QString formatShortcutReadable(const QString& shortcut);
+
+// Normalizes a shortcut string into uppercase modifier tokens and a single uppercase key token.
+// Distinguishes trailing "Num+" / "Num++" (numpad plus -> "NUMPLUS") from Qt's KeypadModifier
+// prefix "Num+<key>" (e.g. "Ctrl+Num+1" -> mods={"CTRL"}, key="NUM1").
+inline bool normalizeHotkeyTokens(const QString& shortcut, QStringList& outMods, QString& outKey) {
+    outMods.clear();
+    outKey.clear();
+    QString s = shortcut.trimmed();
+    if (s.isEmpty()) return false;
+
+    auto hasTokenBoundaryBefore = [&](qsizetype pos) {
+        return pos == 0 || s.at(pos - 1) == QLatin1Char('+') || s.at(pos - 1).isSpace();
+    };
+    if (s.endsWith(QStringLiteral("Num++"), Qt::CaseInsensitive) &&
+        hasTokenBoundaryBefore(s.size() - 5)) {
+        s.replace(s.size() - 5, 5, QStringLiteral("NUMPLUS"));
+    } else if (s.endsWith(QStringLiteral("Num+"), Qt::CaseInsensitive) &&
+               hasTokenBoundaryBefore(s.size() - 4)) {
+        s.replace(s.size() - 4, 4, QStringLiteral("NUMPLUS"));
+    }
+
+    qsizetype searchFrom = 0;
+    while (true) {
+        const qsizetype idx = s.indexOf(QStringLiteral("Num+"), searchFrom, Qt::CaseInsensitive);
+        if (idx < 0) break;
+        if (hasTokenBoundaryBefore(idx) && idx + 4 < s.size()) {
+            s.replace(idx, 4, QStringLiteral("NUM"));
+            searchFrom = idx + 3;
+        } else {
+            searchFrom = idx + 4;
+        }
+    }
+
+    QStringList mods;
+    QString keyTok;
+    if (s == QStringLiteral("+")) {
+        keyTok = QStringLiteral("+");
+    } else if (s.endsWith(QStringLiteral("++"))) {
+        const QString prefix = s.left(s.size() - 2);
+        if (!prefix.isEmpty()) mods = prefix.split(QLatin1Char('+'), Qt::KeepEmptyParts);
+        keyTok = QStringLiteral("+");
+    } else {
+        QStringList parts = s.split(QLatin1Char('+'), Qt::KeepEmptyParts);
+        if (parts.isEmpty()) return false;
+        keyTok = parts.takeLast();
+        mods = std::move(parts);
+    }
+
+    for (QString& m : mods) {
+        m = m.trimmed().toUpper();
+        if (m.isEmpty()) return false;
+    }
+    keyTok = keyTok.trimmed().toUpper();
+    if (keyTok.isEmpty()) return false;
+    outMods = std::move(mods);
+    outKey = std::move(keyTok);
+    return true;
+}
 
 } // namespace openamk

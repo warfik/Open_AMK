@@ -96,8 +96,11 @@ public:
         setPlaceholderText(T("Click here to record keys", "Нажмите здесь для записи клавиш",
                              "Hier klicken, um Tasten aufzunehmen"));
         setMinimumWidth(fontMetrics().horizontalAdvance(placeholderText()) + 24);
-        setStyleSheet("QLineEdit {background:#ffffff; color:#17283d; border:1px solid #9eb2cc; border-radius:3px; padding:1px 5px;}"
-                      "QLineEdit:focus {background:#ffffff; color:#17283d; border:2px solid #be123c;}");
+        const auto pal = themePalette();
+        setStyleSheet(QStringLiteral(
+            "QLineEdit {background:%1; color:%2; border:1px solid %3; border-radius:3px; padding:1px 5px;}"
+            "QLineEdit:focus {background:%1; color:%2; border:2px solid %4;}")
+            .arg(pal.surface.name(), pal.textPrimary.name(), pal.border.name(), pal.accentError.name()));
     }
 };
 
@@ -274,7 +277,7 @@ QString describeStep(const Action& a) {
         if (!details.isEmpty()) text += QStringLiteral("    ") + details.join(QStringLiteral("   "));
     }
     if (a.retryCount > 0) {
-        text += QStringLiteral("   ·   retry ×%1").arg(a.retryCount);
+        text += T("   ·   retry ×%1", "   ·   повт. ×%1", "   ·   Wdh. ×%1").arg(a.retryCount);
     }
     return text.simplified();
 }
@@ -360,6 +363,45 @@ QString deployRuntime(const QString& runner, const QString& output) {
 
 } // namespace
 
+bool isProtectedReplaceParamKey(const QString& key) {
+    static const QSet<QString> kProtected = {
+        QStringLiteral("imageId"), QStringLiteral("neighborImageId"), QStringLiteral("png"),
+        QStringLiteral("button"), QStringLiteral("loopMode"), QStringLiteral("comparison"),
+        QStringLiteral("onNotFound"), QStringLiteral("method"), QStringLiteral("channel"),
+        QStringLiteral("op"), QStringLiteral("matchMode"), QStringLiteral("kind"),
+        QStringLiteral("unit"), QStringLiteral("action"), QStringLiteral("mode"),
+        QStringLiteral("neighborMode"), QStringLiteral("property"), QStringLiteral("flag")
+    };
+    return kProtected.contains(key);
+}
+
+int replaceInAction(Action& action, const QString& needle, const QString& replacement, Qt::CaseSensitivity cs) {
+    if (needle.isEmpty()) return 0;
+    int total = 0;
+    if (action.comment.contains(needle, cs)) {
+        total += action.comment.count(needle, cs);
+        action.comment.replace(needle, replacement, cs);
+    }
+    for (auto it = action.params.begin(); it != action.params.end(); ++it) {
+        if (isProtectedReplaceParamKey(it.key())) continue;
+        if (it.value().typeId() != QMetaType::QString) continue;
+        QString v = it.value().toString();
+        if (v.contains(needle, cs)) {
+            total += v.count(needle, cs);
+            v.replace(needle, replacement, cs);
+            it.value() = v;
+        }
+    }
+    return total;
+}
+
+bool actionMatchesBatchFilter(const Action& action, const QString& needle) {
+    const QString trimmed = needle.trimmed();
+    if (trimmed.isEmpty()) return false;
+    return action.comment.contains(trimmed, Qt::CaseInsensitive) ||
+           describeStep(action).contains(trimmed, Qt::CaseInsensitive);
+}
+
 Script buildExampleScript() {
     Script s;
     s.name = T("Example workflow", "Пример сценария", "Beispielablauf");
@@ -415,12 +457,18 @@ Script buildExampleScript() {
     return s;
 }
 
-void MainWindow::setupTray() {
-    if (!QSystemTrayIcon::isSystemTrayAvailable() || QGuiApplication::platformName() == QLatin1String("offscreen")) return;
-    tray = new QSystemTrayIcon(qApp->windowIcon(), this);
-    tray->setToolTip(QStringLiteral("OpenAMK"));
+void MainWindow::rebuildTrayMenu() {
+    if (!tray) return;
+    if (QMenu* old = tray->contextMenu()) old->deleteLater();
     auto* trayMenu = new QMenu(this);
     trayMenu->addAction(T("Show / Hide OpenAMK", "Показать / Скрыть OpenAMK", "OpenAMK anzeigen / ausblenden"), this, [this] {
+        if (QWidget* modal = QApplication::activeModalWidget()) {
+            if (isMinimized() || isHidden()) showNormal();
+            raise();
+            modal->raise();
+            modal->activateWindow();
+            return;
+        }
         if (isVisible() && !isMinimized()) {
             hide();
         } else {
@@ -434,13 +482,44 @@ void MainWindow::setupTray() {
     trayMenu->addAction(L("tools.pause"), this, [this] { pause(); });
     trayMenu->addAction(L("tools.stop"), this, [this] { stop(); });
     trayMenu->addSeparator();
-    trayMenu->addAction(L("file.exit"), this, [this] { close(); });
+    trayMenu->addAction(L("file.exit"), this, [this] {
+        if (active()) stop();
+        if (capturing()) endRecording(true);
+        if (engine.isBusy()) {
+            pendingClose = true;
+            return;
+        }
+        if (editing || utility || QApplication::activeModalWidget()) {
+            if (isMinimized() || isHidden()) showNormal();
+            raise();
+            if (QWidget* modal = QApplication::activeModalWidget()) {
+                modal->raise();
+                modal->activateWindow();
+            } else {
+                activateWindow();
+            }
+            return;
+        }
+        close();
+    });
     tray->setContextMenu(trayMenu);
+}
+
+void MainWindow::setupTray() {
+    if (!QSystemTrayIcon::isSystemTrayAvailable() || QGuiApplication::platformName() == QLatin1String("offscreen")) return;
+    tray = new QSystemTrayIcon(qApp->windowIcon(), this);
+    tray->setToolTip(QStringLiteral("OpenAMK"));
+    rebuildTrayMenu();
     connect(tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
-            showNormal();
+            if (isMinimized() || isHidden()) showNormal();
             raise();
-            activateWindow();
+            if (QWidget* modal = QApplication::activeModalWidget()) {
+                modal->raise();
+                modal->activateWindow();
+            } else {
+                activateWindow();
+            }
         }
     });
     tray->show();
@@ -458,7 +537,7 @@ void MainWindow::changeEvent(QEvent* event) {
     QMainWindow::changeEvent(event);
     if (event->type() == QEvent::WindowStateChange && isMinimized() &&
         options.minimizeToTray && tray && tray->isVisible() && !playing && !capturing()) {
-        QTimer::singleShot(0, this, [this] { if (isMinimized()) hide(); });
+        QTimer::singleShot(0, this, [this] { if (isMinimized() && !playing && !capturing()) hide(); });
     }
 }
 
@@ -492,8 +571,8 @@ void MainWindow::refreshVariablesTable(const QMap<QString, QString>& vars, const
         auto* nameItem = new QTableWidgetItem(name);
         nameItem->setData(Qt::UserRole, name);
         const bool exists = vars.contains(name);
-        auto* valItem = new QTableWidgetItem(exists ? vars.value(name) : QStringLiteral("<unset>"));
-        if (!exists) valItem->setForeground(QColor(QStringLiteral("#64748b")));
+        auto* valItem = new QTableWidgetItem(exists ? vars.value(name) : T("<unset>", "<не задано>", "<nicht gesetzt>"));
+        if (!exists) valItem->setForeground(themePalette().textMuted);
         varTable->setItem(r, 0, pinItem);
         varTable->setItem(r, 1, nameItem);
         varTable->setItem(r, 2, valItem);
@@ -521,7 +600,8 @@ void MainWindow::setupPlayback() {
         refreshVariablesTable(vars, engine.arrays());
     });
     connect(&engine, &ScriptEngine::visualHighlight, this, [this](const QRect& rect, const QString& label) {
-        if (!options.showVisualOverlay || (dry && dry->isChecked()) || testAttribute(Qt::WA_DontShowOnScreen)) return;
+        if (!options.showVisualOverlay || (playing ? simulatePlayback : (dry && dry->isChecked())) ||
+            testAttribute(Qt::WA_DontShowOnScreen)) return;
         if (!overlay) overlay = std::make_unique<DebugOverlay>(nullptr);
         overlay->flash(rect, label);
     });
@@ -542,20 +622,52 @@ void MainWindow::setupPlayback() {
         if(!table->isRowHidden(index))table->selectRow(index);
     });
     connect(&engine, &ScriptEngine::breakpointHit, this, [this](int index) {
-        status->setText(T("Breakpoint at step %1", "Точка останова: шаг %1", "Haltepunkt bei Schritt %1").arg(index + 1));
-        if (!external && index >= 0 && index < table->rowCount()) showStep(index);
+        QString msg = T("Breakpoint at step %1", "Точка останова: шаг %1", "Haltepunkt bei Schritt %1").arg(index + 1);
+        if (engine.isInSubscript()) {
+            msg += QStringLiteral(" · ") + T("In sub-script", "В подпрограмме", "Im Unterskript");
+        }
+        status->setText(msg);
+        updateDebugHighlight();
         syncState();
     });
-    connect(&engine, &ScriptEngine::stateChanged, this, [this](EngineState) {
+    connect(&engine, &ScriptEngine::stateChanged, this, [this](EngineState st) {
+        updateTickInterval();
+        if (st == EngineState::Paused || st == EngineState::Stepping) updateDebugHighlight();
+        else clearDebugHighlight();
         syncState();
+        if (playing) refreshPlaybackProgressUi(true);
     });
-    engine.setFormHandler([this](const QVariantMap& form,const FormDispatch& dispatch){
-        return showScriptForm(this,form,dispatch,[this]{
-            const auto st=engine.state();
-            return st==EngineState::Stopped || st==EngineState::Completed || st==EngineState::Error;
+    engine.setFormHandler([this](const QVariantMap& form, const FormDispatch& dispatch) -> std::optional<QVariantMap> {
+        updateTickInterval();
+        if (engine.remainingTimeMs() == 0) {
+            stop();
+            return std::nullopt;
+        }
+        QTimer deadlineTimer;
+        deadlineTimer.setInterval(200);
+        connect(&deadlineTimer, &QTimer::timeout, this, [this, &deadlineTimer] {
+            if (engine.remainingTimeMs() == 0) {
+                deadlineTimer.stop();
+                stop();
+            }
+        });
+        if (engine.remainingTimeMs() >= 0) deadlineTimer.start();
+        return showScriptForm(this, form, dispatch, [this] {
+            const auto st = engine.state();
+            if (st == EngineState::Stopped || st == EngineState::Completed || st == EngineState::Error) return true;
+            if (engine.remainingTimeMs() == 0) {
+                stop();
+                return true;
+            }
+            return false;
         });
     });
-    engine.setInputHandler([this](QString prompt,QString initial)->std::optional<QString>{
+    engine.setInputHandler([this](QString prompt, QString initial) -> std::optional<QString> {
+        updateTickInterval();
+        if (engine.remainingTimeMs() == 0) {
+            stop();
+            return std::nullopt;
+        }
         QInputDialog dlg(this);
         dlg.setWindowTitle(QStringLiteral("OpenAMK"));
         dlg.setLabelText(prompt);
@@ -564,46 +676,75 @@ void MainWindow::setupPlayback() {
         auto conn = connect(&engine, &ScriptEngine::stateChanged, &dlg, [&dlg](EngineState st) {
             if (st == EngineState::Stopped || st == EngineState::Completed || st == EngineState::Error) dlg.reject();
         });
+        QTimer deadlineTimer(&dlg);
+        deadlineTimer.setInterval(200);
+        connect(&deadlineTimer, &QTimer::timeout, &dlg, [this, &dlg, &deadlineTimer] {
+            if (engine.remainingTimeMs() == 0) {
+                deadlineTimer.stop();
+                stop();
+                dlg.reject();
+            }
+        });
+        if (engine.remainingTimeMs() >= 0) deadlineTimer.start();
         const bool ok = (dlg.exec() == QDialog::Accepted);
         disconnect(conn);
-        if(!ok)return std::nullopt;
+        if (!ok) return std::nullopt;
         return dlg.textValue();
     });
-    engine.setMessageHandler([this](const QString& text,int timeoutMs) {
-        QMessageBox box(QMessageBox::Information, QStringLiteral("OpenAMK"), text, QMessageBox::Ok,this);
+    engine.setMessageHandler([this](const QString& text, int timeoutMs) {
+        updateTickInterval();
+        if (engine.remainingTimeMs() == 0) {
+            stop();
+            return;
+        }
+        QMessageBox box(QMessageBox::Information, QStringLiteral("OpenAMK"), text, QMessageBox::Ok, this);
         box.setTextFormat(Qt::PlainText);
-        if(timeoutMs>0) QTimer::singleShot(timeoutMs,&box,&QDialog::accept);
+        if (timeoutMs > 0) QTimer::singleShot(timeoutMs, &box, &QDialog::accept);
         auto conn = connect(&engine, &ScriptEngine::stateChanged, &box, [&box](EngineState st) {
             if (st == EngineState::Stopped || st == EngineState::Completed || st == EngineState::Error) box.reject();
         });
+        QTimer deadlineTimer(&box);
+        deadlineTimer.setInterval(200);
+        connect(&deadlineTimer, &QTimer::timeout, &box, [this, &box, &deadlineTimer] {
+            if (engine.remainingTimeMs() == 0) {
+                deadlineTimer.stop();
+                stop();
+                box.reject();
+            }
+        });
+        if (engine.remainingTimeMs() >= 0) deadlineTimer.start();
         box.exec();
         disconnect(conn);
     });
 
-    scheduler.canStart=[this]{
+    scheduler.canStart = [this] {
         return !busy() && !QApplication::activeModalWidget() && !QApplication::activePopupWidget();
     };
-    scheduler.setTasks(AppSettingsStore::loadScheduledTasks());
-    connect(&scheduler, &SchedulerService::taskTriggered, this, [this](const ScheduledTask& task) {
-        AppSettingsStore::saveScheduledTasks(scheduler.tasks());
+    scheduler.launchHandler = [this](const ScheduledTask& task) -> bool {
         if (busy() || task.scriptPath.isEmpty() || QApplication::activeModalWidget() ||
-            QApplication::activePopupWidget()) return;
-        start(false, task.scriptPath);
+            QApplication::activePopupWidget()) return false;
+        return start(false, task.scriptPath);
+    };
+    scheduler.setTasks(AppSettingsStore::loadScheduledTasks());
+    connect(&scheduler, &SchedulerService::taskTriggered, this, [this](const ScheduledTask&) {
+        AppSettingsStore::saveScheduledTasks(scheduler.tasks());
     });
     scheduler.start();
 
     triggers.canStart = [this] {
         return !busy() && !QApplication::activeModalWidget() && !QApplication::activePopupWidget();
     };
+    triggers.launchHandler = [this](const EventTrigger& tr) -> bool {
+        if (busy() || tr.scriptPath.isEmpty() || QApplication::activeModalWidget() ||
+            QApplication::activePopupWidget()) return false;
+        return start(false, tr.scriptPath);
+    };
     triggers.listWindows = [this] {
         return native.windows ? native.windows->listWindows() : QVector<WindowInfo>{};
     };
     triggers.setTriggers(AppSettingsStore::loadEventTriggers());
-    connect(&triggers, &TriggerService::triggerFired, this, [this](const EventTrigger& tr) {
+    connect(&triggers, &TriggerService::triggerFired, this, [this](const EventTrigger&) {
         AppSettingsStore::saveEventTriggers(triggers.triggers());
-        if (busy() || tr.scriptPath.isEmpty() || QApplication::activeModalWidget() ||
-            QApplication::activePopupWidget()) return;
-        start(false, tr.scriptPath);
     });
     triggers.start();
 
@@ -629,6 +770,8 @@ void MainWindow::setupPlayback() {
 }
 
 void MainWindow::bindShortcuts() {
+    if (!native.hotkeys) return;
+    native.hotkeys->setCallback([this](int id) { handleHotkey(id); });
     native.hotkeys->unregisterAll();
     const auto& hk = options.hotkeys;
     if (playing || capturing() || utility) {
@@ -714,98 +857,6 @@ bool MainWindow::capturing() const {
     return recording || recordCountdownTimer.isActive();
 }
 
-void MainWindow::saveCurrentTabState() {
-    if (tabs.isEmpty()) tabs.append(TabDocument{});
-    activeTab = qBound(0, activeTab, int(tabs.size()) - 1);
-    auto& doc = tabs[activeTab];
-    doc.script = script;
-    doc.history = history;
-    doc.filename = filename;
-    doc.saved = saved;
-    doc.dirty = dirty;
-    doc.collapsed = collapsed;
-    doc.currentRow = table ? table->currentRow() : -1;
-}
-
-void MainWindow::loadTabState(int index) {
-    if (index < 0 || index >= tabs.size()) return;
-    activeTab = index;
-    const auto& doc = tabs.at(index);
-    const int restoreRow = doc.currentRow;
-    script = doc.script;
-    history = doc.history;
-    filename = doc.filename;
-    saved = doc.saved;
-    dirty = doc.dirty;
-    collapsed = doc.collapsed;
-    applyPlayOptionsToUi(script.hasPlayOptions ? script.playOptions : PlayOptions{});
-    refresh(restoreRow >= 0 ? restoreRow : (script.actions.isEmpty() ? -1 : 0));
-}
-
-void MainWindow::updateTabBar() {
-    if (!tabBar) return;
-    if (tabs.isEmpty()) tabs.append(TabDocument{});
-    activeTab = qBound(0, activeTab, int(tabs.size()) - 1);
-    QSignalBlocker block(tabBar);
-    while (tabBar->count() > tabs.size()) tabBar->removeTab(tabBar->count() - 1);
-    while (tabBar->count() < tabs.size()) tabBar->addTab(QString());
-    for (int i = 0; i < tabs.size(); ++i) {
-        const bool isCur = (i == activeTab);
-        const QString& tabFile = isCur ? filename : tabs.at(i).filename;
-        const QString& tabName = isCur ? script.name : tabs.at(i).script.name;
-        const bool tabDirty = isCur ? dirty : tabs.at(i).dirty;
-        const QString base = tabFile.isEmpty()
-            ? (tabName.isEmpty() || tabName == QLatin1String("Untitled") ? L("app.untitled") : tabName)
-            : QFileInfo(tabFile).fileName();
-        tabBar->setTabText(i, (tabDirty ? QStringLiteral("* ") : QString()) + base);
-        tabBar->setTabToolTip(i, tabFile.isEmpty() ? base : QDir::toNativeSeparators(tabFile));
-    }
-    tabBar->setCurrentIndex(activeTab);
-}
-
-void MainWindow::newTab() {
-    if (busy()) return;
-    saveCurrentTabState();
-    TabDocument fresh;
-    fresh.script.name = L("app.untitled");
-    fresh.history.clear(fresh.script);
-    fresh.saved = ScriptIO::serializeToJson(fresh.script);
-    tabs.append(std::move(fresh));
-    loadTabState(int(tabs.size()) - 1);
-}
-
-void MainWindow::closeTab(int index) {
-    if (busy() || index < 0 || index >= tabs.size()) return;
-    saveCurrentTabState();
-    if (tabs.size() == 1) {
-        if (!canReplace()) return;
-        resetDocument({}, {});
-        return;
-    }
-    const int prevActive = activeTab;
-    if (index != prevActive) {
-        if (tabs.at(index).dirty) {
-            loadTabState(index);
-            if (!canReplace()) {
-                loadTabState(prevActive);
-                return;
-            }
-            tabs.removeAt(index);
-            const int restored = (index < prevActive) ? (prevActive - 1) : prevActive;
-            loadTabState(qBound(0, restored, int(tabs.size()) - 1));
-        } else {
-            tabs.removeAt(index);
-            if (index < activeTab) --activeTab;
-            updateTabBar();
-        }
-        return;
-    }
-    if (!canReplace()) return;
-    tabs.removeAt(index);
-    const int nextIdx = qBound(0, index, int(tabs.size()) - 1);
-    loadTabState(nextIdx);
-}
-
 void MainWindow::resetDocument(Script next, const QString& file) {
     collapsed.clear();
     script = std::move(next);
@@ -838,7 +889,7 @@ bool MainWindow::load(const QString& file) {
     const QString absPath = QFileInfo(file).absoluteFilePath();
     saveCurrentTabState();
     for (int i = 0; i < tabs.size(); ++i) {
-        if (!tabs.at(i).filename.isEmpty() && tabs.at(i).filename == absPath) {
+        if (sameScriptFilePath(tabs.at(i).filename, absPath)) {
             loadTabState(i);
             return true;
         }
@@ -1058,6 +1109,7 @@ void MainWindow::quickSmartClick(ActionType type, bool fromScreen) {
         }
     }
 
+    if (isMinimized() || isHidden()) showNormal();
     raise();
     activateWindow();
 
@@ -1200,12 +1252,54 @@ void MainWindow::showStep(int row){
     table->selectRow(row);
 }
 
+void MainWindow::clearDebugHighlight() {
+    if (!table || debugHighlightRow < 0 || debugHighlightRow >= table->rowCount()) {
+        debugHighlightRow = -1;
+        return;
+    }
+    const int r = debugHighlightRow;
+    debugHighlightRow = -1;
+    const auto pal = themePalette();
+    const bool disabled = (r < script.actions.size() && !script.actions.at(r).enabled);
+    const QBrush bg = disabled ? QBrush(pal.disabledBg) : QBrush();
+    if (auto* item0 = table->item(r, 0)) {
+        const QString txt = item0->text();
+        if (txt.startsWith(QStringLiteral("▶ "))) item0->setText(txt.mid(2));
+    }
+    for (int c = 0; c < table->columnCount(); ++c) {
+        if (auto* it = table->item(r, c)) it->setBackground(bg);
+    }
+}
+
+void MainWindow::updateDebugHighlight() {
+    clearDebugHighlight();
+    if (!table || external || !playing) return;
+    const auto st = engine.state();
+    if (st != EngineState::Paused && st != EngineState::Stepping) return;
+    const int nextPc = engine.currentStepIndex();
+    if (nextPc < 0 || nextPc >= table->rowCount()) return;
+    debugHighlightRow = nextPc;
+    const auto pal = themePalette();
+    if (auto* item0 = table->item(nextPc, 0)) {
+        if (!item0->text().startsWith(QStringLiteral("▶ "))) {
+            item0->setText(QStringLiteral("▶ ") + item0->text());
+        }
+    }
+    for (int c = 0; c < table->columnCount(); ++c) {
+        if (auto* it = table->item(nextPc, c)) it->setBackground(pal.debugHighlightBg);
+    }
+    showStep(nextPc);
+    if (auto* item1 = table->item(nextPc, 1)) table->scrollToItem(item1);
+}
+
 void MainWindow::refresh(int focusRow) {
     QSignalBlocker block(table);
+    debugHighlightRow = -1;
     table->setRowCount(0);
     table->setRowCount(int(script.actions.size()));
-    empty->hide();
+    if (empty) empty->setVisible(script.actions.isEmpty());
 
+    const auto pal = themePalette();
     const auto outline=stepOutline(script.actions);
     for(int i=0;i<script.actions.size();++i){
         const auto& a=script.actions[i];
@@ -1216,7 +1310,7 @@ void MainWindow::refresh(int focusRow) {
         if(node.last>i)stepItem->setData(Qt::UserRole,collapsed.contains(a.id));
         stepItem->setToolTip(a.comment);
         if (a.breakpoint) {
-            stepItem->setForeground(QColor(QStringLiteral("#a61b1b")));
+            stepItem->setForeground(pal.accentError);
             stepItem->setText("● "+stepItem->text());
         }
         const int depth = node.depth;
@@ -1235,14 +1329,11 @@ void MainWindow::refresh(int focusRow) {
         delayItem->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
 
         if (!a.enabled) {
-            const bool dark = isDarkThemeActive();
-            const QColor muted(dark ? QStringLiteral("#7f8ea6") : QStringLiteral("#4d5f75"));
-            const QColor disabledRowBg(dark ? QStringLiteral("#1a202b") : QStringLiteral("#f2f5fa"));
             QFont f = stepItem->font();
             f.setItalic(true);
             for (auto* cell : {stepItem, descItem, delayItem}) {
-                cell->setForeground(muted);
-                cell->setBackground(disabledRowBg);
+                cell->setForeground(pal.textMuted);
+                cell->setBackground(pal.disabledBg);
                 cell->setFont(f);
             }
         }
@@ -1332,7 +1423,8 @@ void MainWindow::syncState() {
 
     if (stats) {
         const bool simulate = dry->isChecked();
-        stats->setStyleSheet(simulate ? QString() : QStringLiteral("color:#a61b1b; font-weight:600;"));
+        const auto pal = themePalette();
+        stats->setStyleSheet(simulate ? QString() : QStringLiteral("color:%1; font-weight:600;").arg(pal.accentError.name()));
         stats->setText(QStringLiteral("%1 · %2 · %3 %4")
                            .arg(simulate ? T("Simulation", "Симуляция", "Simulation")
                                          : T("Live input", "Реальный ввод", "Echte Eingabe"), native.backendName)
@@ -1350,7 +1442,7 @@ QList<int> MainWindow::selected() const {
 }
 
 void MainWindow::copy(bool cut) {
-    const auto rows = selected();
+    const auto rows = expandCollapsedSelection(script, collapsed, selected());
     if (rows.isEmpty()) return;
     copied.clear();
     for (int r : rows) copied.actions.append(script.actions.at(r));
@@ -1365,7 +1457,7 @@ void MainWindow::copy(bool cut) {
 
 void MainWindow::paste() {
     if (copied.actions.isEmpty()) return;
-    const auto rows = selected();
+    const auto rows = expandCollapsedSelection(script, collapsed, selected());
     const int pos = rows.isEmpty() ? int(script.actions.size()) : rows.last()+1;
     Script draft = script;
     QString error;
@@ -1377,7 +1469,7 @@ void MainWindow::paste() {
 }
 
 void MainWindow::erase() {
-    const auto rows = selected();
+    const auto rows = expandCollapsedSelection(script, collapsed, selected());
     if (rows.isEmpty()) return;
     Script draft = script;
     for (int i = rows.size() - 1; i >= 0; --i) {
@@ -1388,19 +1480,44 @@ void MainWindow::erase() {
 }
 
 void MainWindow::move(int direction) {
-    const auto rows = selected();
+    const auto rows = expandCollapsedSelection(script, collapsed, selected());
     if (rows.isEmpty() || direction == 0) return;
+    const bool contiguous = (rows.last() - rows.first() + 1 == int(rows.size()));
+    if (contiguous) {
+        const auto outline = stepOutline(script.actions);
+        auto isRowCollapsedHidden = [&](int idx) {
+            for (int p = outline.at(idx).parent; p >= 0; p = outline.at(p).parent) {
+                if (collapsed.contains(script.actions.at(p).id)) return true;
+            }
+            return false;
+        };
+        if (direction < 0) {
+            if (rows.first() == 0) return;
+            int target = rows.first() - 1;
+            while (target > 0 && isRowCollapsedHidden(target)) --target;
+            moveRowsTo(rows, target);
+            return;
+        }
+        int after = rows.last() + 1;
+        if (after >= int(script.actions.size())) return;
+        if (collapsed.contains(script.actions.at(after).id) && outline.at(after).last > after) {
+            after = outline.at(after).last;
+        }
+        moveRowsTo(rows, after + 1);
+        return;
+    }
+
     Script draft = script;
     int first = rows.first();
     int last = rows.last();
     if (direction < 0 && first == 0) return;
-    if (direction > 0 && last + 1 >= draft.actions.size()) return;
+    if (direction > 0 && last + 1 >= int(draft.actions.size())) return;
 
     if (direction < 0) {
         for (int r : rows) draft.actions.swapItemsAt(r, r - 1);
         first -= 1;
     } else {
-        for (int i = rows.size() - 1; i >= 0; --i) {
+        for (int i = int(rows.size()) - 1; i >= 0; --i) {
             const int r = rows.at(i);
             draft.actions.swapItemsAt(r, r + 1);
         }
@@ -1408,26 +1525,20 @@ void MainWindow::move(int direction) {
     }
     commit(std::move(draft), first);
     QItemSelection selection;
-    for (int row : rows)
-        selection.select(table->model()->index(row + direction, 0), table->model()->index(row + direction, 2));
-    table->selectionModel()->select(selection, QItemSelectionModel::ClearAndSelect);
+    for (int row : rows) {
+        const int movedRow = row + direction;
+        if (movedRow >= 0 && movedRow < table->rowCount() && !table->isRowHidden(movedRow)) {
+            selection.select(table->model()->index(movedRow, 0), table->model()->index(movedRow, 2));
+        }
+    }
+    if (!selection.isEmpty()) {
+        table->selectionModel()->select(selection, QItemSelectionModel::ClearAndSelect);
+    }
 }
 
 void MainWindow::moveRowsTo(const QList<int>& rows, int insertBeforeRow) {
     if (rows.isEmpty() || script.actions.isEmpty()) return;
-    const auto outline = stepOutline(script.actions);
-    QSet<int> expanded;
-    for (int r : rows) {
-        if (r < 0 || r >= script.actions.size()) continue;
-        expanded.insert(r);
-        if (collapsed.contains(script.actions.at(r).id) && outline.at(r).last > r) {
-            for (int k = r + 1; k <= outline.at(r).last && k < script.actions.size(); ++k) {
-                expanded.insert(k);
-            }
-        }
-    }
-    QList<int> toMove = expanded.values();
-    std::sort(toMove.begin(), toMove.end());
+    const QList<int> toMove = expandCollapsedSelection(script, collapsed, rows);
     if (toMove.isEmpty()) return;
 
     int target = std::clamp(insertBeforeRow, 0, int(script.actions.size()));
@@ -1459,6 +1570,7 @@ void MainWindow::moveRowsTo(const QList<int>& rows, int insertBeforeRow) {
 
 void MainWindow::findReplace() {
     if (script.actions.isEmpty()) return;
+    const QList<int> initialSelection = expandCollapsedSelection(script, collapsed, selected());
     QDialog d(this);
     d.setWindowTitle(T("Find and Replace", "Найти и заменить", "Suchen und Ersetzen"));
     d.resize(440, 170);
@@ -1469,7 +1581,7 @@ void MainWindow::findReplace() {
     auto* csBox = new QCheckBox(T("Case Sensitive", "Учитывать регистр", "Groß-/Kleinschreibung"));
     csBox->setChecked(caseSensitive);
     auto* selBox = new QCheckBox(L("dlg.batch.selected_only"));
-    selBox->setEnabled(!selected().isEmpty());
+    selBox->setEnabled(!initialSelection.isEmpty());
     f->addRow(L("dlg.find.prompt"), findEdit);
     f->addRow(T("Replace with:", "Заменить на:", "Ersetzen durch:"), replEdit);
     f->addRow(csBox);
@@ -1486,6 +1598,11 @@ void MainWindow::findReplace() {
     row->addWidget(closeBtn);
     lay->addLayout(row);
 
+    int nextStartPos = std::max(0, table->currentRow());
+    connect(findEdit, &QLineEdit::textChanged, &d, [&] {
+        nextStartPos = std::max(0, table->currentRow());
+    });
+
     auto doReplace = [&](bool all) {
         const QString needle = findEdit->text();
         if (needle.isEmpty()) return;
@@ -1495,8 +1612,10 @@ void MainWindow::findReplace() {
         caseSensitive = csBox->isChecked();
 
         QList<int> indices;
-        if (selBox->isChecked() && !selected().isEmpty()) {
-            indices = selected();
+        if (selBox->isChecked() && !initialSelection.isEmpty()) {
+            for (int r : initialSelection) {
+                if (r >= 0 && r < script.actions.size()) indices.append(r);
+            }
         } else {
             for (int i = 0; i < script.actions.size(); ++i) indices.append(i);
         }
@@ -1505,42 +1624,27 @@ void MainWindow::findReplace() {
         Script draft = script;
         int total = 0;
         int lastRow = table->currentRow();
-        const int startPos = std::max(0, table->currentRow());
         const int countIdx = int(indices.size());
         int offset = 0;
         if (!all) {
+            bool foundOffset = false;
             for (int k = 0; k < countIdx; ++k) {
-                if (indices.at(k) >= startPos) { offset = k; break; }
+                if (indices.at(k) >= nextStartPos) { offset = k; foundOffset = true; break; }
             }
+            if (!foundOffset) offset = 0;
         }
         for (int step = 0; step < countIdx; ++step) {
             const int idx = indices.at((offset + step) % countIdx);
-            Action& a = draft.actions[idx];
-            bool hit = false;
-            if (a.comment.contains(needle, cs)) {
-                total += a.comment.count(needle, cs);
-                a.comment.replace(needle, replacement, cs);
-                hit = true;
-            }
-            for (auto it = a.params.begin(); it != a.params.end(); ++it) {
-                const QString k = it.key();
-                if (k == QLatin1String("imageId") || k == QLatin1String("neighborImageId") || k == QLatin1String("png")) continue;
-                if (it.value().typeId() != QMetaType::QString) continue;
-                QString v = it.value().toString();
-                if (v.contains(needle, cs)) {
-                    total += v.count(needle, cs);
-                    v.replace(needle, replacement, cs);
-                    it.value() = v;
-                    hit = true;
-                }
-            }
-            if (hit) {
+            const int replaced = replaceInAction(draft.actions[idx], needle, replacement, cs);
+            if (replaced > 0) {
+                total += replaced;
                 lastRow = idx;
                 if (!all) break;
             }
         }
         if (total > 0) {
             commit(std::move(draft), lastRow);
+            nextStartPos = lastRow + 1;
             status->setText(T("Replaced %1 occurrence(s).", "Заменено совпадений: %1.", "%1 Treffer ersetzt.").arg(total));
         } else {
             status->setText(T("Not found: %1", "Не найдено: %1", "Nicht gefunden: %1").arg(needle));
@@ -1690,22 +1794,32 @@ void MainWindow::batchSteps() {
     syncScope(scopeBox->currentIndex());
     auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     form->addRow(btns);
-    connect(btns, &QDialogButtonBox::accepted, &d, &QDialog::accept);
+    connect(btns, &QDialogButtonBox::accepted, &d, [&] {
+        if (scopeBox->currentIndex() == 2 && filterEdit->text().trimmed().isEmpty()) {
+            QMessageBox::warning(&d, d.windowTitle(),
+                T("Enter filter text to match steps.", "Введите текст фильтра для отбора шагов.",
+                  "Geben Sie Filtertext für die Schritte ein."));
+            filterEdit->setFocus();
+            return;
+        }
+        d.accept();
+    });
     connect(btns, &QDialogButtonBox::rejected, &d, &QDialog::reject);
     if (d.exec() != QDialog::Accepted) return;
 
     QList<int> targets;
     const int scope = scopeBox->currentIndex();
     if (scope == 0) {
-        targets = selected();
+        targets = expandCollapsedSelection(script, collapsed, selected());
     } else if (scope == 1) {
         const int a = std::min(fromSpin->value(), toSpin->value()) - 1;
         const int b = std::max(fromSpin->value(), toSpin->value()) - 1;
         for (int i = a; i <= b && i < script.actions.size(); ++i) targets.append(i);
     } else {
         const QString needle = filterEdit->text().trimmed();
+        if (needle.isEmpty()) return;
         for (int i = 0; i < script.actions.size(); ++i) {
-            if (needle.isEmpty() || describeStep(script.actions.at(i)).contains(needle, Qt::CaseInsensitive))
+            if (actionMatchesBatchFilter(script.actions.at(i), needle))
                 targets.append(i);
         }
     }
@@ -1714,6 +1828,11 @@ void MainWindow::batchSteps() {
     Script draft = script;
     const int op = opBox->currentIndex();
     if (op == 2) {
+        const auto ans = QMessageBox::question(
+            this, d.windowTitle(),
+            T("Delete %1 matching step(s)?", "Удалить шагов: %1?", "%1 passende Schritte löschen?").arg(targets.size()),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (ans != QMessageBox::Yes) return;
         std::sort(targets.begin(), targets.end(), std::greater<int>());
         for (int idx : targets) draft.actions.removeAt(idx);
         const auto keep = referencedImages(draft.actions);
@@ -1970,8 +2089,26 @@ void MainWindow::applyPlayOptionsToUi(const PlayOptions& o) {
 
 void MainWindow::syncPlayOptionsToScript() {
     if (syncingPlayOptions) return;
+    const PlayOptions next = playOptions();
+    const PlayOptions prev = script.hasPlayOptions ? script.playOptions : PlayOptions{};
+    const bool unchanged =
+        next.repeatMode == prev.repeatMode &&
+        next.repeatCount == prev.repeatCount &&
+        next.repeatMinutes == prev.repeatMinutes &&
+        next.repeatSeconds == prev.repeatSeconds &&
+        next.repeatTimeValue == prev.repeatTimeValue &&
+        next.repeatTimeUnit == prev.repeatTimeUnit &&
+        next.speedPercent == prev.speedPercent &&
+        next.backgroundMode == prev.backgroundMode &&
+        next.stopOnError == prev.stopOnError &&
+        next.returnFocus == prev.returnFocus &&
+        next.shutdownAfter == prev.shutdownAfter &&
+        next.humanizeMouse == prev.humanizeMouse &&
+        next.clickJitterPx == prev.clickJitterPx &&
+        next.delayJitterPercent == prev.delayJitterPercent;
+    if (unchanged) return;
     script.hasPlayOptions = true;
-    script.playOptions = playOptions();
+    script.playOptions = next;
     dirty = (ScriptIO::serializeToJson(script) != saved);
     syncState();
 }
@@ -1984,21 +2121,26 @@ void MainWindow::showFloatingStopPill(const QString& labelText, bool forRecordin
     auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), pill);
     connect(escape, &QShortcut::activated, this, [this] { stop(); });
     pill->setObjectName(QStringLiteral("stopPill"));
+    const auto pal = themePalette();
     pill->setStyleSheet(isDarkThemeActive()
-        ? "QWidget#stopPill{background:#1e2430;border:1px solid #3b82f6;border-radius:4px;}"
-          "QLabel{background:transparent;border:none;color:#e6edf7;font-weight:600;padding:0 3px;}"
-          "QPushButton{border:1px solid #445470;border-radius:3px;padding:2px 8px;background:#273042;color:#e6edf7;font-weight:600;}"
-          "QPushButton:hover{background:#5c1d24;border-color:#ef4444;color:#fecaca;}"
-          "QToolButton{border:1px solid #445470;border-radius:3px;padding:2px 5px;background:#273042;color:#e6edf7;font-weight:600;}"
-          "QToolButton:hover{background:#313e57;border-color:#60a5fa;color:#ffffff;}"
-        : "QWidget#stopPill{background:#ffffff;border:1px solid #2563eb;border-radius:4px;}"
-          "QLabel{background:transparent;border:none;color:#142538;font-weight:600;padding:0 3px;}"
-          "QPushButton{border:1px solid #9eb2cc;border-radius:3px;padding:2px 8px;background:#f5f8fd;color:#142538;font-weight:600;}"
-          "QPushButton:hover{background:#fee2e2;border-color:#dc2626;color:#881313;}"
-          "QPushButton:pressed{background:#fecaca;border-color:#b91c1c;color:#7f1d1d;}"
-          "QToolButton{border:1px solid #9eb2cc;border-radius:3px;padding:2px 5px;background:#f5f8fd;color:#142538;font-weight:600;}"
-          "QToolButton:hover{background:#e3eeff;border-color:#2463cc;color:#0f2847;}"
-          "QToolButton:pressed{background:#cfe2ff;border-color:#1c4ea8;color:#0d2340;}");
+        ? QStringLiteral(
+              "QWidget#stopPill{background:%1;border:1px solid %3;border-radius:4px;}"
+              "QLabel{background:transparent;border:none;color:%2;font-weight:600;padding:0 3px;}"
+              "QPushButton{border:1px solid %5;border-radius:3px;padding:2px 8px;background:%4;color:%2;font-weight:600;}"
+              "QPushButton:hover{background:#5c1d24;border-color:#ef4444;color:#fecaca;}"
+              "QToolButton{border:1px solid %5;border-radius:3px;padding:2px 5px;background:%4;color:%2;font-weight:600;}"
+              "QToolButton:hover{background:#313e57;border-color:#60a5fa;color:#ffffff;}")
+              .arg(pal.pillBg.name(), pal.pillFg.name(), pal.pillBorder.name(), pal.surfaceAlt.name(), pal.border.name())
+        : QStringLiteral(
+              "QWidget#stopPill{background:%1;border:1px solid %3;border-radius:4px;}"
+              "QLabel{background:transparent;border:none;color:%2;font-weight:600;padding:0 3px;}"
+              "QPushButton{border:1px solid %5;border-radius:3px;padding:2px 8px;background:%4;color:%2;font-weight:600;}"
+              "QPushButton:hover{background:#fee2e2;border-color:#dc2626;color:#881313;}"
+              "QPushButton:pressed{background:#fecaca;border-color:#b91c1c;color:#7f1d1d;}"
+              "QToolButton{border:1px solid %5;border-radius:3px;padding:2px 5px;background:%4;color:%2;font-weight:600;}"
+              "QToolButton:hover{background:#e3eeff;border-color:#2463cc;color:#0f2847;}"
+              "QToolButton:pressed{background:#cfe2ff;border-color:#1c4ea8;color:#0d2340;}")
+              .arg(pal.pillBg.name(), pal.pillFg.name(), pal.pillBorder.name(), pal.surfaceAlt.name(), pal.border.name()));
     auto* hl = new QHBoxLayout(pill);
     hl->setContentsMargins(6, 3, 6, 3);
     hl->setSpacing(4);
@@ -2074,7 +2216,14 @@ QString MainWindow::playbackRemainingText() const {
     return {};
 }
 
-void MainWindow::refreshPlaybackProgressUi() {
+void MainWindow::updateTickInterval() {
+    const int desired = (playing && engine.state() == EngineState::Running && !engine.isBusy()) ? 1 : 40;
+    if (tick.interval() != desired) tick.setInterval(desired);
+}
+
+void MainWindow::refreshPlaybackProgressUi(bool force) {
+    if (!force && progressUiClock.isValid() && progressUiClock.elapsed() < 120) return;
+    progressUiClock.restart();
     const bool isPlaying = active();
     const QString rem = isPlaying ? playbackRemainingText() : QString();
     if (stopRemainAction && stopRemainLabel) {
@@ -2095,8 +2244,8 @@ void MainWindow::refreshPlaybackProgressUi() {
     }
 }
 
-void MainWindow::start(bool debug, const QString& externalFile, int startIndex) {
-    if (busy() || QApplication::activeModalWidget()) return;
+bool MainWindow::start(bool debug, const QString& externalFile, int startIndex) {
+    if (busy() || QApplication::activeModalWidget()) return false;
 
     Script target = script;
     const bool isExt = !externalFile.isEmpty();
@@ -2104,10 +2253,10 @@ void MainWindow::start(bool debug, const QString& externalFile, int startIndex) 
         QString err;
         if (!ScriptIO::loadFromFile(externalFile, target, &err)) {
             showError(L("msg.file_error").arg(err));
-            return;
+            return false;
         }
     }
-    startScript(std::move(target), debug, isExt ? externalFile : filename, startIndex, isExt, !isExt);
+    return startScript(std::move(target), debug, isExt ? externalFile : filename, startIndex, isExt, !isExt);
 }
 
 void MainWindow::runSelectedSteps() {
@@ -2125,7 +2274,7 @@ void MainWindow::runSelectedSteps() {
     startScript(std::move(subset), false, filename, 0, true, true);
 }
 
-void MainWindow::startScript(Script target, bool debug, const QString& baseFile, int startIndex, bool isExternal, bool useCurrentTabOptions) {
+bool MainWindow::startScript(Script target, bool debug, const QString& baseFile, int startIndex, bool isExternal, bool useCurrentTabOptions) {
     external = isExternal;
     if (target.actions.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("OpenAMK"),
@@ -2133,14 +2282,18 @@ void MainWindow::startScript(Script target, bool debug, const QString& baseFile,
               "В сценарии нет шагов — сначала добавьте действия.",
               "Keine Aktionen vorhanden — bitte zuerst Schritte hinzufügen."));
         external = false;
-        return;
+        return false;
     }
 
     if (log) log->clear();
     refreshVariablesTable({}, {});
     if (options.enableLog || debug) showLog(debug);
 
-    engine.setPlatform(dry->isChecked() ? createDryRunPlatform() : native);
+    // Toolbar "Simulate" applies only to interactive editor runs (useCurrentTabOptions == true),
+    // never forcing background Scheduler / Trigger / external hotkey scripts into Dry Run.
+    const bool simulate = useCurrentTabOptions && dry && dry->isChecked();
+    simulatePlayback = simulate;
+    engine.setPlatform(simulate ? createDryRunPlatform() : native);
     engine.setBaseDirectory(baseFile.isEmpty() ? QDir::currentPath() : QFileInfo(baseFile).absolutePath());
     PlayOptions opts = useCurrentTabOptions
         ? playOptions()
@@ -2151,11 +2304,12 @@ void MainWindow::startScript(Script target, bool debug, const QString& baseFile,
     engine.prepare(target, opts, debug, startIndex);
     if (engine.state() == EngineState::Error || engine.state() == EngineState::Completed) {
         external = false;
+        simulatePlayback = false;
         const auto error = engine.state() == EngineState::Error ? engine.lastError() : QString();
         syncState();
         status->setText(error.isEmpty() ? T("No enabled steps", "Нет активных шагов", "Keine aktiven Schritte") : error);
         if (!error.isEmpty()) showError(error);
-        return;
+        return false;
     }
     playing = true;
     debugPlayback = debug;
@@ -2167,27 +2321,36 @@ void MainWindow::startScript(Script target, bool debug, const QString& baseFile,
         : (L("msg.playing") + QStringLiteral("  ·  ") + initialRem);
     status->setText(debug ? T("F7 Step Into · F8/F10 Step Over · F6 Run", "F7 шаг внутрь · F8/F10 шаг поверх · F6 старт", "F7 Hinein · F8/F10 Überspringen · F6 Start")
                           : initialPlayText);
-    if (debug && !external && startIndex >= 0 && startIndex < table->rowCount()) table->selectRow(startIndex);
+    if (debug) updateDebugHighlight();
 
-    if (options.showStatusWindow && !debug && !dry->isChecked()) {
+    if (options.showStatusWindow && !debug && !simulate) {
         showFloatingStopPill(initialPlayText, false);
     }
 
-    if (!debug && !dry->isChecked() && !opts.backgroundMode) {
+    if (!debug && !simulate && !opts.backgroundMode) {
         showMinimized();
     }
-    // Let the script own its delays, without a 40 ms penalty on every step.
-    tick.setInterval(1);
+    // Let the script own its delays, switching back to 40 ms whenever paused, stepping, busy, or stopped.
+    updateTickInterval();
     syncState();
-    refreshPlaybackProgressUi();
+    refreshPlaybackProgressUi(true);
+    return true;
 }
 
 void MainWindow::pause() {
     if (!active()) return;
     const bool nowPaused = engine.state() == EngineState::Running;
     engine.setPaused(nowPaused);
-    if (debugPlayback) status->setText(nowPaused ? L("msg.paused") : L("msg.playing"));
-    refreshPlaybackProgressUi();
+    if (debugPlayback || nowPaused) {
+        QString txt = nowPaused ? L("msg.paused") : L("msg.playing");
+        if (engine.isInSubscript()) {
+            txt += QStringLiteral(" · ") + T("In sub-script", "В подпрограмме", "Im Unterskript");
+        }
+        status->setText(txt);
+    }
+    updateDebugHighlight();
+    updateTickInterval();
+    refreshPlaybackProgressUi(true);
     syncState();
 }
 
@@ -2199,11 +2362,15 @@ void MainWindow::runStep(bool manual, bool stepInto) {
     if (engine.isBusy()) return;
     const bool more = engine.stepOnce(manual, stepInto);
     if (!more && playing) {
+        const bool wasSimulated = simulatePlayback;
         playing = false;
         showRepeatRemaining = false;
         debugPlayback = false;
+        simulatePlayback = false;
         external = false;
-        tick.setInterval(40);
+        clearDebugHighlight();
+        progressUiClock.invalidate();
+        updateTickInterval();
         hideFloatingStopPill();
         bindShortcuts();
         if (engine.playOptions().returnFocus && (isMinimized() || isHidden())) {
@@ -2218,8 +2385,28 @@ void MainWindow::runStep(bool manual, bool stepInto) {
             status->setText(L("msg.stopped"));
         } else {
             status->setText(L("msg.finished"));
-            if (!manual && !dry->isChecked() && engine.playOptions().shutdownAfter) {
+            if (!manual && !wasSimulated && engine.playOptions().shutdownAfter) {
                 QTimer::singleShot(0, this, [this] { triggerShutdownCountdown(); });
+            }
+        }
+    } else {
+        updateTickInterval();
+        if (engine.state() == EngineState::Paused || engine.state() == EngineState::Stepping) {
+            updateDebugHighlight();
+            if (engine.isInSubscript()) {
+                const int pc = engine.currentStepIndex();
+                QString subLabel;
+                if (!external && pc >= 0 && pc < script.actions.size() && script.actions.at(pc).type == A::CallScript) {
+                    subLabel = QFileInfo(script.actions.at(pc).params.value(QStringLiteral("path")).toString()).fileName();
+                }
+                status->setText(subLabel.isEmpty()
+                    ? T("Stepping sub-script (step %1)", "Отладка подпрограммы (шаг %1)", "Unterskript-Schritt (Schritt %1)").arg(pc + 1)
+                    : T("Stepping sub-script: %1 (step %2)", "Отладка подпрограммы: %1 (шаг %2)", "Unterskript: %1 (Schritt %2)").arg(subLabel).arg(pc + 1));
+            } else if (manual) {
+                const int nextPc = engine.currentStepIndex();
+                status->setText(T("Next step: %1 · F7 Step Into · F8/F10 Step Over · F6 Run",
+                                  "Следующий шаг: %1 · F7 внутрь · F8/F10 поверх · F6 старт",
+                                  "Nächster Schritt: %1 · F7 Hinein · F8/F10 Überspringen · F6 Start").arg(nextPc + 1));
             }
         }
     }
@@ -2238,6 +2425,7 @@ void MainWindow::updatePlayback() {
         QTimer::singleShot(0, this, [this] { close(); });
         return;
     }
+    updateTickInterval();
     if (recording && recordStatus) {
         const auto text = QStringLiteral("● REC  %1").arg(buffer.size());
         if (text != recordStatus->text()) {
@@ -2247,10 +2435,11 @@ void MainWindow::updatePlayback() {
         if (buffer.size() >= 500000) endRecording();
     }
     if (!active()) return;
-    refreshPlaybackProgressUi();
+    refreshPlaybackProgressUi(false);
     if (engine.state() == EngineState::Running && !engine.isBusy()) {
         runStep(false);
-        if (active()) refreshPlaybackProgressUi();
+        updateTickInterval();
+        if (active()) refreshPlaybackProgressUi(false);
     }
 }
 
@@ -2264,8 +2453,11 @@ void MainWindow::stop() {
     playing = false;
     showRepeatRemaining = false;
     debugPlayback = false;
+    simulatePlayback = false;
     external = false;
-    tick.setInterval(40);
+    clearDebugHighlight();
+    progressUiClock.invalidate();
+    updateTickInterval();
     hideFloatingStopPill();
     bindShortcuts();
     status->setText(L("msg.stopped"));
@@ -2307,8 +2499,8 @@ void MainWindow::record() {
 
 void MainWindow::beginRecordingNow() {
     if (recording) return;
-    showMinimized();
     recording = true;
+    showMinimized();
     bindShortcuts();
     showFloatingStopPill(QStringLiteral("● REC  0"), true);
     auto recOpts = options.record;
@@ -2326,7 +2518,11 @@ void MainWindow::beginRecordingNow() {
         recording = false;
         hideFloatingStopPill();
         bindShortcuts();
-        showNormal();
+        if (isMinimized() || isHidden()) {
+            showNormal();
+            raise();
+            activateWindow();
+        }
         showError(T("Failed to start input recorder.", "Не удалось запустить запись ввода.",
                     "Eingabeaufnahme konnte nicht gestartet werden."));
         syncState();
@@ -2360,7 +2556,7 @@ void MainWindow::endRecording(bool discard) {
         return;
     }
 
-    if (isMinimized()) {
+    if (isMinimized() || isHidden()) {
         showNormal();
         raise();
         activateWindow();
@@ -2449,16 +2645,22 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         event->ignore();
         return;
     }
-    pendingClose = false;
-    saveCurrentTabState();
-    for (int i = 0; i < tabs.size(); ++i) {
-        if (!tabs.at(i).dirty) continue;
-        if (i != activeTab) loadTabState(i);
-        if (!canReplace()) {
-            event->ignore();
-            return;
+    if (editing || utility || QApplication::activeModalWidget()) {
+        if (isMinimized() || isHidden()) showNormal();
+        raise();
+        if (QWidget* modal = QApplication::activeModalWidget()) {
+            modal->raise();
+            modal->activateWindow();
+        } else {
+            activateWindow();
         }
-        saveCurrentTabState();
+        event->ignore();
+        return;
+    }
+    pendingClose = false;
+    if (!confirmCloseAllTabs()) {
+        event->ignore();
+        return;
     }
     options.lastFilePath = filename;
     AppSettingsStore::save(options);

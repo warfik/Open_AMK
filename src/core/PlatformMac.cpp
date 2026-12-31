@@ -14,6 +14,9 @@
 #include <QTimer>
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdlib>
+#include <memory>
 #include <utility>
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
@@ -64,7 +67,10 @@ int keyCodeFor(QString name) {
         {"CTRL", kVK_Control}, {"CONTROL", kVK_Control}, {"LCTRL", kVK_Control}, {"RCTRL", kVK_RightControl},
         {"SHIFT", kVK_Shift}, {"LSHIFT", kVK_Shift}, {"RSHIFT", kVK_RightShift},
         {"ALT", kVK_Option}, {"OPTION", kVK_Option}, {"LALT", kVK_Option}, {"RALT", kVK_RightOption},
-        {"CMD", kVK_Command}, {"COMMAND", kVK_Command}, {"META", kVK_Command}, {"WIN", kVK_Command},
+        {"CMD", kVK_Command}, {"COMMAND", kVK_Command}, {"LCMD", kVK_Command}, {"LCOMMAND", kVK_Command},
+        {"RCMD", kVK_RightCommand}, {"RCOMMAND", kVK_RightCommand},
+        {"META", kVK_Command}, {"LMETA", kVK_Command}, {"RMETA", kVK_RightCommand},
+        {"WIN", kVK_Command}, {"LWIN", kVK_Command}, {"RWIN", kVK_RightCommand},
         {"CAPSLOCK", kVK_CapsLock},
         {"NUM+", kVK_ANSI_KeypadPlus}, {"NUMPLUS", kVK_ANSI_KeypadPlus},
         {"NUM-", kVK_ANSI_KeypadMinus}, {"NUM*", kVK_ANSI_KeypadMultiply},
@@ -115,7 +121,22 @@ bool sampleMouse(PollingMouseRecorder::Sample& s, bool readKeys) {
             {kVK_F1, "F1"}, {kVK_F2, "F2"}, {kVK_F3, "F3"}, {kVK_F4, "F4"},
             {kVK_F5, "F5"}, {kVK_F6, "F6"}, {kVK_F7, "F7"}, {kVK_F8, "F8"},
             {kVK_F9, "F9"}, {kVK_F10, "F10"}, {kVK_F11, "F11"}, {kVK_F12, "F12"},
-            {kVK_Control, "Ctrl"}, {kVK_Shift, "Shift"}, {kVK_Option, "Alt"}, {kVK_Command, "Cmd"},
+            {kVK_Control, "Ctrl"}, {kVK_RightControl, "Ctrl"},
+            {kVK_Shift, "Shift"}, {kVK_RightShift, "Shift"},
+            {kVK_Option, "Alt"}, {kVK_RightOption, "Alt"},
+            {kVK_Command, "Cmd"}, {kVK_RightCommand, "Cmd"},
+            {kVK_CapsLock, "CapsLock"},
+            {kVK_ANSI_Minus, "-"}, {kVK_ANSI_Equal, "="},
+            {kVK_ANSI_Comma, ","}, {kVK_ANSI_Period, "."}, {kVK_ANSI_Slash, "/"},
+            {kVK_ANSI_Semicolon, ";"}, {kVK_ANSI_Quote, "'"},
+            {kVK_ANSI_LeftBracket, "["}, {kVK_ANSI_RightBracket, "]"},
+            {kVK_ANSI_Backslash, "\\"}, {kVK_ANSI_Grave, "`"},
+            {kVK_ANSI_Keypad0, "Num0"}, {kVK_ANSI_Keypad1, "Num1"}, {kVK_ANSI_Keypad2, "Num2"},
+            {kVK_ANSI_Keypad3, "Num3"}, {kVK_ANSI_Keypad4, "Num4"}, {kVK_ANSI_Keypad5, "Num5"},
+            {kVK_ANSI_Keypad6, "Num6"}, {kVK_ANSI_Keypad7, "Num7"}, {kVK_ANSI_Keypad8, "Num8"},
+            {kVK_ANSI_Keypad9, "Num9"}, {kVK_ANSI_KeypadPlus, "Num+"}, {kVK_ANSI_KeypadMinus, "Num-"},
+            {kVK_ANSI_KeypadMultiply, "Num*"}, {kVK_ANSI_KeypadDivide, "Num/"},
+            {kVK_ANSI_KeypadDecimal, "Num."}, {kVK_ANSI_KeypadEnter, "Enter"},
         };
         for (const auto& e : kPollKeys) {
             if (CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, static_cast<CGKeyCode>(e.code))) {
@@ -139,33 +160,12 @@ bool isPureModifierToken(const QString& p) {
 bool parseMacShortcut(const QString& shortcut, UInt32& outMask, int& outCode) {
     outMask = 0;
     outCode = -1;
-    QString norm = shortcut.trimmed();
-    if (norm.isEmpty()) return false;
-    norm.replace(QStringLiteral("Num++"), QStringLiteral("NUMPLUS"), Qt::CaseInsensitive);
-    norm.replace(QStringLiteral("Num+"), QStringLiteral("NUM"), Qt::CaseInsensitive);
-
     QStringList mods;
-    QString keyTok;
-    bool parsedSplit = true;
-    if (norm == QStringLiteral("+")) {
-        keyTok = QStringLiteral("+");
-    } else if (norm.endsWith(QStringLiteral("++"))) {
-        const QString prefix = norm.left(norm.size() - 2);
-        if (!prefix.isEmpty()) mods = prefix.split(QLatin1Char('+'), Qt::KeepEmptyParts);
-        keyTok = QStringLiteral("+");
-    } else {
-        QStringList parts = norm.split(QLatin1Char('+'), Qt::KeepEmptyParts);
-        if (parts.isEmpty()) parsedSplit = false;
-        else {
-            keyTok = parts.takeLast();
-            mods = std::move(parts);
-        }
-    }
-    if (parsedSplit) {
+    QString keyUpper;
+    if (normalizeHotkeyTokens(shortcut, mods, keyUpper)) {
         UInt32 m = 0;
         bool modsOk = true;
-        for (const QString& rawMod : mods) {
-            const QString mod = rawMod.trimmed().toUpper();
+        for (const QString& mod : mods) {
             if (mod == QStringLiteral("CMD") || mod == QStringLiteral("COMMAND") || mod == QStringLiteral("CTRL") || mod == QStringLiteral("CONTROL"))
                 m |= cmdKey;
             else if (mod == QStringLiteral("META")) m |= controlKey;
@@ -173,8 +173,7 @@ bool parseMacShortcut(const QString& shortcut, UInt32& outMask, int& outCode) {
             else if (mod == QStringLiteral("SHIFT")) m |= shiftKey;
             else { modsOk = false; break; }
         }
-        const QString keyUpper = keyTok.trimmed().toUpper();
-        if (modsOk && !keyUpper.isEmpty() && !isPureModifierToken(keyUpper)) {
+        if (modsOk && !isPureModifierToken(keyUpper)) {
             const int kc = keyCodeFor(keyUpper);
             if (kc >= 0) {
                 outMask = m;
@@ -203,8 +202,31 @@ bool parseMacShortcut(const QString& shortcut, UInt32& outMask, int& outCode) {
 
 class MacInputInjector final : public IInputInjector {
     std::array<bool, 3> pressed{};
+    static constexpr std::array<int, 8> kModCodes = {
+        kVK_Control, kVK_RightControl,
+        kVK_Shift, kVK_RightShift,
+        kVK_Option, kVK_RightOption,
+        kVK_Command, kVK_RightCommand
+    };
+    std::array<bool, 8> modKeysDown{};
     uint64_t modifiers = 0;
     static constexpr CGMouseButton buttons[] = {kCGMouseButtonLeft, kCGMouseButtonRight, kCGMouseButtonCenter};
+
+    static int modIndexFor(int code) {
+        for (std::size_t i = 0; i < kModCodes.size(); ++i) {
+            if (kModCodes[i] == code) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    void recomputeModifiers() {
+        uint64_t m = 0;
+        if (modKeysDown[0] || modKeysDown[1]) m |= kCGEventFlagMaskControl;
+        if (modKeysDown[2] || modKeysDown[3]) m |= kCGEventFlagMaskShift;
+        if (modKeysDown[4] || modKeysDown[5]) m |= kCGEventFlagMaskAlternate;
+        if (modKeysDown[6] || modKeysDown[7]) m |= kCGEventFlagMaskCommand;
+        modifiers = m;
+    }
 
     bool mouseButton(MouseButton button, bool down, int clicks = 1) {
         static constexpr CGEventType types[][2] = {
@@ -229,13 +251,11 @@ class MacInputInjector final : public IInputInjector {
         if (code < 0 || !AXIsProcessTrusted()) return false;
         auto event = CGEventCreateKeyboardEvent(nullptr, CGKeyCode(code), down);
         if (!event) return false;
-        uint64_t mask = 0;
-        if (code == kVK_Option) mask = kCGEventFlagMaskAlternate;
-        if (code == kVK_Command) mask = kCGEventFlagMaskCommand;
-        if (code == kVK_Control) mask = kCGEventFlagMaskControl;
-        if (code == kVK_Shift) mask = kCGEventFlagMaskShift;
-        if (down) modifiers |= mask;
-        else modifiers &= ~mask;
+        const int mIdx = modIndexFor(code);
+        if (mIdx >= 0) {
+            modKeysDown[static_cast<std::size_t>(mIdx)] = down;
+            recomputeModifiers();
+        }
         CGEventSetFlags(event, static_cast<CGEventFlags>(modifiers));
         CGEventPost(kCGHIDEventTap, event);
         CFRelease(event);
@@ -243,6 +263,22 @@ class MacInputInjector final : public IInputInjector {
     }
 
 public:
+    void releaseHeldInputs() override {
+        for (std::size_t i = 0; i < pressed.size(); ++i) {
+            if (pressed[i]) {
+                mouseButton(static_cast<MouseButton>(i), false);
+            }
+        }
+        for (std::size_t i = 0; i < modKeysDown.size(); ++i) {
+            if (modKeysDown[i]) {
+                sendKey(kModCodes[i], false);
+            }
+        }
+        pressed.fill(false);
+        modKeysDown.fill(false);
+        modifiers = 0;
+    }
+
     bool moveMouse(int x, int y) override {
         if (!AXIsProcessTrusted()) return false;
         static constexpr CGEventType drag[] = {kCGEventLeftMouseDragged, kCGEventRightMouseDragged, kCGEventOtherMouseDragged};
@@ -274,7 +310,10 @@ public:
     }
     bool mouseScroll(int delta) override {
         if (!AXIsProcessTrusted()) return false;
-        auto event = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitPixel, 1, delta);
+        if (delta == 0) return true;
+        int lines = delta / 120;
+        if (lines == 0) lines = (delta > 0) ? 1 : -1;
+        auto event = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 1, lines);
         if (!event) return false;
         CGEventPost(kCGHIDEventTap, event);
         CFRelease(event);
@@ -355,15 +394,52 @@ public:
         const auto rect = region.isEmpty() ? geometry : region.intersected(geometry);
         if (rect.isEmpty()) return {};
 
-        // Use one physical scale for matching, including mixed Retina displays.
-        const qreal scale = devicePixelRatio();
-        QImage canvas((rect.size() * scale), QImage::Format_ARGB32);
+        QVector<QScreen*> intersected;
+        for (auto* screen : QGuiApplication::screens()) {
+            if (!rect.intersected(screen->geometry()).isEmpty()) {
+                intersected.append(screen);
+            }
+        }
+        if (intersected.isEmpty()) return {};
+
+        // Single-display capture: return native DPR directly (no rescaling to primary DPR).
+        if (intersected.size() == 1) {
+            QScreen* screen = intersected.first();
+            const QRect part = rect.intersected(screen->geometry());
+            const auto local = part.topLeft() - screen->geometry().topLeft();
+            const auto pixels = screen->grabWindow(0, local.x(), local.y(), part.width(), part.height());
+            if (pixels.isNull()) return {};
+            if (part == rect) {
+                return pixels.toImage().convertToFormat(QImage::Format_ARGB32);
+            }
+            const qreal nativeScale = screen->devicePixelRatio() > 0.0 ? screen->devicePixelRatio() : 1.0;
+            QImage canvas(QSize(std::max(1, qRound(rect.width() * nativeScale)),
+                                std::max(1, qRound(rect.height() * nativeScale))),
+                          QImage::Format_ARGB32);
+            if (canvas.isNull()) return {};
+            canvas.fill(Qt::black);
+            QPainter painter(&canvas);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            const QRectF target((part.topLeft() - rect.topLeft()) * nativeScale, part.size() * nativeScale);
+            painter.drawPixmap(target, pixels, QRectF(pixels.rect()));
+            painter.end();
+            return canvas;
+        }
+
+        // Multi-display span: use max DPR among intersected displays.
+        qreal scale = 1.0;
+        for (auto* screen : intersected) {
+            scale = std::max(scale, screen->devicePixelRatio());
+        }
+        QImage canvas(QSize(std::max(1, qRound(rect.width() * scale)),
+                            std::max(1, qRound(rect.height() * scale))),
+                      QImage::Format_ARGB32);
         if (canvas.isNull()) return {};
         canvas.fill(Qt::black);
         QPainter painter(&canvas);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
         bool read = false;
-        for (auto* screen : QGuiApplication::screens()) {
+        for (auto* screen : intersected) {
             const QRect part = rect.intersected(screen->geometry());
             if (part.isEmpty()) continue;
             const auto local = part.topLeft() - screen->geometry().topLeft();
@@ -405,6 +481,24 @@ int asInteger(CFTypeRef value) {
     return result;
 }
 
+QRect axWindowGeometry(AXUIElementRef w) {
+    if (!w) return {};
+    const auto posVal = axAttribute(w, kAXPositionAttribute);
+    const auto sizeVal = axAttribute(w, kAXSizeAttribute);
+    CGPoint pt{};
+    CGSize sz{};
+    if (!posVal || !sizeVal) return {};
+    if (CFGetTypeID(posVal.get()) != AXValueGetTypeID() || CFGetTypeID(sizeVal.get()) != AXValueGetTypeID()) return {};
+    if (!AXValueGetValue(static_cast<AXValueRef>(posVal.get()), static_cast<AXValueType>(kAXValueCGPointType), &pt)) return {};
+    if (!AXValueGetValue(static_cast<AXValueRef>(sizeVal.get()), static_cast<AXValueType>(kAXValueCGSizeType), &sz)) return {};
+    return QRect(qRound(pt.x), qRound(pt.y), std::max(0, qRound(sz.width)), std::max(0, qRound(sz.height)));
+}
+
+int rectDistance(const QRect& a, const QRect& b) {
+    return std::abs(a.x() - b.x()) + std::abs(a.y() - b.y()) +
+           std::abs(a.width() - b.width()) + std::abs(a.height() - b.height());
+}
+
 class MacWindowManager final : public IWindowManager {
     static QVector<WindowInfo> windows(CGWindowID selected = kCGNullWindowID) {
         const auto mode = selected ? kCGWindowListOptionIncludingWindow : kCGWindowListOptionAll;
@@ -412,23 +506,63 @@ class MacWindowManager final : public IWindowManager {
         const auto entries = static_cast<CFArrayRef>(array.get());
         QVector<WindowInfo> result;
         if (!entries) return result;
+
+        struct AxWinEntry {
+            QString title;
+            QRect bounds;
+        };
+        const bool axTrusted = AXIsProcessTrusted();
+        QHash<int, QVector<AxWinEntry>> axCache;
+        auto resolveAxTitle = [&](int pid, const QRect& geom) -> QString {
+            if (!axTrusted || pid <= 0 || geom.isEmpty()) return {};
+            if (!axCache.contains(pid)) {
+                QVector<AxWinEntry> list;
+                const OwnedCF owner(AXUIElementCreateApplication(pid_t(pid)), &CFRelease);
+                const auto children = axAttribute(asElement(owner.get()), kAXWindowsAttribute);
+                if (children && CFGetTypeID(children.get()) == CFArrayGetTypeID()) {
+                    const auto arr = static_cast<CFArrayRef>(children.get());
+                    for (CFIndex j = 0; j < CFArrayGetCount(arr); ++j) {
+                        const auto w = asElement(CFArrayGetValueAtIndex(arr, j));
+                        if (!w) continue;
+                        list.append({asString(axAttribute(w, kAXTitleAttribute).get()), axWindowGeometry(w)});
+                    }
+                }
+                axCache.insert(pid, std::move(list));
+            }
+            QString bestTitle;
+            int bestDist = 17; // <= ~4px per edge
+            for (const auto& entry : axCache.value(pid)) {
+                if (entry.title.isEmpty() || entry.bounds.isEmpty()) continue;
+                const int d = rectDistance(entry.bounds, geom);
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestTitle = entry.title;
+                }
+            }
+            return bestTitle;
+        };
+
         for (CFIndex i = 0; i < CFArrayGetCount(entries); ++i) {
             const auto entry = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(entries, i));
             auto get = [entry](CFStringRef key) { return CFDictionaryGetValue(entry, key); };
             if (asInteger(get(kCGWindowLayer)) != 0) continue;
             const auto pid = asInteger(get(kCGWindowOwnerPID));
             const auto id = asInteger(get(kCGWindowNumber));
+            if (pid <= 0 || !id) continue;
             WindowInfo info;
-            info.title = asString(get(kCGWindowName));
-            if (info.title.isEmpty() || pid <= 0 || !id) continue;
-            info.processName = asString(get(kCGWindowOwnerName));
-            info.handle = (uint64_t(pid) << 32) | uint32_t(id);
-            info.visible = get(kCGWindowIsOnscreen) == kCFBooleanTrue;
             CGRect frame{};
             const auto bounds = static_cast<CFDictionaryRef>(get(kCGWindowBounds));
             if (bounds && CGRectMakeWithDictionaryRepresentation(bounds, &frame))
                 info.geometry = QRect(qRound(frame.origin.x), qRound(frame.origin.y),
                                       qRound(frame.size.width), qRound(frame.size.height));
+            info.title = asString(get(kCGWindowName));
+            if (info.title.isEmpty()) {
+                info.title = resolveAxTitle(pid, info.geometry);
+            }
+            if (info.title.isEmpty()) continue;
+            info.processName = asString(get(kCGWindowOwnerName));
+            info.handle = (uint64_t(pid) << 32) | uint32_t(id);
+            info.visible = get(kCGWindowIsOnscreen) == kCFBooleanTrue;
             result.append(info);
         }
         return result;
@@ -439,18 +573,48 @@ class MacWindowManager final : public IWindowManager {
         if (!handle || !AXIsProcessTrusted()) return false;
         const auto targets = windows(CGWindowID(handle));
         if (targets.size() != 1 || targets.first().handle != handle) return false;
+        const WindowInfo& target = targets.first();
         const OwnedCF owner(AXUIElementCreateApplication(pid_t(handle >> 32)), &CFRelease);
         auto app = asElement(owner.get());
         const auto children = axAttribute(app, kAXWindowsAttribute);
         if (!children || CFGetTypeID(children.get()) != CFArrayGetTypeID()) return false;
         const auto array = static_cast<CFArrayRef>(children.get());
-        AXUIElementRef match = nullptr;
+
+        AXUIElementRef bestTitleBounds = nullptr;
+        int bestTitleBoundsDist = 17;
+        AXUIElementRef bestBoundsOnly = nullptr;
+        int bestBoundsOnlyDist = 17;
+        AXUIElementRef uniqueTitleMatch = nullptr;
+        int titleMatchCount = 0;
+
         for (CFIndex i = 0; i < CFArrayGetCount(array); ++i) {
             const auto w = asElement(CFArrayGetValueAtIndex(array, i));
-            if (asString(axAttribute(w, kAXTitleAttribute).get()) != targets.first().title) continue;
-            if (match) return false;
-            match = w;
+            if (!w) continue;
+            const QString wt = asString(axAttribute(w, kAXTitleAttribute).get());
+            const bool titleEq = (!target.title.isEmpty() && wt == target.title);
+            if (titleEq) {
+                ++titleMatchCount;
+                uniqueTitleMatch = w;
+            }
+            if (!target.geometry.isEmpty()) {
+                const QRect wg = axWindowGeometry(w);
+                if (!wg.isEmpty()) {
+                    const int d = rectDistance(wg, target.geometry);
+                    if (titleEq && d < bestTitleBoundsDist) {
+                        bestTitleBoundsDist = d;
+                        bestTitleBounds = w;
+                    }
+                    if (d < bestBoundsOnlyDist) {
+                        bestBoundsOnlyDist = d;
+                        bestBoundsOnly = w;
+                    }
+                }
+            }
         }
+
+        AXUIElementRef match = bestTitleBounds;
+        if (!match && bestBoundsOnly) match = bestBoundsOnly;
+        if (!match && titleMatchCount == 1) match = uniqueTitleMatch;
         return match && operation(app, match);
     }
 public:

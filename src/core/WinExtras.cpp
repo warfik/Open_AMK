@@ -5,9 +5,12 @@
 #include <QFileInfo>
 #include <QStringList>
 #include <QSysInfo>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
@@ -47,6 +50,9 @@
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #elif defined(__APPLE__)
+#include <QGuiApplication>
+#include <QRect>
+#include <QScreen>
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -295,10 +301,19 @@ int ignoreX11Error(Display*, XErrorEvent*) {
     return 0;
 }
 
+std::mutex& x11GuardMutex() {
+    static std::mutex m;
+    return m;
+}
+
 struct XDisplayGuard {
+    std::unique_lock<std::mutex> lock;
     Display* dpy = nullptr;
     XErrorHandler prev = nullptr;
-    explicit XDisplayGuard(Display* d) : dpy(d) {
+    XDisplayGuard() : lock(x11GuardMutex()) {
+        static std::once_flag xThreadsOnce;
+        std::call_once(xThreadsOnce, [] { XInitThreads(); });
+        dpy = XOpenDisplay(nullptr);
         if (dpy) prev = XSetErrorHandler(ignoreX11Error);
     }
     ~XDisplayGuard() {
@@ -398,7 +413,16 @@ bool freebsdPtraceIo(pid_t pid, int op, uint64_t address, void* buf, size_t len,
         return false;
     }
     int status = 0;
-    ::waitpid(pid, &status, 0);
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(pid, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    if (waited == -1) {
+        const int waitErr = errno;
+        ::ptrace(PT_DETACH, pid, reinterpret_cast<caddr_t>(1), 0);
+        if (errorOut) *errorOut = QStringLiteral("waitpid failed: %1").arg(QString::fromLocal8Bit(std::strerror(waitErr)));
+        return false;
+    }
     ptrace_io_desc io{};
     io.piod_op = op;
     io.piod_offs = reinterpret_cast<void*>(static_cast<uintptr_t>(address));
@@ -406,7 +430,8 @@ bool freebsdPtraceIo(pid_t pid, int op, uint64_t address, void* buf, size_t len,
     io.piod_len = len;
     const int rc = ::ptrace(PT_IO, pid, reinterpret_cast<caddr_t>(&io), 0);
     const int ioErr = errno;
-    ::ptrace(PT_DETACH, pid, reinterpret_cast<caddr_t>(1), 0);
+    const int detachSig = (WIFSTOPPED(status) && WSTOPSIG(status) != SIGSTOP) ? WSTOPSIG(status) : 0;
+    ::ptrace(PT_DETACH, pid, reinterpret_cast<caddr_t>(1), detachSig);
     if (rc != 0 || io.piod_len != len) {
         if (errorOut) *errorOut = QStringLiteral("ptrace(PT_IO) failed: %1").arg(QString::fromLocal8Bit(std::strerror(ioErr)));
         return false;
@@ -478,6 +503,8 @@ KeySym vkToX11KeySym(uint64_t vk) {
         case 0x10: return XK_Shift_L;
         case 0x11: return XK_Control_L;
         case 0x12: return XK_Alt_L;
+        case 0x13: return XK_Pause;
+        case 0x14: return XK_Caps_Lock;
         case 0x1B: return XK_Escape;
         case 0x20: return XK_space;
         case 0x21: return XK_Page_Up;
@@ -488,14 +515,42 @@ KeySym vkToX11KeySym(uint64_t vk) {
         case 0x26: return XK_Up;
         case 0x27: return XK_Right;
         case 0x28: return XK_Down;
+        case 0x2C: return XK_Print;
         case 0x2D: return XK_Insert;
         case 0x2E: return XK_Delete;
+        case 0x5B: return XK_Super_L;
+        case 0x5C: return XK_Super_R;
+        case 0x6A: return XK_KP_Multiply;
+        case 0x6B: return XK_KP_Add;
+        case 0x6D: return XK_KP_Subtract;
+        case 0x6E: return XK_KP_Decimal;
+        case 0x6F: return XK_KP_Divide;
+        case 0x90: return XK_Num_Lock;
+        case 0x91: return XK_Scroll_Lock;
+        case 0xA0: return XK_Shift_L;
+        case 0xA1: return XK_Shift_R;
+        case 0xA2: return XK_Control_L;
+        case 0xA3: return XK_Control_R;
+        case 0xA4: return XK_Alt_L;
+        case 0xA5: return XK_Alt_R;
+        case 0xBA: return XK_semicolon;     // VK_OEM_1
+        case 0xBB: return XK_equal;         // VK_OEM_PLUS
+        case 0xBC: return XK_comma;         // VK_OEM_COMMA
+        case 0xBD: return XK_minus;         // VK_OEM_MINUS
+        case 0xBE: return XK_period;        // VK_OEM_PERIOD
+        case 0xBF: return XK_slash;         // VK_OEM_2
+        case 0xC0: return XK_grave;         // VK_OEM_3
+        case 0xDB: return XK_bracketleft;   // VK_OEM_4
+        case 0xDC: return XK_backslash;     // VK_OEM_5
+        case 0xDD: return XK_bracketright;  // VK_OEM_6
+        case 0xDE: return XK_apostrophe;    // VK_OEM_7
         default: break;
     }
     if (vk >= 0x30 && vk <= 0x39) return static_cast<KeySym>(vk);
     if (vk >= 0x41 && vk <= 0x5A) return static_cast<KeySym>(vk + 32);
-    if (vk >= 0x70 && vk <= 0x7B) return static_cast<KeySym>(XK_F1 + (vk - 0x70));
-    return static_cast<KeySym>(vk);
+    if (vk >= 0x60 && vk <= 0x69) return static_cast<KeySym>(XK_KP_0 + (vk - 0x60));
+    if (vk >= 0x70 && vk <= 0x87) return static_cast<KeySym>(XK_F1 + (vk - 0x70));
+    return NoSymbol;
 }
 
 void sendEwmhClientMessage(Display* dpy, Window root, Window win, const char* atomName,
@@ -702,7 +757,7 @@ std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t w
         if (errorOut) *errorOut = QStringLiteral("Invalid window handle");
         return std::nullopt;
     }
-    XDisplayGuard guard(XOpenDisplay(nullptr));
+    XDisplayGuard guard;
     if (!guard.dpy) {
         if (errorOut) *errorOut = QStringLiteral("Cannot open X11 display");
         return std::nullopt;
@@ -733,7 +788,7 @@ std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t w
                 const Atom maxV = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT", False);
                 const Atom maxH = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
                 sendEwmhClientMessage(dpy, root, win, "_NET_WM_STATE", 0, static_cast<long>(maxV), static_cast<long>(maxH), 2);
-                sendEwmhClientMessage(dpy, root, win, "_NET_ACTIVE_WINDOW", 2, CurrentTime);
+                sendEwmhClientMessage(dpy, root, win, "_NET_ACTIVE_WINDOW", 1, CurrentTime, 0, 0, 0);
             } else {
                 if (errorOut) *errorOut = QStringLiteral("Unsupported WM_SYSCOMMAND on Linux/X11: 0x%1").arg(sc, 0, 16);
                 return std::nullopt;
@@ -811,9 +866,13 @@ std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t w
             XFlush(dpy); return int64_t{0};
         case 0x020A: { // WM_MOUSEWHEEL
             const int16_t delta = static_cast<int16_t>((wParam >> 16) & 0xFFFF);
-            const unsigned int btn = (delta >= 0) ? 4u : 5u;
-            sendX11Button(dpy, root, win, btn, true, mx, my);
-            sendX11Button(dpy, root, win, btn, false, mx, my);
+            if (delta == 0) return int64_t{0};
+            const unsigned int btn = (delta > 0) ? 4u : 5u;
+            const int notches = std::min(1000, std::max(1, std::abs(static_cast<int>(delta)) / 120));
+            for (int i = 0; i < notches; ++i) {
+                sendX11Button(dpy, root, win, btn, true, mx, my);
+                sendX11Button(dpy, root, win, btn, false, mx, my);
+            }
             XFlush(dpy);
             return int64_t{0};
         }
@@ -838,7 +897,7 @@ std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t w
 }
 
 std::optional<QString> windowTitleFromPoint(int x, int y, QString* errorOut) {
-    XDisplayGuard guard(XOpenDisplay(nullptr));
+    XDisplayGuard guard;
     if (!guard.dpy) {
         if (errorOut) *errorOut = QStringLiteral("Cannot open X11 display");
         return std::nullopt;
@@ -919,6 +978,7 @@ int vkToMacKeyCode(uint64_t vk) {
         case 0x10: return kVK_Shift;
         case 0x11: return kVK_Control;
         case 0x12: return kVK_Option;
+        case 0x14: return kVK_CapsLock;
         case 0x1B: return kVK_Escape;
         case 0x20: return kVK_Space;
         case 0x21: return kVK_PageUp;
@@ -930,6 +990,30 @@ int vkToMacKeyCode(uint64_t vk) {
         case 0x27: return kVK_RightArrow;
         case 0x28: return kVK_DownArrow;
         case 0x2E: return kVK_ForwardDelete;
+        case 0x5B: return kVK_Command;
+        case 0x5C: return kVK_RightCommand;
+        case 0x6A: return kVK_ANSI_KeypadMultiply;
+        case 0x6B: return kVK_ANSI_KeypadPlus;
+        case 0x6D: return kVK_ANSI_KeypadMinus;
+        case 0x6E: return kVK_ANSI_KeypadDecimal;
+        case 0x6F: return kVK_ANSI_KeypadDivide;
+        case 0xA0: return kVK_Shift;
+        case 0xA1: return kVK_RightShift;
+        case 0xA2: return kVK_Control;
+        case 0xA3: return kVK_RightControl;
+        case 0xA4: return kVK_Option;
+        case 0xA5: return kVK_RightOption;
+        case 0xBA: return kVK_ANSI_Semicolon;    // VK_OEM_1
+        case 0xBB: return kVK_ANSI_Equal;        // VK_OEM_PLUS
+        case 0xBC: return kVK_ANSI_Comma;        // VK_OEM_COMMA
+        case 0xBD: return kVK_ANSI_Minus;        // VK_OEM_MINUS
+        case 0xBE: return kVK_ANSI_Period;       // VK_OEM_PERIOD
+        case 0xBF: return kVK_ANSI_Slash;        // VK_OEM_2
+        case 0xC0: return kVK_ANSI_Grave;        // VK_OEM_3
+        case 0xDB: return kVK_ANSI_LeftBracket;  // VK_OEM_4
+        case 0xDC: return kVK_ANSI_Backslash;    // VK_OEM_5
+        case 0xDD: return kVK_ANSI_RightBracket; // VK_OEM_6
+        case 0xDE: return kVK_ANSI_Quote;        // VK_OEM_7
         default: break;
     }
     if (vk >= 'A' && vk <= 'Z') {
@@ -949,10 +1033,17 @@ int vkToMacKeyCode(uint64_t vk) {
         };
         return digits[vk - '0'];
     }
-    if (vk >= 0x70 && vk <= 0x7B) {
+    if (vk >= 0x60 && vk <= 0x69) {
+        static constexpr int keypad[] = {
+            kVK_ANSI_Keypad0, kVK_ANSI_Keypad1, kVK_ANSI_Keypad2, kVK_ANSI_Keypad3, kVK_ANSI_Keypad4,
+            kVK_ANSI_Keypad5, kVK_ANSI_Keypad6, kVK_ANSI_Keypad7, kVK_ANSI_Keypad8, kVK_ANSI_Keypad9
+        };
+        return keypad[vk - 0x60];
+    }
+    if (vk >= 0x70 && vk <= 0x83) {
         static constexpr int fkeys[] = {
-            kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
-            kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12
+            kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+            kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20
         };
         return fkeys[vk - 0x70];
     }
@@ -1258,6 +1349,34 @@ std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t w
                 ok = applyAxToWindow(pid, wid, [](AXUIElementRef, AXUIElementRef w) {
                     return AXUIElementSetAttributeValue(w, kAXMinimizedAttribute, kCFBooleanTrue) == kAXErrorSuccess;
                 }, errorOut);
+            } else if (sc == 0xF030) { // SC_MAXIMIZE
+                ok = applyAxToWindow(pid, wid, [wid](AXUIElementRef, AXUIElementRef w) {
+                    CGRect targetRect = CGDisplayBounds(CGMainDisplayID());
+                    if (qGuiApp) {
+                        QScreen* scr = nullptr;
+                        if (wid != 0) {
+                            const CGPoint org = macWindowOrigin(wid);
+                            scr = QGuiApplication::screenAt(QPoint(qRound(org.x), qRound(org.y)));
+                        }
+                        if (!scr) scr = QGuiApplication::primaryScreen();
+                        if (scr) {
+                            const QRect avail = scr->availableGeometry();
+                            targetRect = CGRectMake(avail.x(), avail.y(), avail.width(), avail.height());
+                        }
+                    }
+                    const CGPoint pos = targetRect.origin;
+                    const CGSize size = targetRect.size;
+                    const OwnedCF origin(AXValueCreate(static_cast<AXValueType>(kAXValueCGPointType), &pos), &CFRelease);
+                    const OwnedCF extent(AXValueCreate(static_cast<AXValueType>(kAXValueCGSizeType), &size), &CFRelease);
+                    if (origin && extent &&
+                        AXUIElementSetAttributeValue(w, kAXPositionAttribute, origin.get()) == kAXErrorSuccess &&
+                        AXUIElementSetAttributeValue(w, kAXSizeAttribute, extent.get()) == kAXErrorSuccess) {
+                        return true;
+                    }
+                    OwnedCF zoomBtn = axAttr(w, kAXZoomButtonAttribute);
+                    auto elem = static_cast<AXUIElementRef>(const_cast<void*>(zoomBtn.get()));
+                    return elem && AXUIElementPerformAction(elem, kAXPressAction) == kAXErrorSuccess;
+                }, errorOut);
             } else if (sc == 0xF120) {
                 ok = applyAxToWindow(pid, wid, [](AXUIElementRef app, AXUIElementRef w) {
                     AXUIElementSetAttributeValue(w, kAXMinimizedAttribute, kCFBooleanFalse);
@@ -1272,6 +1391,10 @@ std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t w
         }
         case 0x0100: // WM_KEYDOWN
         case 0x0101: { // WM_KEYUP
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for keyboard events");
+                return std::nullopt;
+            }
             const int kc = vkToMacKeyCode(wParam);
             if (kc < 0) {
                 if (errorOut) *errorOut = QStringLiteral("Unmapped key code: 0x%1").arg(wParam, 0, 16);
@@ -1286,6 +1409,10 @@ std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t w
             return int64_t{0};
         }
         case 0x0102: { // WM_CHAR
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for keyboard events");
+                return std::nullopt;
+            }
             const UniChar ch = static_cast<UniChar>(wParam & 0xFFFF);
             for (bool down : {true, false}) {
                 OwnedCF ev(CGEventCreateKeyboardEvent(nullptr, 0, down), &CFRelease);
@@ -1296,44 +1423,100 @@ std::optional<int64_t> sendWindowMessage(uint64_t hwnd, uint32_t msg, uint64_t w
             }
             return int64_t{0};
         }
-        case 0x0201: postMacMouse(pid, kCGEventLeftMouseDown, kCGMouseButtonLeft, pt); return int64_t{0};
-        case 0x0202: postMacMouse(pid, kCGEventLeftMouseUp, kCGMouseButtonLeft, pt); return int64_t{0};
+        case 0x0201:
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for mouse events");
+                return std::nullopt;
+            }
+            postMacMouse(pid, kCGEventLeftMouseDown, kCGMouseButtonLeft, pt); return int64_t{0};
+        case 0x0202:
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for mouse events");
+                return std::nullopt;
+            }
+            postMacMouse(pid, kCGEventLeftMouseUp, kCGMouseButtonLeft, pt); return int64_t{0};
         case 0x0203:
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for mouse events");
+                return std::nullopt;
+            }
             postMacMouse(pid, kCGEventLeftMouseDown, kCGMouseButtonLeft, pt, 1);
             postMacMouse(pid, kCGEventLeftMouseUp, kCGMouseButtonLeft, pt, 1);
             postMacMouse(pid, kCGEventLeftMouseDown, kCGMouseButtonLeft, pt, 2);
             postMacMouse(pid, kCGEventLeftMouseUp, kCGMouseButtonLeft, pt, 2);
             return int64_t{0};
-        case 0x0204: postMacMouse(pid, kCGEventRightMouseDown, kCGMouseButtonRight, pt); return int64_t{0};
-        case 0x0205: postMacMouse(pid, kCGEventRightMouseUp, kCGMouseButtonRight, pt); return int64_t{0};
+        case 0x0204:
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for mouse events");
+                return std::nullopt;
+            }
+            postMacMouse(pid, kCGEventRightMouseDown, kCGMouseButtonRight, pt); return int64_t{0};
+        case 0x0205:
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for mouse events");
+                return std::nullopt;
+            }
+            postMacMouse(pid, kCGEventRightMouseUp, kCGMouseButtonRight, pt); return int64_t{0};
         case 0x0206:
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for mouse events");
+                return std::nullopt;
+            }
             postMacMouse(pid, kCGEventRightMouseDown, kCGMouseButtonRight, pt, 1);
             postMacMouse(pid, kCGEventRightMouseUp, kCGMouseButtonRight, pt, 1);
             postMacMouse(pid, kCGEventRightMouseDown, kCGMouseButtonRight, pt, 2);
             postMacMouse(pid, kCGEventRightMouseUp, kCGMouseButtonRight, pt, 2);
             return int64_t{0};
-        case 0x0207: postMacMouse(pid, kCGEventOtherMouseDown, kCGMouseButtonCenter, pt); return int64_t{0};
-        case 0x0208: postMacMouse(pid, kCGEventOtherMouseUp, kCGMouseButtonCenter, pt); return int64_t{0};
+        case 0x0207:
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for mouse events");
+                return std::nullopt;
+            }
+            postMacMouse(pid, kCGEventOtherMouseDown, kCGMouseButtonCenter, pt); return int64_t{0};
+        case 0x0208:
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for mouse events");
+                return std::nullopt;
+            }
+            postMacMouse(pid, kCGEventOtherMouseUp, kCGMouseButtonCenter, pt); return int64_t{0};
         case 0x0209:
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for mouse events");
+                return std::nullopt;
+            }
             postMacMouse(pid, kCGEventOtherMouseDown, kCGMouseButtonCenter, pt, 1);
             postMacMouse(pid, kCGEventOtherMouseUp, kCGMouseButtonCenter, pt, 1);
             postMacMouse(pid, kCGEventOtherMouseDown, kCGMouseButtonCenter, pt, 2);
             postMacMouse(pid, kCGEventOtherMouseUp, kCGMouseButtonCenter, pt, 2);
             return int64_t{0};
         case 0x020A: { // WM_MOUSEWHEEL
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for scroll events");
+                return std::nullopt;
+            }
             const int16_t delta = static_cast<int16_t>((wParam >> 16) & 0xFFFF);
-            const int32_t lines = (delta >= 0) ? 3 : -3;
+            if (delta == 0) return int64_t{0};
+            const int notches = std::min(1000, std::max(1, std::abs(static_cast<int>(delta)) / 120));
+            const int32_t lines = (delta > 0) ? (notches * 3) : -(notches * 3);
             OwnedCF ev(CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 1, lines), &CFRelease);
             if (ev) CGEventPostToPid(pid, static_cast<CGEventRef>(const_cast<void*>(ev.get())));
             return int64_t{0};
         }
         case 0x0115: { // WM_VSCROLL
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for scroll events");
+                return std::nullopt;
+            }
             const int32_t lines = ((wParam & 0xFFFF) == 0 || (wParam & 0xFFFF) == 2) ? 3 : -3;
             OwnedCF ev(CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 1, lines), &CFRelease);
             if (ev) CGEventPostToPid(pid, static_cast<CGEventRef>(const_cast<void*>(ev.get())));
             return int64_t{0};
         }
         case 0x0114: { // WM_HSCROLL
+            if (!AXIsProcessTrusted()) {
+                if (errorOut) *errorOut = QStringLiteral("macOS Accessibility permission is required for scroll events");
+                return std::nullopt;
+            }
             const int32_t cols = ((wParam & 0xFFFF) == 0 || (wParam & 0xFFFF) == 2) ? 3 : -3;
             OwnedCF ev(CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 2, 0, cols), &CFRelease);
             if (ev) CGEventPostToPid(pid, static_cast<CGEventRef>(const_cast<void*>(ev.get())));

@@ -15,12 +15,25 @@
 #include <iostream>
 
 #include "core/RecordText.hpp"
+#include <QDirIterator>
 #include <QFile>
 #include <QRegularExpression>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QUrl>
 #include <QTimer>
 #include <QThread>
 #include <QProcess>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#undef CopyFile
+#undef DeleteFile
+#undef MessageBox
+#undef LoadImage
+#undef SendMessage
+#undef CreateDialog
+#endif
 
 using namespace openamk;
 using A = ActionType;
@@ -247,7 +260,7 @@ void recording(const QString& dir) {
     CHECK(platform.input->cursorPos() == QPoint(27, 20));
     const auto log = std::static_pointer_cast<DryRunInputInjector>(platform.input)->takeLog();
     CHECK(log.contains("mouseScroll(-120)"));
-    CHECK(log.contains("keyUp(Space)"));
+    CHECK(log.contains("keyUp(SPACE)"));
 }
 
 
@@ -512,7 +525,12 @@ void debugger() {
     CHECK(engine.state() == EngineState::Stopped);
     CHECK(!engine.stepOnce());
     auto log = std::static_pointer_cast<DryRunInputInjector>(platform.input)->takeLog();
-    CHECK(log.contains("keyUp(Ctrl)") && log.contains("mouseUp(left)"));
+    CHECK(log.contains("keyUp(CTRL)") && log.contains("mouseUp(left)"));
+    // L3: mixed-case KeyDown("ctrl") + KeyUp("CTRL") normalizes cleanly without double-release on stop
+    engine.prepare(script({act(A::KeyDown, {{"key", "ctrl"}}), act(A::KeyUp, {{"key", "CTRL"}})}));
+    while (engine.stepOnce()) {}
+    auto mixLog = std::static_pointer_cast<DryRunInputInjector>(platform.input)->takeLog();
+    CHECK(mixLog.count("keyUp(CTRL)") == 1);
 
     // Test a long wait using a mock input backend and real clock only.
     platform.isDryRun = false;
@@ -687,6 +705,31 @@ void commandLine(const QString& dir, const QString& runner) {
     options.repeatCount = 2;
     CHECK(Packager::compileToExe(runner, test, options, package));
     run(package, {"--verbose"}, 0, "Steps executed: 2");
+
+    // Wave 3 (M-5): Embedded runner resolves relative sub-script from executable directory (baseDir)
+    {
+        const QString relDir = dir + "/rel_pkg_dir";
+        const QString otherCwd = dir + "/other_cwd";
+        CHECK(QDir().mkpath(relDir) && QDir().mkpath(otherCwd));
+        const QString relChild = relDir + "/rel_child.oamk";
+        CHECK(ScriptIO::saveToFile(relChild, script({
+            act(A::SetVariable, {{"var", "fromRel"}, {"value", "ok"}})
+        })));
+        const Script relParent = script({
+            act(A::CallScript, {{"path", "rel_child.oamk"}})
+        });
+        const QString relPkg = relDir + "/bundled_rel.exe";
+        PlayOptions relOpts;
+        relOpts.repeatCount = 1;
+        CHECK(Packager::compileToExe(runner, relParent, relOpts, relPkg));
+        QProcess p;
+        p.setWorkingDirectory(otherCwd);
+        p.start(relPkg, {"--dry-run", "--verbose"});
+        CHECK(p.waitForFinished(10000));
+        const QString out = QString::fromUtf8(p.readAllStandardOutput()) + QString::fromUtf8(p.readAllStandardError());
+        CHECK(p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0);
+        CHECK(out.contains(QStringLiteral("Steps executed: 1")));
+    }
 #endif
 }
 
@@ -1344,7 +1387,7 @@ int main(int argc, char** argv) {
     }
     // Group 3 clean-room tests: in-memory image manipulation, clipboard image, CaptureWindow, LoadImage/SaveImage
     {
-        // Create a real PNG on disk to test LoadImage as well
+        // Create a real PNG on disk to test LoadImage (M-21: dry-run isolation + live disk load)
         const QString srcPng = tmp.path() + "/sample_img.png";
         {
             QImage diskImg(20, 10, QImage::Format_ARGB32);
@@ -1352,8 +1395,13 @@ int main(int argc, char** argv) {
             CHECK(diskImg.save(srcPng));
         }
         ScriptEngine e(createDryRunPlatform());
+        // M-21: Dry-run LoadImage must NOT read unmocked files from host disk
+        CHECK(!e.executeSync(script({act(A::LoadImage, {{"name", "loaded"}, {"path", srcPng}})})).success);
+        // Dry-run SaveImage -> LoadImage uses virtual mock storage
         auto s = script({
-            act(A::LoadImage, {{"name", "loaded"}, {"path", srcPng}}),
+            act(A::CreateImage, {{"name", "seed"}, {"width", "20"}, {"height", "10"}, {"background", "#0a141e"}}),
+            act(A::SaveImage, {{"name", "seed"}, {"path", "mock_sample.png"}, {"overwrite", true}}),
+            act(A::LoadImage, {{"name", "loaded"}, {"path", "mock_sample.png"}}),
             act(A::GetImageWidth, {{"path", "loaded"}, {"var", "lw"}}),
             act(A::GetImageHeight, {{"path", "loaded"}, {"var", "lh"}}),
             act(A::CreateImage, {{"name", "canvas"}, {"width", "40"}, {"height", "30"}, {"background", "#ffffff"}}),
@@ -1378,6 +1426,19 @@ int main(int argc, char** argv) {
         CHECK(res.finalVariables.value("cbw") == "12");
         CHECK(res.finalVariables.value("ww") == "800");
         CHECK(res.finalVariables.value("wh") == "600");
+        // Live mode (isDryRun = false) loads the real PNG from disk
+        {
+            auto liveImgPlat = createDryRunPlatform();
+            liveImgPlat.isDryRun = false;
+            ScriptEngine liveImgEng(liveImgPlat);
+            const auto liveRes = liveImgEng.executeSync(script({
+                act(A::LoadImage, {{"name", "diskLoaded"}, {"path", srcPng}}),
+                act(A::GetImageWidth, {{"path", "diskLoaded"}, {"var", "dw"}}),
+                act(A::GetImageHeight, {{"path", "diskLoaded"}, {"var", "dh"}})
+            }));
+            CHECK(liveRes.success && liveRes.finalVariables.value("dw") == "20" &&
+                  liveRes.finalVariables.value("dh") == "10");
+        }
         // Out-of-bounds crop fails cleanly
         CHECK(!e.executeSync(script({
             act(A::CreateImage, {{"name", "small"}, {"width", "10"}, {"height", "10"}, {"background", "#000000"}}),
@@ -2106,7 +2167,7 @@ int main(int argc, char** argv) {
                     CHECK(dispRes.success && dispScr->frame >= 2);
                 }
 
-                // 7. HttpRequest & SendNotification (dry-run)
+                // 7. HttpRequest & SendNotification (L3: dry-run suppresses system notification; live emits it)
                 {
                     ScriptEngine netEng(createDryRunPlatform());
                     QString notifTitle, notifMsg;
@@ -2127,24 +2188,69 @@ int main(int argc, char** argv) {
                     CHECK(netRes.success);
                     CHECK(netRes.finalVariables.value("resp") == "{\"ok\":true}");
                     CHECK(netRes.finalVariables.value("code") == "201");
-                    CHECK(notifTitle == "Done" && notifMsg == "All set");
+                    CHECK(notifTitle.isEmpty() && notifMsg.isEmpty());
                     CHECK(!netEng.executeSync(script({act(A::HttpRequest, {{"method", "GET"}, {"url", "file:///etc/passwd"}})})).success);
+
+                    auto liveNotifPlat = createDryRunPlatform();
+                    liveNotifPlat.isDryRun = false;
+                    ScriptEngine liveNotifEng(liveNotifPlat);
+                    QObject::connect(&liveNotifEng, &ScriptEngine::notificationRequested, [&](const QString& t, const QString& m) {
+                        notifTitle = t;
+                        notifMsg = m;
+                    });
+                    const auto liveNotifRes = liveNotifEng.executeSync(script({
+                        act(A::SendNotification, {{"channel", "system"}, {"title", "Done"}, {"text", "All set"}})
+                    }));
+                    CHECK(liveNotifRes.success && notifTitle == "Done" && notifMsg == "All set");
                 }
 
-                // 8. SecretsStore round-trip + ${SECRET:name} expansion
+                // 8. SecretsStore round-trip + C1 dry-run isolation & live ${SECRET:name} expansion
                 {
                     const QString testKey = QStringLiteral("openamk_unit_test_secret");
+                    const QString testVal = QStringLiteral("s3cr3t_val!");
                     QString secErr;
-                    CHECK(SecretsStore::set(testKey, QStringLiteral("s3cr3t_val!"), &secErr));
+                    CHECK(SecretsStore::set(testKey, testVal, &secErr));
                     CHECK(SecretsStore::listNames().contains(testKey));
                     const auto got = SecretsStore::get(testKey);
-                    CHECK(got.has_value() && *got == QStringLiteral("s3cr3t_val!"));
+                    CHECK(got.has_value() && *got == testVal);
 
-                    ScriptEngine secEng(createDryRunPlatform());
-                    const auto secRes = secEng.executeSync(script({
+                    // C1: Dry-run MUST NOT read real SecretsStore
+                    ScriptEngine drySecEng(createDryRunPlatform());
+                    const auto drySecRes = drySecEng.executeSync(script({
                         act(A::SetVariable, {{"var", "expanded"}, {"value", "Bearer ${SECRET:openamk_unit_test_secret}"}})
                     }));
-                    CHECK(secRes.success && secRes.finalVariables.value("expanded") == "Bearer s3cr3t_val!");
+                    CHECK(drySecRes.success &&
+                          drySecRes.finalVariables.value("expanded") == "Bearer <dry-secret:openamk_unit_test_secret>");
+
+                    // Live (isDryRun = false): resolves real secret and redacts it from logs/errors
+                    auto liveSecPlat = createDryRunPlatform();
+                    liveSecPlat.isDryRun = false;
+                    ScriptEngine liveSecEng(liveSecPlat);
+                    QStringList liveLogs;
+                    QObject::connect(&liveSecEng, &ScriptEngine::logMessage, [&](const QString& m) { liveLogs.append(m); });
+                    const auto liveSecRes = liveSecEng.executeSync(script({
+                        act(A::SetVariable, {{"var", "expanded"}, {"value", "Bearer ${SECRET:openamk_unit_test_secret}"}}),
+                        act(A::SetVariable, {{"var", "echo"}, {"value", "Token is ${expanded}"}})
+                    }));
+                    CHECK(liveSecRes.success && liveSecRes.finalVariables.value("expanded") == "Bearer " + testVal);
+                    CHECK(liveSecEng.redactSecrets("leak=" + testVal) == "leak=***");
+                    for (const auto& l : liveLogs) {
+                        CHECK(!l.contains(testVal));
+                    }
+
+                    // H15/M-22: Case-sensitive secret names round-trip & cleanup
+                    const QString kUpper = QStringLiteral("TestKey_CaseCheck");
+                    const QString kLower = QStringLiteral("testkey_casecheck");
+                    CHECK(SecretsStore::set(kUpper, QStringLiteral("UPPER_VAL"), &secErr));
+                    CHECK(SecretsStore::set(kLower, QStringLiteral("lower_val"), &secErr));
+                    CHECK(SecretsStore::get(kUpper).value_or(QString()) == QStringLiteral("UPPER_VAL"));
+                    CHECK(SecretsStore::get(kLower).value_or(QString()) == QStringLiteral("lower_val"));
+                    CHECK(SecretsStore::remove(kUpper));
+                    CHECK(!SecretsStore::get(kUpper).has_value());
+                    CHECK(SecretsStore::get(kLower).value_or(QString()) == QStringLiteral("lower_val"));
+                    CHECK(SecretsStore::remove(kLower));
+                    CHECK(!SecretsStore::get(kLower).has_value());
+
                     CHECK(SecretsStore::remove(testKey));
                     CHECK(!SecretsStore::get(testKey).has_value());
                 }
@@ -2524,6 +2630,761 @@ int main(int argc, char** argv) {
                     CHECK(uniRes.finalVariables.value("s0") == globe);
                     CHECK(uniRes.finalVariables.value("s1") == "B");
                     CHECK(uniRes.finalVariables.value("ulen") == "2");
+                }
+
+                // 15. Wave 1 regression tests (C1, H1-H5, H12-H14, M-8-M-10, M-22)
+                {
+                    // C1: Redaction of raw & URL-encoded secrets in logs, lastError, HTTP errors via intermediate ${var}, and failed ${=...}
+                    {
+                        const QString rawSec = QStringLiteral("my s3cr3t/val+1");
+                        const QString pctSec = QString::fromLatin1(QUrl::toPercentEncoding(rawSec));
+                        const QString redKey = QStringLiteral("openamk_w1_redaction_secret");
+                        QString sErr;
+                        CHECK(SecretsStore::set(redKey, rawSec, &sErr));
+
+                        // Start a loopback server that immediately closes connections so HTTP fails fast with URL in errorString
+                        QTcpServer dropSrv;
+                        CHECK(dropSrv.listen(QHostAddress::LocalHost, 0));
+                        QObject::connect(&dropSrv, &QTcpServer::newConnection, &dropSrv, [&] {
+                            while (auto* sock = dropSrv.nextPendingConnection()) {
+                                sock->abort();
+                                sock->deleteLater();
+                            }
+                        });
+                        const QString dropUrl = QStringLiteral("http://127.0.0.1:%1/tok/${tok}").arg(dropSrv.serverPort());
+
+                        auto livePlat = createDryRunPlatform();
+                        livePlat.isDryRun = false;
+                        ScriptEngine redEng(livePlat);
+                        QStringList redLogs;
+                        QObject::connect(&redEng, &ScriptEngine::logMessage, [&](const QString& m) { redLogs.append(m); });
+                        const auto redRes = redEng.executeSync(script({
+                            act(A::SetVariable, {{"var", "tok"}, {"value", "${SECRET:openamk_w1_redaction_secret}"}}),
+                            act(A::SetVariable, {{"var", "badExpr"}, {"value", "${= ${tok} + }"}}),
+                            act(A::HttpRequest, {{"method", "GET"}, {"url", dropUrl}, {"timeoutMs", 2000}})
+                        }));
+                        CHECK(!redRes.success);
+                        CHECK(!redRes.errorMessage.contains(rawSec));
+                        CHECK(!redRes.errorMessage.contains(pctSec));
+                        CHECK(!redEng.lastError().contains(rawSec));
+                        CHECK(!redEng.lastError().contains(pctSec));
+                        CHECK(!redRes.finalVariables.value("badExpr").contains(rawSec));
+                        CHECK(!redEng.redactSecrets(QStringLiteral("q=") + pctSec).contains(pctSec));
+                        for (const auto& l : redLogs) {
+                            CHECK(!l.contains(rawSec));
+                            CHECK(!l.contains(pctSec));
+                        }
+                        CHECK(SecretsStore::remove(redKey));
+                    }
+
+                    // H2: HttpRequest(ignoreHttpStatus=true) fails on mid-body TCP close after 200 OK
+                    {
+                        QTcpServer truncSrv;
+                        CHECK(truncSrv.listen(QHostAddress::LocalHost, 0));
+                        QObject::connect(&truncSrv, &QTcpServer::newConnection, &truncSrv, [&] {
+                            while (auto* sock = truncSrv.nextPendingConnection()) {
+                                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock] {
+                                    sock->readAll();
+                                    sock->write("HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\npartial");
+                                    sock->flush();
+                                    sock->disconnectFromHost();
+                                });
+                            }
+                        });
+                        auto liveHttpPlat = createDryRunPlatform();
+                        liveHttpPlat.isDryRun = false;
+                        ScriptEngine h2Eng(liveHttpPlat);
+                        const QString truncUrl = QStringLiteral("http://127.0.0.1:%1/trunc").arg(truncSrv.serverPort());
+                        const auto h2Res = h2Eng.executeSync(script({
+                            act(A::HttpRequest, {{"method", "GET"}, {"url", truncUrl},
+                                                 {"var", "body"}, {"statusVar", "code"},
+                                                 {"ignoreHttpStatus", true}, {"timeoutMs", 3000}})
+                        }));
+                        CHECK(!h2Res.success);
+                    }
+
+                    // H13/H14: isTrustedUpdateUrl allowlist & stageDirectoryUpdateScript '%' + errorlevel 8
+                    {
+                        const QString prevOverride = qEnvironmentVariable("OPENAMK_UPDATE_API_URL");
+                        qunsetenv("OPENAMK_UPDATE_API_URL");
+                        CHECK(isTrustedUpdateUrl(QStringLiteral("https://api.github.com/repos/warfik/Open_AMK/releases/latest")));
+                        CHECK(isTrustedUpdateUrl(QStringLiteral("https://github.com/warfik/Open_AMK/releases/download/v1.6.0/a.zip")));
+                        CHECK(isTrustedUpdateUrl(QStringLiteral("https://objects.githubusercontent.com/some/path")));
+                        CHECK(!isTrustedUpdateUrl(QStringLiteral("https://evil.example.com/a.zip")));
+                        CHECK(!isTrustedUpdateUrl(QStringLiteral("http://github.com/warfik/Open_AMK")));
+                        if (!prevOverride.isEmpty()) qputenv("OPENAMK_UPDATE_API_URL", prevOverride.toUtf8());
+
+                        const QString w1Stage = tmp.path() + "/w1_stage";
+                        const QString w1Ext = w1Stage + "/extracted";
+                        CHECK(QDir().mkpath(w1Ext + "/OpenAMK-1.6.0-win64/bin"));
+                        {
+                            QFile fe(w1Ext + "/OpenAMK-1.6.0-win64/bin/OpenAMK.exe");
+                            CHECK(fe.open(QIODevice::WriteOnly));
+                            fe.write("MZ");
+                        }
+                        QString w1Script, w1Install, w1Err;
+                        CHECK(stageDirectoryUpdateScript(w1Ext, tmp.path() + "/w1app/bin/OpenAMK.exe", 1234, {},
+                                                         &w1Script, &w1Install, &w1Err));
+                        {
+                            QFile sf(w1Script);
+                            CHECK(sf.open(QIODevice::ReadOnly));
+                            const QString body = QString::fromUtf8(sf.readAll());
+                            CHECK(body.contains(QStringLiteral("if errorlevel 8 goto :copy_failed")));
+                        }
+                        CHECK(!stageDirectoryUpdateScript(w1Ext, tmp.path() + "/w1app/bin/OpenAMK.exe", 1234,
+                                                          {QStringLiteral("%PATH%")}, &w1Script, &w1Install, &w1Err));
+                    }
+
+                    // M-22: extractZipArchive rejects unsafe directory traversal entries (dir & file)
+                    {
+                        auto writeStoredZip = [](const QString& zipPath, const QByteArray& entryName, const QByteArray& payload) {
+                            auto put16 = [](QByteArray& b, quint16 v) {
+                                b.append(char(v & 0xFF));
+                                b.append(char((v >> 8) & 0xFF));
+                            };
+                            auto put32 = [](QByteArray& b, quint32 v) {
+                                b.append(char(v & 0xFF));
+                                b.append(char((v >> 8) & 0xFF));
+                                b.append(char((v >> 16) & 0xFF));
+                                b.append(char((v >> 24) & 0xFF));
+                            };
+                            // Local file header
+                            QByteArray zip;
+                            put32(zip, 0x04034b50U);
+                            put16(zip, 20); put16(zip, 0); put16(zip, 0);
+                            put16(zip, 0); put16(zip, 0);
+                            put32(zip, 0);
+                            put32(zip, quint32(payload.size()));
+                            put32(zip, quint32(payload.size()));
+                            put16(zip, quint16(entryName.size()));
+                            put16(zip, 0);
+                            zip.append(entryName);
+                            zip.append(payload);
+                            const quint32 cdOff = quint32(zip.size());
+                            // Central directory header
+                            put32(zip, 0x02014b50U);
+                            put16(zip, 20); put16(zip, 20); put16(zip, 0); put16(zip, 0);
+                            put16(zip, 0); put16(zip, 0);
+                            put32(zip, 0);
+                            put32(zip, quint32(payload.size()));
+                            put32(zip, quint32(payload.size()));
+                            put16(zip, quint16(entryName.size()));
+                            put16(zip, 0); put16(zip, 0); put16(zip, 0); put16(zip, 0);
+                            put32(zip, entryName.endsWith('/') ? 0x10U : 0U);
+                            put32(zip, 0);
+                            zip.append(entryName);
+                            const quint32 cdSize = quint32(zip.size()) - cdOff;
+                            // End of central directory
+                            put32(zip, 0x06054b50U);
+                            put16(zip, 0); put16(zip, 0);
+                            put16(zip, 1); put16(zip, 1);
+                            put32(zip, cdSize);
+                            put32(zip, cdOff);
+                            put16(zip, 0);
+                            QFile f(zipPath);
+                            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+                            return f.write(zip) == zip.size();
+                        };
+                        const QString badDirZip = tmp.path() + "/traversal_dir.zip";
+                        const QString badDriveDirZip = tmp.path() + "/drive_dir.zip";
+                        const QString badFileZip = tmp.path() + "/traversal_file.zip";
+                        CHECK(writeStoredZip(badDirZip, QByteArray("a/../../evil_dir/"), QByteArray()));
+                        CHECK(writeStoredZip(badDriveDirZip, QByteArray("C:/evil_dir/"), QByteArray()));
+                        CHECK(writeStoredZip(badFileZip, QByteArray("a/../../evil.txt"), QByteArray("boom")));
+                        QString zipErr;
+                        CHECK(!extractZipArchive(badDirZip, tmp.path() + "/zip_out_dir", &zipErr));
+                        CHECK(zipErr.contains(QStringLiteral("Unsafe")));
+                        zipErr.clear();
+                        CHECK(!extractZipArchive(badDriveDirZip, tmp.path() + "/zip_out_drive", &zipErr));
+                        CHECK(zipErr.contains(QStringLiteral("Unsafe")));
+                        zipErr.clear();
+                        CHECK(!extractZipArchive(badFileZip, tmp.path() + "/zip_out_file", &zipErr));
+                        CHECK(zipErr.contains(QStringLiteral("Unsafe")));
+                        CHECK(!QFileInfo::exists(tmp.path() + "/evil.txt"));
+                    }
+
+                    // H13: UpdateManager fail-closed when checksumsUrl is empty
+                    {
+                        UpdateManager mgr;
+                        QString failMsg;
+                        QObject::connect(&mgr, &UpdateManager::installFailed, [&](const QString& m) { failMsg = m; });
+                        ReleaseInfo info;
+                        info.version = QStringLiteral("9.9.9");
+                        info.assetName = expectedPlatformAssetName();
+                        info.assetUrl = QStringLiteral("https://github.com/warfik/Open_AMK/releases/download/v9.9.9/") + info.assetName;
+                        info.checksumsUrl.clear();
+                        mgr.downloadAndInstallPortable(info, tmp.path() + "/dummy_portable.exe");
+                        CHECK(!failMsg.isEmpty());
+                    }
+
+                    // H12: UpdateManager cancel + immediate restart race against loopback HTTP server
+                    {
+                        QTcpServer srv;
+                        CHECK(srv.listen(QHostAddress::LocalHost, 0));
+                        const QString base = QStringLiteral("http://127.0.0.1:%1").arg(srv.serverPort());
+                        const QString prevOverride = qEnvironmentVariable("OPENAMK_UPDATE_API_URL");
+                        qputenv("OPENAMK_UPDATE_API_URL", (base + "/api").toUtf8());
+
+                        int reqNum = 0;
+                        QObject::connect(&srv, &QTcpServer::newConnection, &srv, [&] {
+                            while (auto* sock = srv.nextPendingConnection()) {
+                                ++reqNum;
+                                const int thisReq = reqNum;
+                                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, thisReq] {
+                                    sock->readAll();
+                                    const QByteArray payload = (thisReq == 1)
+                                        ? QByteArray("{\"tag_name\":\"v9.0.0\",\"assets\":[]}")
+                                        : QByteArray("{\"tag_name\":\"v1.0.0\",\"assets\":[]}");
+                                    const int delayMs = (thisReq == 1) ? 80 : 5;
+                                    QTimer::singleShot(delayMs, sock, [sock, payload] {
+                                        sock->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                                    "Content-Length: " + QByteArray::number(payload.size()) + "\r\n"
+                                                    "Connection: close\r\n\r\n" + payload);
+                                        sock->flush();
+                                        sock->disconnectFromHost();
+                                    });
+                                });
+                            }
+                        });
+
+                        UpdateManager mgr;
+                        bool sawStale = false;
+                        bool sawFresh = false;
+                        QObject::connect(&mgr, &UpdateManager::updateAvailable, [&](const ReleaseInfo&, bool) { sawStale = true; });
+                        QObject::connect(&mgr, &UpdateManager::upToDate, [&](const QString&, bool) { sawFresh = true; });
+                        QObject::connect(&mgr, &UpdateManager::checkFailed, [&](const QString&, bool) { sawFresh = true; });
+                        mgr.checkForUpdates(QStringLiteral("1.6.0"), true);
+                        QCoreApplication::processEvents();
+                        mgr.cancel();
+                        mgr.checkForUpdates(QStringLiteral("1.6.0"), true);
+                        for (int i = 0; i < 60 && !sawFresh; ++i) {
+                            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+                            QThread::msleep(5);
+                        }
+                        CHECK(!sawStale && sawFresh);
+                        if (prevOverride.isEmpty()) qunsetenv("OPENAMK_UPDATE_API_URL");
+                        else qputenv("OPENAMK_UPDATE_API_URL", prevOverride.toUtf8());
+                    }
+
+                    // H1: WhileLoop with retryCount > 0 terminates at maxIterations
+                    {
+                        Action w = act(A::WhileLoop, {{"lhs", "1"}, {"op", "=="}, {"value", "1"}, {"maxIterations", 3}});
+                        w.retryCount = 5;
+                        w.retryDelayMs = 0;
+                        ScriptEngine wEng(createDryRunPlatform());
+                        const auto wRes = wEng.executeSync(script({
+                            w,
+                            act(A::AddVariable, {{"var", "cnt"}, {"value", "1"}}),
+                            act(A::EndWhile)
+                        }));
+                        CHECK(!wRes.success && wRes.errorMessage.contains("maxIterations"));
+                        CHECK(wRes.finalVariables.value("cnt") == "3");
+                    }
+
+                    // H3: Goto from Try into Catch pops TryFrame
+                    {
+                        ScriptEngine gEng(createDryRunPlatform());
+                        const auto gRes = gEng.executeSync(script({
+                            act(A::Try),
+                            act(A::Goto, {{"name", "in_catch"}}),
+                            act(A::Catch),
+                            act(A::Label, {{"name", "in_catch"}}),
+                            act(A::SetVariable, {{"var", "reached"}, {"value", "yes"}}),
+                            act(A::EndTry)
+                        }));
+                        CHECK(gRes.success && gRes.finalVariables.value("reached") == "yes");
+                    }
+
+                    // H4 & H5: m_subEngine setPaused / setVariable / breakpoint / delayMs
+                    {
+                        Action subStep1 = act(A::SetVariable, {{"var", "s1"}, {"value", "init"}});
+                        Action subStep2 = act(A::SetVariable, {{"var", "copied"}, {"value", "${injected}"}});
+                        subStep2.breakpoint = true;
+                        const QString subFile = tmp.path() + "/w1_sub_dbg.oamk";
+                        CHECK(ScriptIO::saveToFile(subFile, script({subStep1, subStep2})));
+
+                        Action callAct = act(A::CallScript, {{"path", subFile}}, 60);
+                        auto liveSubPlat = createDryRunPlatform();
+                        liveSubPlat.isDryRun = false;
+                        ScriptEngine subDbg(liveSubPlat);
+                        int bpHitPc = -1;
+                        QObject::connect(&subDbg, &ScriptEngine::breakpointHit, [&](int pc) { bpHitPc = pc; });
+                        subDbg.prepare(script({callAct, act(A::SetVariable, {{"var", "after"}, {"value", "ok"}})}),
+                                       PlayOptions{}, true);
+
+                        // Step into CallScript
+                        CHECK(subDbg.stepOnce(true, true));
+                        CHECK(subDbg.isInSubscript());
+                        // Execute subStep1 (manual)
+                        CHECK(subDbg.stepOnce(true, true));
+                        CHECK(subDbg.variables().value("s1") == "init");
+                        // Pause & unpause propagate cleanly to m_subEngine
+                        subDbg.setPaused(true);
+                        CHECK(subDbg.state() == EngineState::Paused);
+                        subDbg.setVariable(QStringLiteral("injected"), QStringLiteral("live_val"));
+                        subDbg.setPaused(false);
+                        CHECK(subDbg.state() == EngineState::Running);
+                        // Running stepOnce hits breakpoint in sub-script -> emits breakpointHit(0) and pauses parent
+                        CHECK(subDbg.stepOnce(false, true));
+                        CHECK(bpHitPc == 0 && subDbg.state() == EngineState::Paused);
+                        // Manual step executes subStep2 using injected variable and completes sub-script with CallScript delayMs
+                        QElapsedTimer delayTimer;
+                        delayTimer.start();
+                        CHECK(subDbg.stepOnce(true, true));
+                        CHECK(!subDbg.isInSubscript());
+                        CHECK(delayTimer.elapsed() >= 40);
+                        CHECK(subDbg.variables().value("copied") == "live_val");
+                        // Finish parent
+                        while (subDbg.stepOnce(true, true)) {}
+                        CHECK(subDbg.state() == EngineState::Completed);
+                        CHECK(subDbg.variables().value("after") == "ok");
+                    }
+
+                    // M-8: backgroundMode allows read-only IfPictureExists
+                    {
+                        QImage bgScene(64, 64, QImage::Format_ARGB32);
+                        bgScene.fill(Qt::white);
+                        QImage tile(8, 8, QImage::Format_ARGB32);
+                        tile.fill(Qt::black);
+                        Script bgScr = script({
+                            act(A::IfPictureExists, {{"imageId", "tile"}, {"timeoutMs", 0}}),
+                            act(A::EndIf)
+                        });
+                        bgScr.embeddedImages[QStringLiteral("tile")] = VisionEngine::encodePng(tile);
+                        ScriptEngine bgEng(createDryRunPlatform(bgScene));
+                        PlayOptions bgOpts;
+                        bgOpts.backgroundMode = true;
+                        const auto bgRes = bgEng.executeSync(bgScr, bgOpts);
+                        CHECK(bgRes.success);
+                    }
+
+                    // M-9: Disabled step inside loop inherits m_parentLoop (prepare startIndex rejection)
+                    {
+                        Action disStep = act(A::Delay, {{"ms", 1}});
+                        disStep.enabled = false;
+                        ScriptEngine m9Eng(createDryRunPlatform());
+                        m9Eng.prepare(script({
+                            act(A::ForLoop, {{"var", "i"}, {"start", "1"}, {"end", "2"}}),
+                            disStep,
+                            act(A::EndFor)
+                        }), PlayOptions{}, false, 1);
+                        CHECK(m9Eng.state() == EngineState::Error);
+                    }
+
+                    // M-10: %20%tok% expands %tok%
+                    {
+                        ScriptEngine m10Eng(createDryRunPlatform());
+                        m10Eng.setVariable(QStringLiteral("tok"), QStringLiteral("abc"));
+                        CHECK(m10Eng.expandVariables(QStringLiteral("%20%tok%")) == QStringLiteral("%20abc"));
+                    }
+                }
+
+                // 16. Wave 2 regression tests (M-12, H7, H6/M-19, H11/M-2)
+                {
+                    // M-12: normalizeHotkeyTokens across Num+ / Ctrl+Num+ / Num+1 / Ctrl++
+                    {
+                        QStringList mods;
+                        QString key;
+                        CHECK(normalizeHotkeyTokens(QStringLiteral("Num+"), mods, key));
+                        CHECK(mods.isEmpty() && key == QStringLiteral("NUMPLUS"));
+
+                        CHECK(normalizeHotkeyTokens(QStringLiteral("Num++"), mods, key));
+                        CHECK(mods.isEmpty() && key == QStringLiteral("NUMPLUS"));
+
+                        CHECK(normalizeHotkeyTokens(QStringLiteral("Ctrl+Num+"), mods, key));
+                        CHECK(mods == QStringList({QStringLiteral("CTRL")}) && key == QStringLiteral("NUMPLUS"));
+
+                        CHECK(normalizeHotkeyTokens(QStringLiteral("Num+1"), mods, key));
+                        CHECK(mods.isEmpty() && key == QStringLiteral("NUM1"));
+
+                        CHECK(normalizeHotkeyTokens(QStringLiteral("Ctrl+Shift+Num+2"), mods, key));
+                        CHECK(mods == QStringList({QStringLiteral("CTRL"), QStringLiteral("SHIFT")}) &&
+                              key == QStringLiteral("NUM2"));
+
+                        CHECK(normalizeHotkeyTokens(QStringLiteral("Ctrl++"), mods, key));
+                        CHECK(mods == QStringList({QStringLiteral("CTRL")}) && key == QStringLiteral("+"));
+
+                        CHECK(normalizeHotkeyTokens(QStringLiteral("+"), mods, key));
+                        CHECK(mods.isEmpty() && key == QStringLiteral("+"));
+                    }
+
+                    // H7: OcrEngine::computeOcrScaledSize + Windows >2600px WinRT OCR downscale & word bound remap
+                    {
+                        const QSize s4k = OcrEngine::computeOcrScaledSize(QSize(3840, 2160), 2600);
+                        CHECK(s4k.width() == 2600 && s4k.height() == 1463);
+
+                        const QSize sUltra = OcrEngine::computeOcrScaledSize(QSize(5120, 1440), 2600);
+                        CHECK(sUltra.width() == 2600 && sUltra.height() == 731);
+
+                        const QSize sTall = OcrEngine::computeOcrScaledSize(QSize(1440, 3840), 2600);
+                        CHECK(sTall.height() == 2600 && sTall.width() == 975);
+
+                        const QSize sSmall = OcrEngine::computeOcrScaledSize(QSize(1920, 1080), 2600);
+                        CHECK(sSmall == QSize(1920, 1080));
+
+#if defined(Q_OS_WIN)
+                        if (!OcrEngine::availableLanguages().isEmpty()) {
+                            // Render crisp GDI text onto a 3000x360 (>2600px) image without needing QGuiApplication
+                            const int imgW = 3000;
+                            const int imgH = 360;
+                            BITMAPINFO bmi{};
+                            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                            bmi.bmiHeader.biWidth = imgW;
+                            bmi.bmiHeader.biHeight = -imgH; // top-down
+                            bmi.bmiHeader.biPlanes = 1;
+                            bmi.bmiHeader.biBitCount = 32;
+                            bmi.bmiHeader.biCompression = BI_RGB;
+                            void* bits = nullptr;
+                            HDC hdc = CreateCompatibleDC(nullptr);
+                            HBITMAP hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                            CHECK(hdc != nullptr && hbmp != nullptr && bits != nullptr);
+                            HGDIOBJ oldBmp = SelectObject(hdc, hbmp);
+                            RECT rc{0, 0, imgW, imgH};
+                            FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+                            HFONT hfont = CreateFontW(120, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                                      ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Arial");
+                            HGDIOBJ oldFont = SelectObject(hdc, hfont);
+                            SetTextColor(hdc, RGB(0, 0, 0));
+                            SetBkMode(hdc, TRANSPARENT);
+                            RECT textRc{200, 100, imgW - 200, imgH - 60};
+                            DrawTextW(hdc, L"HELLO WORLD 2026", -1, &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                            GdiFlush();
+                            QImage bigImg(imgW, imgH, QImage::Format_ARGB32);
+                            for (int y = 0; y < imgH; ++y) {
+                                const auto* srcRow = static_cast<const quint32*>(bits) + static_cast<size_t>(y) * imgW;
+                                auto* dstRow = reinterpret_cast<quint32*>(bigImg.scanLine(y));
+                                for (int x = 0; x < imgW; ++x) dstRow[x] = srcRow[x] | 0xFF000000u;
+                            }
+                            SelectObject(hdc, oldFont);
+                            DeleteObject(hfont);
+                            SelectObject(hdc, oldBmp);
+                            DeleteObject(hbmp);
+                            DeleteDC(hdc);
+
+                            int ocrPumps = 0;
+                            const auto ocrRes = OcrEngine::recognizeImage(bigImg, {}, [&] {
+                                ++ocrPumps;
+                                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                                return true;
+                            });
+                            CHECK(ocrRes.ok);
+                            CHECK(!ocrRes.fullText.trimmed().isEmpty());
+                            CHECK(!ocrRes.words.isEmpty());
+                            for (const auto& w : ocrRes.words) {
+                                CHECK(w.bounds.isValid());
+                                CHECK(bigImg.rect().contains(w.bounds.center()));
+                            }
+                        }
+#endif
+                    }
+
+                    // H6 & M-19: UiAutomation::controlTypeIdFromName + MTA findElement with pumpEvents
+                    {
+                        CHECK(UiAutomation::controlTypeIdFromName(QStringLiteral("Button")) == 50000);
+                        CHECK(UiAutomation::controlTypeIdFromName(QStringLiteral("50000")) == 50000);
+                        CHECK(UiAutomation::controlTypeIdFromName(QStringLiteral("ControlType_50000")) == 50000);
+                        CHECK(UiAutomation::controlTypeIdFromName(QStringLiteral("NotARealControlType")) == 0);
+#if defined(Q_OS_WIN)
+                        QString uiaErr;
+                        int uiaPumps = 0;
+                        const auto el = UiAutomation::findElement(
+                            QStringLiteral("__openamk_nonexistent_window_title__"),
+                            QStringLiteral("__no_such_btn__"),
+                            {},
+                            QStringLiteral("50000"),
+                            &uiaErr,
+                            [&] {
+                                ++uiaPumps;
+                                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                                return true;
+                            });
+                        CHECK(!el.valid);
+#endif
+                    }
+
+                    // H11 / M-2: MouseClickerWorker concurrent start/stop stress test on dry-run backend
+                    {
+                        MouseClickerWorker worker(createDryRunPlatform());
+                        MouseClickerConfig cfg;
+                        cfg.intervalMs = 5;
+                        cfg.clickCount = 0;
+                        cfg.startDelaySeconds = 0;
+                        for (int cycle = 0; cycle < 10; ++cycle) {
+                            worker.start(cfg);
+                            QThread::msleep(12);
+                            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                            worker.stop();
+                            CHECK(!worker.isRunning());
+                        }
+                    }
+                }
+
+                // 17. Wave 3 regression tests (H17, H18, M-22)
+                {
+                    // H17: SchedulerService setTasks preserves runCount & lastRun, 5-min catch-up, launchHandler confirmation
+                    {
+                        const QDateTime now = QDateTime::currentDateTime();
+                        ScheduledTask catchup;
+                        catchup.id = QStringLiteral("sch-catchup");
+                        catchup.scriptPath = QStringLiteral("demo.oamk");
+                        catchup.recurrence = QStringLiteral("once");
+                        catchup.startDate = now.addSecs(-120).date();
+                        catchup.triggerTime = now.addSecs(-120).time();
+                        CHECK(SchedulerService::isDue(catchup, now));
+                        catchup.startDate = now.addSecs(-600).date();
+                        catchup.triggerTime = now.addSecs(-600).time();
+                        CHECK(!SchedulerService::isDue(catchup, now));
+
+                        SchedulerService sched;
+                        ScheduledTask t;
+                        t.id = QStringLiteral("sch-launch");
+                        t.scriptPath = QStringLiteral("run.oamk");
+                        t.recurrence = QStringLiteral("once");
+                        t.startDate = now.addSecs(-60).date();
+                        t.triggerTime = now.addSecs(-60).time();
+                        bool allowLaunch = false;
+                        int triggeredCount = 0;
+                        sched.launchHandler = [&](const ScheduledTask&) { return allowLaunch; };
+                        QObject::connect(&sched, &SchedulerService::taskTriggered, [&](const ScheduledTask&) {
+                            ++triggeredCount;
+                        });
+                        sched.setTasks({t});
+                        QMetaObject::invokeMethod(&sched, "checkTasks", Qt::DirectConnection);
+                        CHECK(triggeredCount == 0);
+                        CHECK(sched.tasks().first().runCount == 0);
+                        CHECK(!sched.tasks().first().lastRun.isValid());
+
+                        allowLaunch = true;
+                        QMetaObject::invokeMethod(&sched, "checkTasks", Qt::DirectConnection);
+                        CHECK(triggeredCount == 1);
+                        CHECK(sched.tasks().first().runCount == 1);
+                        CHECK(sched.tasks().first().lastRun.isValid());
+
+                        // setTasks with fresh copy (runCount=0, invalid lastRun) preserves tracked runCount & lastRun
+                        ScheduledTask refreshed = t;
+                        refreshed.runCount = 0;
+                        refreshed.lastRun = QDateTime();
+                        sched.setTasks({refreshed});
+                        CHECK(sched.tasks().first().runCount == 1);
+                        CHECK(sched.tasks().first().lastRun.isValid());
+                    }
+
+                    // H18: TriggerService dynamic window title transition + newly-created watched directory
+                    {
+                        TriggerService ts;
+                        QVector<WindowInfo> mockWindows;
+                        WindowInfo win;
+                        win.handle = 0x1234;
+                        win.title = QStringLiteral("Loading...");
+                        mockWindows.append(win);
+                        ts.listWindows = [&] { return mockWindows; };
+
+                        EventTrigger wt;
+                        wt.id = QStringLiteral("tr-win");
+                        wt.kind = QStringLiteral("window");
+                        wt.target = QStringLiteral("Invoice Ready");
+                        wt.cooldownSec = 0;
+                        wt.scriptPath = QStringLiteral("win.oamk");
+
+                        int winFired = 0;
+                        QObject::connect(&ts, &TriggerService::triggerFired, [&](const EventTrigger& tr) {
+                            if (tr.id == wt.id) ++winFired;
+                        });
+                        ts.setTriggers({wt});
+                        ts.start();
+                        QMetaObject::invokeMethod(&ts, "pollTriggers", Qt::DirectConnection);
+                        CHECK(winFired == 0);
+                        // Same window handle changes title from non-matching to matching -> must fire
+                        mockWindows[0].title = QStringLiteral("App - Invoice Ready");
+                        QMetaObject::invokeMethod(&ts, "pollTriggers", Qt::DirectConnection);
+                        CHECK(winFired == 1);
+                        // Repeated poll with same matching title must not re-fire
+                        QMetaObject::invokeMethod(&ts, "pollTriggers", Qt::DirectConnection);
+                        CHECK(winFired == 1);
+                        ts.stop();
+
+                        // Newly-created watched directory gets added to QFileSystemWatcher in onFileOrDirChanged
+                        const QString watchParent = tmp.path() + QStringLiteral("/tr_parent");
+                        const QString watchSub = watchParent + QStringLiteral("/new_dir");
+                        CHECK(QDir().mkpath(watchParent));
+                        EventTrigger dt;
+                        dt.id = QStringLiteral("tr-dir");
+                        dt.kind = QStringLiteral("file");
+                        dt.target = watchSub;
+                        dt.cooldownSec = 0;
+                        dt.scriptPath = QStringLiteral("dir.oamk");
+                        int dirFired = 0;
+                        TriggerService dts;
+                        QObject::connect(&dts, &TriggerService::triggerFired, [&](const EventTrigger& tr) {
+                            if (tr.id == dt.id) ++dirFired;
+                        });
+                        dts.setTriggers({dt});
+                        dts.start();
+                        CHECK(QDir().mkpath(watchSub));
+                        QMetaObject::invokeMethod(&dts, "onFileOrDirChanged", Qt::DirectConnection, Q_ARG(QString, watchParent));
+                        CHECK(dirFired == 1);
+                        // Now create a file inside newly-created watchSub and verify watcher notifies
+                        {
+                            QFile nf(watchSub + QStringLiteral("/added.txt"));
+                            CHECK(nf.open(QIODevice::WriteOnly));
+                            nf.write("hi");
+                        }
+                        for (int i = 0; i < 40 && dirFired < 2; ++i) {
+                            QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+                            QThread::msleep(10);
+                        }
+                        CHECK(dirFired >= 2);
+                        dts.stop();
+                    }
+
+                    // M-22: escapeDesktopExecArg & ScriptIO::renameVariable on ActionType::Alias
+                    {
+                        const QString esc = escapeDesktopExecArg(QStringLiteral("/opt/$APP/100% \"a\" `b` \\c"));
+                        CHECK(esc.contains(QStringLiteral("\\\\$APP")));
+                        CHECK(esc.contains(QStringLiteral("100%%")));
+                        CHECK(esc.contains(QStringLiteral("\\\\\"a\\\\\"")));
+                        CHECK(esc.contains(QStringLiteral("\\\\`b\\\\`")));
+                        CHECK(esc.contains(QStringLiteral("\\\\\\\\c")));
+
+                        Script aliasScript = script({
+                            act(A::Alias, {{"name", "oldVar"}, {"value", "42"}}),
+                            act(A::SetVariable, {{"var", "out"}, {"value", "${oldVar}"}})
+                        });
+                        const int renamed = ScriptIO::renameVariable(aliasScript, QStringLiteral("oldVar"), QStringLiteral("newVar"));
+                        CHECK(renamed >= 2);
+                        CHECK(aliasScript.actions.at(0).params.value("name").toString() == QStringLiteral("newVar"));
+                        CHECK(aliasScript.actions.at(1).params.value("value").toString() == QStringLiteral("${newVar}"));
+                    }
+                }
+
+                // 18. Wave 4 regression tests (M-7 9-language T() coverage, PlayOptions::normalize, L3, L4)
+                {
+                    // PlayOptions::normalize() & effectiveDurationSeconds()
+                    {
+                        PlayOptions po;
+                        po.repeatMode = 0;
+                        po.repeatCount = 5;
+                        po.repeatMinutes = 10;
+                        po.normalize();
+                        CHECK(po.repeatCount == 1 && po.effectiveDurationSeconds() == 0);
+
+                        PlayOptions poTime;
+                        poTime.repeatMode = 2;
+                        poTime.repeatTimeValue = 2;
+                        poTime.repeatTimeUnit = 1; // min
+                        poTime.normalize();
+                        CHECK(poTime.effectiveDurationSeconds() == 120);
+
+                        PlayOptions poSec;
+                        poSec.repeatMode = 2;
+                        poSec.repeatSeconds = 45;
+                        poSec.repeatTimeValue = 45;
+                        poSec.repeatTimeUnit = 0; // sec
+                        poSec.normalize();
+                        CHECK(poSec.effectiveDurationSeconds() == 45);
+                    }
+
+                    // L3: ArrayGet & Array_GetSize do not auto-vivify missing arrays
+                    {
+                        ScriptEngine arrEng(createDryRunPlatform());
+                        const auto r1 = arrEng.executeSync(script({
+                            act(A::ArrayGet, {{"name", "ghostArr"}, {"index", "0"}, {"var", "v"}})
+                        }));
+                        CHECK(!r1.success && !arrEng.arrays().contains(QStringLiteral("ghostArr")));
+
+                        const auto r2 = arrEng.executeSync(script({
+                            act(A::Array_GetSize, {{"name", "ghostArr2"}, {"var", "sz"}})
+                        }));
+                        CHECK(r2.success && r2.finalVariables.value("sz") == "0");
+                        CHECK(!arrEng.arrays().contains(QStringLiteral("ghostArr2")));
+                    }
+
+                    // L4: Meaningful ActionCategory & parameter summaries for DataActions.inc
+                    {
+                        CHECK(actionCategoryFor(A::Database_Execute) == ActionCategory::Variables);
+                        CHECK(actionCategoryFor(A::LoadImage) == ActionCategory::File);
+                        CHECK(actionCategoryFor(A::TaskKill) == ActionCategory::Window);
+                        const Action dbAct = act(A::Database_Execute, {{"sql", "SELECT 1"}, {"var", "out"}});
+                        const QString desc = dbAct.formatDescription();
+                        CHECK(desc.contains(QStringLiteral("SELECT 1")));
+                    }
+
+                    // M-7: Automated 100% 9-language T("...") coverage check across src/
+#ifdef OPENAMK_SOURCE_DIR
+                    {
+                        const QString srcRoot = QStringLiteral(OPENAMK_SOURCE_DIR) + QStringLiteral("/src");
+                        if (QDir(srcRoot).exists()) {
+                            QSet<QString> enKeys;
+                            QDirIterator it(srcRoot, {QStringLiteral("*.cpp"), QStringLiteral("*.hpp"), QStringLiteral("*.mm")},
+                                            QDir::Files, QDirIterator::Subdirectories);
+                            while (it.hasNext()) {
+                                const QString filePath = it.next();
+                                if (filePath.endsWith(QStringLiteral("LocalizationExtra.cpp"))) continue;
+                                QFile f(filePath);
+                                if (!f.open(QIODevice::ReadOnly)) continue;
+                                const QString src = QString::fromUtf8(f.readAll());
+                                const qsizetype n = src.size();
+                                for (qsizetype i = 0; i + 3 < n; ++i) {
+                                    if (src.at(i) != QLatin1Char('T') || src.at(i + 1) != QLatin1Char('(')) continue;
+                                    if (i > 0 && (src.at(i - 1).isLetterOrNumber() || src.at(i - 1) == QLatin1Char('_'))) continue;
+                                    qsizetype p = i + 2;
+                                    while (p < n && src.at(p).isSpace()) ++p;
+                                    if (p >= n || src.at(p) != QLatin1Char('"')) continue;
+                                    QString decoded;
+                                    bool ok = false;
+                                    while (p < n && src.at(p) == QLatin1Char('"')) {
+                                        ++p;
+                                        while (p < n && src.at(p) != QLatin1Char('"')) {
+                                            if (src.at(p) == QLatin1Char('\\') && p + 1 < n) {
+                                                const QChar esc = src.at(++p);
+                                                if (esc == QLatin1Char('n')) decoded.append(QLatin1Char('\n'));
+                                                else if (esc == QLatin1Char('t')) decoded.append(QLatin1Char('\t'));
+                                                else if (esc == QLatin1Char('r')) decoded.append(QLatin1Char('\r'));
+                                                else if (esc == QLatin1Char('\\')) decoded.append(QLatin1Char('\\'));
+                                                else if (esc == QLatin1Char('"')) decoded.append(QLatin1Char('"'));
+                                                else { decoded.append(QLatin1Char('\\')); decoded.append(esc); }
+                                            } else {
+                                                decoded.append(src.at(p));
+                                            }
+                                            ++p;
+                                        }
+                                        if (p < n && src.at(p) == QLatin1Char('"')) {
+                                            ok = true;
+                                            ++p;
+                                        } else {
+                                            ok = false;
+                                            break;
+                                        }
+                                        while (p < n && src.at(p).isSpace()) ++p;
+                                    }
+                                    if (ok && p < n && src.at(p) == QLatin1Char(',') && !decoded.isEmpty()) {
+                                        enKeys.insert(decoded);
+                                    }
+                                }
+                            }
+                            CHECK(enKeys.size() > 500);
+                            const Language extraLangs[] = {
+                                Language::Fr, Language::Es, Language::It,
+                                Language::Hi, Language::Ja, Language::Zh
+                            };
+                            int missingCount = 0;
+                            for (const QString& en : std::as_const(enKeys)) {
+                                const QByteArray utf8 = en.toUtf8();
+                                for (const Language lang : extraLangs) {
+                                    if (!detail::lookupExtraInline(utf8.constData(), lang)) {
+                                        ++missingCount;
+                                        if (missingCount <= 10) {
+                                            std::cerr << "Missing T() localization for lang=" << int(lang)
+                                                      << " key=\"" << utf8.constData() << "\"\n";
+                                        }
+                                    }
+                                }
+                            }
+                            CHECK(missingCount == 0);
+                        }
+                    }
+#endif
                 }
             }
         }

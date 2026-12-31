@@ -1,5 +1,5 @@
 #include "core/Engine.hpp"
-#include "core/Automation.hpp"
+#include "core/DataInternal.hpp"
 #include "core/Expression.hpp"
 #include "core/Vision.hpp"
 #include "core/WinExtras.hpp"
@@ -8,13 +8,11 @@
 #include <QImageReader>
 #include <QJsonArray>
 #include <QPainter>
-#include "core/Workbook.hpp"
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
-#include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QProcess>
@@ -24,66 +22,43 @@
 #include <QUrl>
 #if defined(Q_OS_WIN)
 extern "C" __declspec(dllimport) int __stdcall PlaySoundW(const wchar_t*, void*, unsigned long);
-#elif defined(Q_OS_LINUX)
+#else
 #include <cerrno>
 #include <csignal>
+#include <pwd.h>
 #include <unistd.h>
 #endif
 #include <QGuiApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
-#include <QSqlDatabase>
-#include <QSqlQuery>
-#include <QSqlError>
-#include <QSqlRecord>
 #include <algorithm>
 #include <cmath>
 
 namespace openamk {
 using A=ActionType;
-struct Connection {
-    QString id=QUuid::createUuid().toString();
-    QSqlQuery query{QSqlDatabase{}};
-    bool row=false;
-    ~Connection() {
-        query=QSqlQuery(QSqlDatabase{});
-        if(QSqlDatabase::contains(id)) QSqlDatabase::removeDatabase(id);
+
+QString ScriptEngine::resolveScriptPath(const QString& rawPath) const {
+    const QString trimmed = rawPath.trimmed();
+    if (trimmed.isEmpty() || m_baseDir.isEmpty()) return trimmed;
+    if (QFileInfo(trimmed).isRelative()) {
+        return QDir(m_baseDir).filePath(trimmed);
     }
-};
-struct ProcessSlot {
-    uint64_t handle = 0;
-    QByteArray mockMem;
-    uint64_t mockBase = 0x00400000ULL;
-    ~ProcessSlot() { winextras::closeProcessHandle(handle); }
-};
-struct DataContext {
-    std::unique_ptr<Automation> automation;
-    QSet<QString> simulatedObjects;
-    QString html;
-    QMap<QString,QVariantMap> forms;
-    QSet<QString> activeForms;
-    QString currentControl,currentForm,currentMessage;
-    bool useDefault=false;
-    QSet<QString> closing;
-    QMap<QString,QMap<QString,int>> rectangles;
-    QMap<QString,Workbook> books;
-    QMap<QString,QJsonObject> maps;
-    QMap<QString,QImage> images;
-    QImage mockClipboardImage;
-    QMap<QString,std::shared_ptr<Connection>> connections;
-    QMap<QString,std::shared_ptr<ProcessSlot>> processes;
-    QMap<QString,QString> solvers;
-    QMap<QString,QByteArray> binData;
-};
+    return trimmed;
+}
+
 bool ScriptEngine::executeData(const Action& a,QString& detail) {
     if(!m_data)m_data=std::make_shared<DataContext>();
     auto& context=*m_data;
     const auto t=a.type;
+    if((t>=A::Database_Connect && t<=A::Database_Close) ||
+       (t>=A::XLS_Open && t<=A::XLS_SheetColumnCount)) {
+        return executeDataSqlXlsx(a,detail);
+    }
     const auto& p=a.params;
     const auto dry=m_platform.isDryRun;
     auto val=[&](const char* key,QString fallback={}) {return expandVariables(p.value(key,fallback).toString());};
-    auto fail=[&](QString why) {detail=why;return false;};
+    auto fail=[&](QString why) {detail=redactSecrets(why);return false;};
     auto output=[&](const QString& value) {
         const auto var=p.value("var").toString().trimmed();
         if(var.isEmpty())return fail("Missing result variable");
@@ -91,11 +66,18 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
     };
     auto count=[&](qsizetype n){return output(QString::number(n));};
     const auto value=val("value"),name=val("name","items"),path=val("path");
+    auto mockPath=[&](const QString& raw) -> QString {
+        const QString resolved = resolveScriptPath(raw);
+        return (!resolved.isEmpty() && m_mockFiles.contains(resolved)) ? resolved : raw;
+    };
     if(t==A::GetLastBmpRegionX)return count(m_lastBmpRegion.x());
     if(t==A::GetLastBmpRegionY)return count(m_lastBmpRegion.y());
     if(t==A::GetLastBmpRegionWidth)return count(m_lastBmpRegion.width());
     if(t==A::GetLastBmpRegionHeight)return count(m_lastBmpRegion.height());
-    if(t==A::IsFileExist)return count(dry?m_mockFiles.contains(path):QFileInfo(path).isFile());
+    if(t==A::IsFileExist) {
+        const QString fp = resolveScriptPath(path);
+        return count(dry?(m_mockFiles.contains(fp) || m_mockFiles.contains(path)):QFileInfo(fp).isFile());
+    }
     if(t==A::GetScriptArgCount || t==A::GetScriptArg){
         QStringList args;
         const auto doc=QJsonDocument::fromJson(m_scriptArgument.toUtf8());
@@ -215,7 +197,7 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
     }
     if(t==A::GetFileCreationTime || t==A::GetFileLastModifyTime){
         if(dry)return output({});
-        QFileInfo file(path);
+        QFileInfo file(resolveScriptPath(path));
         auto date=t==A::GetFileCreationTime?file.birthTime():file.lastModified();
         return date.isValid()?output(date.toString(Qt::ISODate)):fail("File timestamp unavailable");
     }
@@ -224,9 +206,8 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         if(!dt.isValid()) dt=QDateTime::fromString(value.trimmed(),QStringLiteral("yyyy-MM-dd HH:mm:ss"));
         if(!dt.isValid())return fail("Invalid date/time (expected ISO 8601 or yyyy-MM-dd HH:mm:ss)");
         if(dry) return true;
-        QString filePath=path.trimmed();
+        QString filePath=resolveScriptPath(path);
         if(filePath.isEmpty())return fail("File path required");
-        if(!m_baseDir.isEmpty() && QFileInfo(filePath).isRelative()) filePath=QDir(m_baseDir).filePath(filePath);
         QFile f(filePath);
         if(!f.exists())return fail("File not found: "+filePath);
         if(!f.open(QIODevice::ReadWrite | QIODevice::ExistingOnly))return fail("Cannot open file: "+f.errorString());
@@ -240,7 +221,7 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
             return count(t==A::GetImageWidth?im.width():im.height());
         }
         if(dry)return count(0);
-        auto size=QImageReader(path).size();
+        auto size=QImageReader(resolveScriptPath(path)).size();
         if(!size.isValid())return fail("Invalid or missing image");
         return count(t==A::GetImageWidth?size.width():size.height());
     }
@@ -424,12 +405,14 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
     }
     if(t>=A::DateTime && t<=A::DayOfWeek){
         auto date=QDateTime::currentDateTime();
-        if(t==A::DateTime && !val("year").isEmpty()){
+        if(t==A::DateTime && !val("year").trimmed().isEmpty()){
             int parts[6]={};
             int i=0;
             for(auto key:{"year","month","day","hour","minute","second"}){
                 bool ok=false;
-                parts[i++]=val(key,"0").toInt(&ok);
+                QString raw=val(key,"0").trimmed();
+                if(raw.isEmpty() && i>=3) raw=QStringLiteral("0");
+                parts[i++]=raw.toInt(&ok);
                 if(!ok)return fail("Expected numeric date/time component");
             }
             date=QDateTime(QDate(parts[0],parts[1],parts[2]),QTime(parts[3],parts[4],parts[5]));
@@ -479,8 +462,11 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
     if(t==A::CompareString){int cmp=value.compare(val("search"));return count((cmp>0)-(cmp<0));}
     if(t==A::Array_Print)return output(m_arrays.value(name).join("\n"));
     if(t==A::GetFileSize){
-        if(dry)return m_mockFiles.contains(path)?count(m_mockFiles.value(path).toUtf8().size()):fail("File not simulated");
-        QFileInfo info(path);return info.isFile()?count(info.size()):fail("File not found");
+        if(dry) {
+            const QString key = mockPath(path);
+            return m_mockFiles.contains(key)?count(m_mockFiles.value(key).toUtf8().size()):fail("File not simulated");
+        }
+        QFileInfo info(resolveScriptPath(path));return info.isFile()?count(info.size()):fail("File not found");
     }
     if(t==A::GetScriptArgument)return output(m_scriptArgument);
     if(t==A::GetWindowTitle)return m_platform.windows && output(m_platform.windows->foregroundWindowTitle());
@@ -491,18 +477,30 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
     }
     if(t>=A::Array_Create && t<=A::Array_Sort) {
         if(name.isEmpty())return fail("Array name is empty");
-        auto& list=m_arrays[name];
-        bool ok=false;
-        int i=val("index","0").toInt(&ok);
-        if(t==A::Array_Create || t==A::Array_Clear)list.clear();
-        else if(t==A::Array_GetSize)return count(list.size());
-        else if(t==A::Array_Pop) {
-            if(list.empty())return fail("Empty array");
-            if(!output(list.last()))return false;
-            list.removeLast();
-        } else if(t==A::Array_Push)list.append(value);
-        else if(t==A::Array_Sort) {
-            bool numeric=p.value("numeric").toBool(),desc=p.value("descending").toBool();
+        if(t==A::Array_GetSize) {
+            const auto it=m_arrays.constFind(name);
+            return count(it==m_arrays.constEnd()?0:it->size());
+        }
+        if(t==A::Array_Get) {
+            bool ok=false;
+            const int i=val("index","0").toInt(&ok);
+            const auto it=m_arrays.constFind(name);
+            if(!ok || it==m_arrays.constEnd() || i<0 || i>=it->size())return fail("Index out of range");
+            return output(it->at(i));
+        }
+        if(t==A::Array_Pop) {
+            const auto it=m_arrays.find(name);
+            if(it==m_arrays.end() || it->empty())return fail("Empty array");
+            if(!output(it->last()))return false;
+            it->removeLast();
+            setVariable(name+"_len",QString::number(it->size()));return true;
+        }
+        if(t==A::Array_Sort) {
+            const auto it=m_arrays.find(name);
+            if(it==m_arrays.end())return fail("Unknown array");
+            auto& list=*it;
+            bool ok=false;
+            const bool numeric=p.value("numeric").toBool(),desc=p.value("descending").toBool();
             if(numeric) for(const auto& item:list) {
                 if(!std::isfinite(item.toDouble(&ok)) || !ok)return fail("Not a numeric array");
             }
@@ -510,14 +508,31 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
                 if(numeric)return desc?l.toDouble()>r.toDouble():l.toDouble()<r.toDouble();
                 return desc?l>r:l<r;
             });
-        } else {
-            if(!ok || i<0 || i>list.size() || (i==list.size() && t!=A::Array_Insert))return fail("Index out of range");
-            if(t==A::Array_Set)list[i]=value;
-            if(t==A::Array_Get)return output(list.at(i));
-            if(t==A::Array_Insert)list.insert(i,value);
-            if(t==A::Array_Remove)list.removeAt(i);
+            setVariable(name+"_len",QString::number(list.size()));return true;
         }
-        setVariable(name+"_len",QString::number(list.size()));return true;
+        if(t==A::Array_Create || t==A::Array_Clear) {
+            auto& list=m_arrays[name];
+            list.clear();
+            setVariable(name+"_len",QStringLiteral("0"));return true;
+        }
+        if(t==A::Array_Push) {
+            auto& list=m_arrays[name];
+            list.append(value);
+            setVariable(name+"_len",QString::number(list.size()));return true;
+        }
+        bool ok=false;
+        const int i=val("index","0").toInt(&ok);
+        if(t==A::Array_Insert) {
+            auto& list=m_arrays[name];
+            if(!ok || i<0 || i>list.size())return fail("Index out of range");
+            list.insert(i,value);
+            setVariable(name+"_len",QString::number(list.size()));return true;
+        }
+        const auto it=m_arrays.find(name);
+        if(!ok || it==m_arrays.end() || i<0 || i>=it->size())return fail("Index out of range");
+        if(t==A::Array_Set) (*it)[i]=value;
+        else if(t==A::Array_Remove) it->removeAt(i);
+        setVariable(name+"_len",QString::number(it->size()));return true;
     }
     if(t>=A::NamedData_Create && t<=A::NamedData_FromJSON) {
         auto& map=context.maps[name];
@@ -542,127 +557,6 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         } else map={};
         return true;
     }
-    if(t>=A::Database_Connect && t<=A::Database_Close) {
-        const auto key=val("db","db");
-        if(t==A::Database_Close){context.connections.remove(key);return true;}
-        if(t<=A::Database_ConnectSQLite) {
-            auto c=std::make_shared<Connection>();
-            if(!dry) {
-                const bool sqlite=t==A::Database_ConnectSQLite;
-                auto db=QSqlDatabase::addDatabase(sqlite?"QSQLITE":"QODBC",c->id);
-                db.setDatabaseName(sqlite?path:val("dsn"));
-                if(db.databaseName().isEmpty() || !db.open())return fail(db.lastError().text());
-            }
-            context.connections.insert(key,c);return true;
-        }
-        auto c=context.connections.value(key);
-        if(!c)return fail("Database is not connected");
-        if(dry) {
-            detail="[dry] SQL skipped";
-            if(t==A::Database_GetField)return output("");
-            if(t==A::Database_RecordSetEOF || t==A::Database_RecordSetGetFieldCount)return count(t==A::Database_RecordSetEOF);
-            return true;
-        }
-        if(t==A::Database_Execute) {
-            c->query=QSqlQuery(QSqlDatabase::database(c->id));
-            c->row=false;
-            c->query.setForwardOnly(true);
-            if(!c->query.exec(val("sql")))return fail(c->query.lastError().text());
-            c->row=c->query.isSelect() && c->query.next();
-        } else if(t==A::Database_RecordSetEOF)return count(!c->row);
-        else if(t==A::Database_RecordSetMoveNext)c->row=c->query.next();
-        else if(t==A::Database_RecordSetGetFieldCount)return count(c->query.record().count());
-        else {
-            bool ok=false;
-            auto col=val("column","0");
-            int i=col.toInt(&ok);
-            if(!ok)i=c->query.record().indexOf(col);
-            if(!c->row || i<0 || i>=c->query.record().count())return fail("No current row or field");
-            return output(c->query.value(i).toString());
-        }
-        return !c->query.lastError().isValid() || fail(c->query.lastError().text());
-    }
-    if(t>=A::XLS_Open && t<=A::XLS_SheetColumnCount) {
-        const auto id=val("book","book"),tab=val("sheet","Sheet1");
-        if(t==A::XLS_Open || t==A::XLS_Save) {
-            if(!path.endsWith(".xlsx",Qt::CaseInsensitive))return fail("Expected .xlsx");
-            if(t==A::XLS_Open) {
-                QByteArray bytes;
-                if(dry)bytes=m_mockFiles.value(path).toLatin1();
-                else {
-                    QFile f(path);
-                    if(!f.open(QIODevice::ReadOnly) || f.size()>64*1024*1024)return fail("Cannot open workbook");
-                    bytes=f.readAll();
-                }
-                Workbook book;
-                if(!book.read(bytes,detail))return false;
-                context.books[id]=book;return true;
-            }
-            auto bytes=context.books.value(id).write(detail);
-            if(bytes.isEmpty())return false;
-            const bool replace=p.value("overwrite").toBool();
-            if(dry){
-                if(!replace && m_mockFiles.contains(path))return fail("File exists");
-                m_mockFiles[path]=QString::fromLatin1(bytes);return true;
-            }
-            if(!replace) {
-                QFile f(path);
-                if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly))return fail(f.errorString());
-                if(f.write(bytes)!=bytes.size() || !f.flush()){f.remove();return fail("Write failed");}
-                return true;
-            }
-            QSaveFile f(path);
-            if(!f.open(QIODevice::WriteOnly) || f.write(bytes)!=bytes.size() || !f.commit())return fail(f.errorString());
-            return true;
-        }
-        if(t==A::XLS_Create) {
-            Workbook fresh;
-            if(!fresh.add(tab))return fail("Invalid sheet name");
-            context.books[id]=fresh;return true;
-        }
-        if(!context.books.contains(id))return fail("Unknown workbook");
-        auto& book=context.books[id];
-        if(t==A::XLS_AddSheet)return book.add(tab) || fail("Invalid or duplicate sheet");
-        const auto sheetName=tab.isEmpty()?book.order.first():tab;
-        if(!book.sheets.contains(sheetName))return fail("Unknown sheet");
-        if(t==A::XLS_DelSheet) {
-            if(book.order.size()==1)return fail("Cannot delete the last sheet");
-            book.order.removeAll(sheetName);book.sheets.remove(sheetName);return true;
-        }
-        auto& sheet=book.sheets[sheetName];
-        int r=val("row","1").toInt(),c=val("col","1").toInt();
-        if(r<1 || r>1048576 || c<1 || c>16384)return fail("Invalid cell");
-        if(t==A::XLS_GetCell)return output(sheet.value({r,c}));
-        if(t==A::XLS_SetCell){sheet.insert({r,c},value);return true;}
-        bool byRow=t==A::XLS_DelRow || t==A::XLS_GetRow || t==A::XLS_SetRow;
-        if(t==A::XLS_DelRow || t==A::XLS_DelColumn) {
-            Workbook::Sheet next;
-            for(auto it=sheet.cbegin();it!=sheet.cend();++it) {
-                auto pos=it.key();
-                int& axis=byRow?pos.first:pos.second;
-                if(axis==(byRow?r:c))continue;
-                if(axis>(byRow?r:c))--axis;
-                next.insert(pos,it.value());
-            }
-            sheet=std::move(next);return true;
-        }
-        auto pos=[&](int i){return byRow?qMakePair(r,i):qMakePair(i,c);};
-        if(t==A::XLS_SetRow || t==A::XLS_SetColumn) {
-            if(!m_arrays.contains(name) || m_arrays.value(name).size()>(byRow?16384:1048576))return fail("Missing or oversized array");
-            int i=0;
-            for(const auto& item:std::as_const(m_arrays[name]))sheet.insert(pos(++i),item);
-            return true;
-        }
-        int rows=0,cols=0;
-        for(auto it=sheet.cbegin();it!=sheet.cend();++it) {
-            rows=qMax(rows,it.key().first);cols=qMax(cols,it.key().second);
-        }
-        if(t==A::XLS_SheetRowCount)return count(rows);
-        if(t==A::XLS_SheetColumnCount)return count(cols);
-        QStringList items;
-        for(int i=1;i<=(byRow?cols:rows);++i) items.append(sheet.value(pos(i)));
-        m_arrays[name]=items;setVariable(name+"_len",QString::number(items.size()));return true;
-    }
     if(t==A::InputPara) {
         if(dry)return output(value);
         if(!m_inputHandler)return fail("InputPara requires the interactive editor");
@@ -679,12 +573,11 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         const int timeout=val("timeoutMs","15000").toInt(&ok);
         if(!ok || timeout<100 || timeout>300000)return fail("Invalid HTTP timeout (100..300000 ms)");
         if(dry)return output(m_mockFiles.value(urlStr));
-        QNetworkAccessManager nam;
         QNetworkRequest req(url);
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setTransferTimeout(timeout);
         req.setHeader(QNetworkRequest::UserAgentHeader,QStringLiteral("OpenAMK/" OPENAMK_VERSION));
-        QNetworkReply* reply=nam.get(req);
+        QNetworkReply* reply=context.nam().get(req);
         constexpr qint64 kMaxBytes=8LL*1024*1024;
         QByteArray body;
         bool tooLarge=false;
@@ -724,7 +617,7 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         reply->deleteLater();
         if(interrupted || m_stopRequested.load() || playbackExpired())return false;
         if(tooLarge)return fail("HTTP response exceeded 8 MiB limit");
-        if(err!=QNetworkReply::NoError)return fail("HTTP GET failed: "+errStr);
+        if(err!=QNetworkReply::NoError)return fail("HTTP GET failed: "+redactSecrets(errStr));
         return output(QString::fromUtf8(body));
     }
     if(t==A::ConfirmBox || t==A::InputBox || t==A::InputBoxMultiLine || t==A::InputNumber || t==A::SelectList) {
@@ -862,12 +755,8 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         return output(result);
     }
     if(t==A::PlaySound) {
-        QString soundPath=path.trimmed();
+        QString soundPath=resolveScriptPath(path);
         if(soundPath.isEmpty())return fail("PlaySound requires a file path");
-        if(!m_baseDir.isEmpty() && QFileInfo(soundPath).isRelative()) {
-            const QString cand=QDir(m_baseDir).filePath(soundPath);
-            if(QFileInfo::exists(cand) || (dry && m_mockFiles.contains(cand))) soundPath=cand;
-        }
         if(dry) return true;
         if(!QFileInfo::exists(soundPath))return fail("Sound file not found: "+soundPath);
 #if defined(Q_OS_WIN)
@@ -888,12 +777,20 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
     if(t==A::TaskKill) {
         const QString proc=name.trimmed();
         static const QRegularExpression safeProc(QStringLiteral("^[A-Za-z0-9._ -]{1,128}$"));
-        if(!safeProc.match(proc).hasMatch() || proc=="." || proc=="..")
+        if(!safeProc.match(proc).hasMatch() || proc=="." || proc==".." || proc.startsWith(QLatin1Char('-')))
             return fail("Invalid process name");
         if(dry) return true;
 #if defined(Q_OS_WIN)
-        const int code=QProcess::execute(QStringLiteral("taskkill"),{QStringLiteral("/IM"),proc,QStringLiteral("/F")});
-        return code==0 || fail(QStringLiteral("taskkill failed (exit %1)").arg(code));
+        QProcess killer;
+        killer.start(QStringLiteral("taskkill"),{QStringLiteral("/IM"),proc,QStringLiteral("/F")});
+        if(!killer.waitForStarted(2000)) return fail("Failed to start taskkill");
+        if(!killer.waitForFinished(5000)) {
+            killer.kill();
+            killer.waitForFinished(1000);
+            return fail("taskkill timed out");
+        }
+        return (killer.exitStatus()==QProcess::NormalExit && killer.exitCode()==0)
+            || fail(QStringLiteral("taskkill failed (exit %1)").arg(killer.exitCode()));
 #elif defined(Q_OS_LINUX)
         // pkill -x compares against /proc/<pid>/comm, which the kernel truncates
         // to 15 characters, so process names longer than that can never match.
@@ -950,18 +847,42 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         }
         return true;
 #else
-        const int code=QProcess::execute(QStringLiteral("pkill"),{QStringLiteral("-x"),proc});
-        return code==0 || fail(QStringLiteral("pkill failed (exit %1)").arg(code));
+        QProcess killer;
+        killer.start(QStringLiteral("pkill"),{QStringLiteral("-x"),QStringLiteral("--"),proc});
+        if(!killer.waitForStarted(2000)) return fail("Failed to start pkill");
+        if(!killer.waitForFinished(5000)) {
+            killer.kill();
+            killer.waitForFinished(1000);
+            return fail("pkill timed out");
+        }
+        return (killer.exitStatus()==QProcess::NormalExit && killer.exitCode()==0)
+            || fail(QStringLiteral("pkill failed (exit %1)").arg(killer.exitCode()));
 #endif
     }
     if(t==A::LoadImage) {
         const QString imgName=name.trimmed();
         if(imgName.isEmpty())return fail("Missing image name");
-        QString filePath=path.trimmed();
-        if(filePath.isEmpty())return fail("LoadImage requires a file path");
-        if(!m_baseDir.isEmpty() && QFileInfo(filePath).isRelative()) {
-            const QString cand=QDir(m_baseDir).filePath(filePath);
-            if(QFileInfo::exists(cand)) filePath=cand;
+        const QString rawFile=path.trimmed();
+        if(rawFile.isEmpty())return fail("LoadImage requires a file path");
+        const QString filePath=resolveScriptPath(rawFile);
+        if(dry) {
+            const QString key=mockPath(rawFile);
+            if(!m_mockFiles.contains(key))return fail("Mock image file not found: "+filePath);
+            const QString mockVal=m_mockFiles.value(key);
+            QImage img=VisionEngine::decodePng(mockVal.toLatin1());
+            if(img.isNull()) {
+                static const QRegularExpression dimRe(QStringLiteral("^<image:(\\d+)x(\\d+)>$"));
+                const auto m=dimRe.match(mockVal);
+                if(m.hasMatch()) {
+                    const int w=std::clamp(m.captured(1).toInt(),1,8192);
+                    const int h=std::clamp(m.captured(2).toInt(),1,8192);
+                    img=QImage(w,h,QImage::Format_ARGB32);
+                    img.fill(Qt::black);
+                }
+            }
+            if(img.isNull())return fail("Invalid mock image data");
+            context.images.insert(imgName,img.convertToFormat(QImage::Format_ARGB32));
+            return true;
         }
         QImageReader reader(filePath);
         const QSize sz=reader.size();
@@ -1025,9 +946,8 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
     if(t==A::SaveImage) {
         const QString imgName=name.trimmed();
         if(!context.images.contains(imgName))return fail("Unknown image: "+imgName);
-        QString filePath=path.trimmed();
+        const QString filePath=resolveScriptPath(path);
         if(filePath.isEmpty())return fail("SaveImage requires an output file path");
-        if(!m_baseDir.isEmpty() && QFileInfo(filePath).isRelative()) filePath=QDir(m_baseDir).filePath(filePath);
         const bool overwrite=p.value("overwrite").toBool();
         if(dry) {
             if(!overwrite && m_mockFiles.contains(filePath))return fail("Image file already exists");
@@ -1286,14 +1206,33 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
             if(!ok)return fail("Unknown or invalid window message: "+msgStr);
         }
         bool wOk=false,lOk=false;
-        const quint64 wp=val("wParam","0").trimmed().toULongLong(&wOk,0);
-        const qint64 lp=val("lParam","0").trimmed().toLongLong(&lOk,0);
+        const QString wpStr=val("wParam","0").trimmed();
+        const QString lpStr=val("lParam","0").trimmed();
+        quint64 wp=wpStr.toULongLong(&wOk,0);
+        if(!wOk && wpStr.startsWith(QLatin1Char('-'))) {
+            const qint64 sWp=wpStr.toLongLong(&wOk,0);
+            if(wOk) wp=static_cast<quint64>(sWp);
+        }
+        qint64 lp=lpStr.toLongLong(&lOk,0);
+        if(!lOk) {
+            const quint64 uLp=lpStr.toULongLong(&lOk,0);
+            if(lOk) lp=static_cast<qint64>(uLp);
+        }
         if(!wOk || !lOk)return fail("Invalid wParam or lParam");
         if(dry)return output("0");
         if(!m_platform.windows)return fail("Window backend unavailable");
-        bool isHwnd=false;
-        uint64_t hwnd=winTitle.toULongLong(&isHwnd,0);
-        if(!isHwnd || hwnd==0) hwnd=windowTarget(a,winTitle);
+        uint64_t hwnd=0;
+        if(winTitle.startsWith(QStringLiteral("0x"),Qt::CaseInsensitive)) {
+            bool isHex=false;
+            const uint64_t parsed=winTitle.toULongLong(&isHex,16);
+            if(isHex && parsed!=0) hwnd=parsed;
+        }
+        if(!hwnd) hwnd=windowTarget(a,winTitle);
+        if(!hwnd) {
+            bool isHwnd=false;
+            const uint64_t parsed=winTitle.toULongLong(&isHwnd,0);
+            if(isHwnd && parsed!=0) hwnd=parsed;
+        }
         if(!hwnd)return fail("Window not found: "+winTitle);
         QString err;
         const auto res=winextras::sendWindowMessage(hwnd,msgId,wp,lp,&err);
@@ -1397,21 +1336,22 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         return output(lines.join(QLatin1Char('\n')));
     }
     if(t==A::IsDir) {
-        const QString clean=QDir::cleanPath(QDir::fromNativeSeparators(path));
+        const QString resolved=resolveScriptPath(path);
+        const QString clean=QDir::cleanPath(QDir::fromNativeSeparators(resolved));
+        const QString cleanRaw=QDir::cleanPath(QDir::fromNativeSeparators(path));
         if(dry) {
             bool found=false;
             for(auto it=m_mockFiles.cbegin();it!=m_mockFiles.cend();++it) {
                 const QString k=QDir::cleanPath(QDir::fromNativeSeparators(it.key()));
-                if(k.startsWith(clean+QLatin1Char('/'))){ found=true; break; }
+                if(k.startsWith(clean+QLatin1Char('/')) || k.startsWith(cleanRaw+QLatin1Char('/'))){ found=true; break; }
             }
             return count(found?1:0);
         }
-        return count(QFileInfo(path).isDir()?1:0);
+        return count(QFileInfo(resolved).isDir()?1:0);
     }
     if(t==A::CreateLog) {
-        QString filePath=path.trimmed();
+        const QString filePath=resolveScriptPath(path);
         if(filePath.isEmpty())return fail("CreateLog requires a file path");
-        if(!m_baseDir.isEmpty() && QFileInfo(filePath).isRelative()) filePath=QDir(m_baseDir).filePath(filePath);
         const QString line=QStringLiteral("[%1] %2\n").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")),value);
         if(dry) {
             m_mockFiles[filePath]+=line;
@@ -1442,13 +1382,28 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
         }
         return QProcess::startDetached(QStringLiteral("shutdown"),args) || fail("Failed to invoke shutdown command");
 #elif defined(Q_OS_MACOS)
+        const int delaySec=immediate?0:sec;
+        if(delaySec>0 && !waitInterval(delaySec*1000)) return false;
         const QString actCmd=(t==A::ShutdownComputer)?QStringLiteral("shut down"):(t==A::RebootComputer?QStringLiteral("restart"):QStringLiteral("log out"));
         return QProcess::startDetached(QStringLiteral("osascript"),{QStringLiteral("-e"),QStringLiteral("tell application \"System Events\" to ")+actCmd})
             || fail("Failed to invoke osascript power action");
 #else
         if(t==A::LogoffComputer) {
-            const QString user=qEnvironmentVariable("USER");
+            QString user=qEnvironmentVariable("USER").trimmed();
+            if(user.isEmpty()) {
+                if(struct passwd* pw=::getpwuid(::geteuid()); pw && pw->pw_name) {
+                    user=QString::fromLocal8Bit(pw->pw_name);
+                }
+            }
+            if(user.isEmpty()) return fail("Cannot determine current user for logoff");
             return QProcess::startDetached(QStringLiteral("loginctl"),{QStringLiteral("terminate-user"),user}) || fail("Failed to log off");
+        }
+        const int delaySec=immediate?0:sec;
+        if(delaySec>0) {
+            const int delayMin=std::max(1,(delaySec+59)/60);
+            const QString flag=(t==A::ShutdownComputer)?QStringLiteral("-h"):QStringLiteral("-r");
+            if(QProcess::startDetached(QStringLiteral("shutdown"),{flag,QStringLiteral("+%1").arg(delayMin)})) return true;
+            if(!waitInterval(delaySec*1000)) return false;
         }
         const QString cmd=(t==A::ShutdownComputer)?QStringLiteral("poweroff"):QStringLiteral("reboot");
         return QProcess::startDetached(QStringLiteral("systemctl"),{cmd}) || fail("Failed to invoke systemctl "+cmd);

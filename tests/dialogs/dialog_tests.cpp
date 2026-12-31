@@ -4,6 +4,7 @@
 #include "core/ScriptIO.hpp"
 #include "core/Vision.hpp"
 #include "gui/Dialogs.hpp"
+#include "gui/DebugOverlay.hpp"
 #include "gui/Picture.hpp"
 #include "gui/ScriptForm.hpp"
 #include "gui/StepOutline.hpp"
@@ -527,6 +528,92 @@ int main(int argc, char** argv) {
         check(isDarkThemeActive(), "Dark theme activated");
         applyTheme(UiTheme::Light);
         check(!isDarkThemeActive(), "Light theme restored");
+    }
+    // Wave 1 helpers: H21d toWindowRelativeRoi & H21e folding selection / drop row
+    {
+        const QRect rel = toWindowRelativeRoi(QRect(150, 220, 80, 40), QRect(100, 200, 500, 400));
+        check(rel == QRect(50, 20, 80, 40), "toWindowRelativeRoi offset");
+        const QRect clipped = toWindowRelativeRoi(QRect(80, 190, 50, 40), QRect(100, 200, 500, 400));
+        check(clipped == QRect(0, 0, 30, 30), "toWindowRelativeRoi clips to window");
+
+        Script s;
+        Action a0; a0.id = "if1"; a0.type = ActionType::IfVariableEquals;
+        Action a1; a1.id = "c1"; a1.type = ActionType::Delay;
+        Action a2; a2.id = "c2"; a2.type = ActionType::Delay;
+        Action a3; a3.id = "e1"; a3.type = ActionType::EndIf;
+        Action a4; a4.id = "after"; a4.type = ActionType::Delay;
+        s.actions = {a0, a1, a2, a3, a4};
+        const QSet<QString> collapsed{"if1"};
+        const QList<int> exp = expandCollapsedSelection(s, collapsed, {0});
+        check(exp == QList<int>({0, 1, 2}), "expandCollapsedSelection expands collapsed body");
+        check(resolveDropInsertRow(s, collapsed, 0, true) == 3, "resolveDropInsertRow maps below collapsed header");
+        check(resolveDropInsertRow(s, collapsed, 0, false) == 0, "resolveDropInsertRow maps above header");
+
+        // H21e: Input::Integer validator accepts ${= 1 + 2}
+        Action delayAct;
+        delayAct.type = ActionType::Delay;
+        delayAct.params["ms"] = QStringLiteral("10");
+        QWidget dummyParent;
+        PlatformBackend dryLocal = createDryRunPlatform();
+        QTimer::singleShot(0, [&] {
+            auto* d = activeDialog();
+            auto* msEdit = d->findChild<QLineEdit*>("ms");
+            check(msEdit != nullptr, "Delay ms line edit present");
+            msEdit->setText(QStringLiteral("${= 1 + 2}"));
+            check(msEdit->hasAcceptableInput(), "Input::Integer accepts ${= 1 + 2}");
+            d->reject();
+        });
+        editAction(&dummyParent, delayAct, s, dryLocal);
+    }
+    // Wave 3 helpers: M-6 protected replace param keys & replaceInAction, M-23 actionMatchesBatchFilter
+    {
+        check(isProtectedReplaceParamKey(QStringLiteral("button")), "button is protected enum key");
+        check(isProtectedReplaceParamKey(QStringLiteral("method")), "method is protected enum key");
+        check(isProtectedReplaceParamKey(QStringLiteral("onNotFound")), "onNotFound is protected enum key");
+        check(!isProtectedReplaceParamKey(QStringLiteral("value")), "value is replaceable");
+
+        Action a;
+        a.type = ActionType::MouseClick;
+        a.comment = QStringLiteral("click left foo button");
+        a.params = {{"button", "left"}, {"label", "left foo"}};
+        const int n1 = replaceInAction(a, QStringLiteral("left"), QStringLiteral("right"), Qt::CaseInsensitive);
+        check(n1 >= 2, "replaceInAction replaced comment and non-protected param");
+        check(a.params.value("button").toString() == QStringLiteral("left"), "protected enum key button preserved");
+        check(a.params.value("label").toString() == QStringLiteral("right foo"), "non-protected param replaced");
+
+        // Self-containing replacement ("foo" -> "foobar") completes in one pass
+        const int n2 = replaceInAction(a, QStringLiteral("foo"), QStringLiteral("foobar"), Qt::CaseSensitive);
+        check(n2 >= 2 && a.params.value("label").toString() == QStringLiteral("right foobar"),
+              "self-containing replacement does not loop");
+
+        // M-23: actionMatchesBatchFilter matches comments as well as action descriptions
+        Action cAct;
+        cAct.type = ActionType::Delay;
+        cAct.params = {{"ms", 100}};
+        cAct.comment = QStringLiteral("Wait for Invoice Sync");
+        check(actionMatchesBatchFilter(cAct, QStringLiteral("invoice sync")), "batch filter matches comment");
+        check(!actionMatchesBatchFilter(cAct, QStringLiteral("nonexistent_xyz")), "batch filter rejects non-match");
+    }
+    // Wave 4 helpers: M-24 ThemePalette contrast >= 4.5 & L6 DebugOverlay::computeLayout
+    {
+        const ThemePalette light = themePalette(false);
+        const ThemePalette dark = themePalette(true);
+        check(themeContrastRatio(light.accentError, light.surface) >= 4.5,
+              "Light ThemePalette accentError contrast >= 4.5");
+        check(themeContrastRatio(dark.accentError, dark.surface) >= 4.5,
+              "Dark ThemePalette accentError contrast >= 4.5");
+        check(themeContrastRatio(dark.textPrimary, dark.windowBg) >= 7.0,
+              "Dark ThemePalette textPrimary contrast >= 7.0");
+
+        const QRect scrBounds(0, 0, 1920, 1080);
+        const auto topFlip = DebugOverlay::computeLayout(QRect(100, 4, 80, 30), QSize(180, 22), scrBounds);
+        check(topFlip.placedBelow, "DebugOverlay flips badge below near screen top");
+        check(topFlip.badgeRect.top() >= topFlip.boxRect.bottom(), "Flipped badge sits below box");
+
+        const auto wideBadge = DebugOverlay::computeLayout(QRect(400, 300, 60, 30), QSize(380, 22), scrBounds);
+        check(!wideBadge.placedBelow, "DebugOverlay places badge above when room exists");
+        check(wideBadge.badgeRect.width() >= 380 && wideBadge.widgetRect.width() >= 380,
+              "DebugOverlay dynamically expands width for long labels");
     }
     std::puts("Action editors, cancellation, snipping and position check passed.");
 }

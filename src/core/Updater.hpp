@@ -4,6 +4,7 @@
 #include <QPointer>
 #include <QString>
 #include <QStringList>
+#include <cstdint>
 #include <optional>
 
 class QFile;
@@ -35,6 +36,7 @@ std::optional<ReleaseInfo> parseGitHubReleaseJson(const QByteArray& json,
                                                   const QString& desiredAsset = expectedPlatformAssetName(),
                                                   QString* errorOut = nullptr);
 QString parseSha256ForAsset(const QByteArray& checksumsText, const QString& assetName);
+bool isTrustedUpdateUrl(const QString& urlStr);
 QString computeFileSha256(const QString& filePath, QString* errorOut = nullptr);
 bool isValidPortablePackage(const QString& filePath);
 QString portableLauncherPath();
@@ -87,6 +89,7 @@ private:
     QFile* m_downloadFile = nullptr;
     QString m_downloadPath;
     QString m_stagingDir;
+    uint64_t m_requestId = 0;
     bool m_cancelled = false;
 };
 

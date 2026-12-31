@@ -7,14 +7,24 @@
 #include <QPalette>
 #include <QRadialGradient>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <QStyleFactory>
 #include <QStyleHints>
+#include <algorithm>
+#include <cmath>
 
 namespace openamk {
 
 namespace {
 bool s_darkActive = false;
+
+double relativeLuminance(const QColor& c) {
+    auto linearize = [](double channel) {
+        return channel <= 0.04045 ? (channel / 12.92) : std::pow((channel + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * linearize(c.redF()) + 0.7152 * linearize(c.greenF()) + 0.0722 * linearize(c.blueF());
+}
 
 bool detectOsDarkTheme() {
 #if defined(Q_OS_WIN)
@@ -23,6 +33,7 @@ bool detectOsDarkTheme() {
     return reg.value(QStringLiteral("AppsUseLightTheme"), 1).toInt() == 0;
 #elif QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
     if (auto* hints = QGuiApplication::styleHints()) {
+        QSignalBlocker block(hints);
         hints->unsetColorScheme();
         return hints->colorScheme() == Qt::ColorScheme::Dark;
     }
@@ -40,6 +51,59 @@ bool detectOsDarkTheme() {
 
 bool isDarkThemeActive() {
     return s_darkActive;
+}
+
+ThemePalette themePalette(bool dark) {
+    if (dark) {
+        return {
+            QColor(QStringLiteral("#181c24")), // windowBg
+            QColor(QStringLiteral("#1e2430")), // surface
+            QColor(QStringLiteral("#273042")), // surfaceAlt
+            QColor(QStringLiteral("#41506b")), // border
+            QColor(QStringLiteral("#e6edf7")), // textPrimary
+            QColor(QStringLiteral("#94a3b8")), // textMuted
+            QColor(QStringLiteral("#3b82f6")), // accent
+            QColor(QStringLiteral("#f87171")), // accentError (>=4.5:1 on #1e1e1e and #1e2430)
+            QColor(QStringLiteral("#1e2430")), // pillBg
+            QColor(QStringLiteral("#e6edf7")), // pillFg
+            QColor(QStringLiteral("#3b82f6")), // pillBorder
+            QColor(QStringLiteral("#423614")), // debugHighlightBg
+            QColor(QStringLiteral("#1a202b")), // disabledBg
+            QColor(QStringLiteral("#60a5fa")), // link
+            QColor(QStringLiteral("#94a3b8")), // eventDelay
+            QColor(QStringLiteral("#4ade80")), // eventMouseMove
+            QColor(QStringLiteral("#60a5fa")), // eventKeyboard
+            QColor(QStringLiteral("#fb7185")), // eventMouseClick
+        };
+    }
+    return {
+        QColor(QStringLiteral("#eef3fa")), // windowBg
+        QColor(QStringLiteral("#ffffff")), // surface
+        QColor(QStringLiteral("#f5f8fd")), // surfaceAlt
+        QColor(QStringLiteral("#b8c7dc")), // border
+        QColor(QStringLiteral("#17283d")), // textPrimary
+        QColor(QStringLiteral("#4d5f75")), // textMuted
+        QColor(QStringLiteral("#2463cc")), // accent
+        QColor(QStringLiteral("#a61b1b")), // accentError (>=4.5:1 on #ffffff and #eef3fa)
+        QColor(QStringLiteral("#ffffff")), // pillBg
+        QColor(QStringLiteral("#142538")), // pillFg
+        QColor(QStringLiteral("#2563eb")), // pillBorder
+        QColor(QStringLiteral("#fef3c7")), // debugHighlightBg
+        QColor(QStringLiteral("#f2f5fa")), // disabledBg
+        QColor(QStringLiteral("#184587")), // link
+        QColor(QStringLiteral("#47586e")), // eventDelay
+        QColor(QStringLiteral("#0d623d")), // eventMouseMove
+        QColor(QStringLiteral("#17499e")), // eventKeyboard
+        QColor(QStringLiteral("#a32138")), // eventMouseClick
+    };
+}
+
+double themeContrastRatio(const QColor& a, const QColor& b) {
+    const double l1 = relativeLuminance(a);
+    const double l2 = relativeLuminance(b);
+    const double hi = std::max(l1, l2);
+    const double lo = std::min(l1, l2);
+    return (hi + 0.05) / (lo + 0.05);
 }
 
 QIcon iconFor(Icon name) {
@@ -323,7 +387,12 @@ void applyTheme(UiTheme theme) {
     s_darkActive = useDark;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
     if (auto* hints = QGuiApplication::styleHints()) {
-        hints->setColorScheme(useDark ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);
+        QSignalBlocker block(hints);
+        if (theme == UiTheme::System) {
+            hints->unsetColorScheme();
+        } else {
+            hints->setColorScheme(useDark ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);
+        }
     }
 #endif
     QApplication::setStyle(QStyleFactory::create("Fusion"));

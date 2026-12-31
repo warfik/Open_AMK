@@ -25,6 +25,10 @@ class QToolButton;
 namespace openamk {
 class DebugOverlay;
 Script buildExampleScript();
+bool isProtectedReplaceParamKey(const QString& key);
+int replaceInAction(Action& action, const QString& needle, const QString& replacement, Qt::CaseSensitivity cs);
+bool actionMatchesBatchFilter(const Action& action, const QString& needle);
+bool sameScriptFilePath(const QString& a, const QString& b);
 class MainWindow final : public QMainWindow {
 public:
     explicit MainWindow(const QString& path = {}, bool renderOnly = false);
@@ -49,6 +53,7 @@ private:
     void buildUi();
     void setupPlayback();
     void setupTray();
+    void rebuildTrayMenu();
     void resetDocument(Script next, const QString& file);
     void saveCurrentTabState();
     void loadTabState(int index);
@@ -88,6 +93,7 @@ private:
     void expandSelectedRecord();
     void example();
     bool canReplace();
+    bool confirmCloseAllTabs();
     bool save(bool choose);
     void compile();
     void showError(const QString& message);
@@ -96,13 +102,15 @@ private:
     void applyPlayOptionsToUi(const PlayOptions& o);
     void syncPlayOptionsToScript();
     void refreshVariablesTable(const QMap<QString, QString>& vars, const QMap<QString, QStringList>& arrays);
-    void start(bool debug = false, const QString& externalFile = {}, int startIndex = 0);
+    bool start(bool debug = false, const QString& externalFile = {}, int startIndex = 0);
     void runSelectedSteps();
-    void startScript(Script target, bool debug, const QString& baseFile, int startIndex, bool isExternal, bool useCurrentTabOptions);
+    bool startScript(Script target, bool debug, const QString& baseFile, int startIndex, bool isExternal, bool useCurrentTabOptions);
     void pause();
     void runStep(bool manual = false, bool stepInto = false);
     void updatePlayback();
     void stop();
+    void clearDebugHighlight();
+    void updateDebugHighlight();
     void record();
     void beginRecordingNow();
     void appendEvent(RecordedEvent event);
@@ -111,7 +119,8 @@ private:
     void hideFloatingStopPill();
     void updatePillDodge();
     QString playbackRemainingText() const;
-    void refreshPlaybackProgressUi();
+    void refreshPlaybackProgressUi(bool force = false);
+    void updateTickInterval();
     void bindShortcuts();
     void handleHotkey(int id);
     void tool(bool mouse);
@@ -138,17 +147,19 @@ private:
     QVector<TabDocument> tabs;
     int activeTab = 0;
     Script script, copied;
-    CommandStack history;
+    CommandStack history{200};
     QString filename, search;
     bool caseSensitive=false,stepNamesOnly=false,searchUp=false;
     QByteArray saved;
     bool dirty = false, external = false, playing = false, utility = false;
     bool recording = false, editing = false, syncingPlayOptions = false;
-    bool showRepeatRemaining = false, debugPlayback = false, pendingClose = false;
+    bool showRepeatRemaining = false, debugPlayback = false, simulatePlayback = false, pendingClose = false;
+    int debugHighlightRow = -1;
     QSet<QString> watchVars;
     QMap<QString, QString> lastVars;
     QMap<QString, QStringList> lastArrays;
     QElapsedTimer recordingClock;
+    QElapsedTimer progressUiClock;
     qint64 lastEventMs = 0;
     bool pillAtLeft = false;
     QRect lastPillGeometry;

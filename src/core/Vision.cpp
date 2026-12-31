@@ -585,8 +585,8 @@ class RotationIndex {
         }
     };
 public:
-    RotationIndex(const QImage& image, double error, ScanControl& control)
-        : tolerance(int(std::ceil(std::min(255.0, error * 255 * 2.4)))),
+    RotationIndex(const QImage& image, double error, ScanControl& control, int minTolerance = 0)
+        : tolerance(std::clamp(std::max(minTolerance, int(std::ceil(std::min(255.0, error * 255 * 2.4)))), 0, 255)),
           width(image.width()),area(width*image.height()) {
         for (int y=0; y<image.height(); ++y) {
             if (!control.poll()) return;
@@ -613,7 +613,8 @@ public:
     }
 
     void search(const QImage& frame, const RotatedPose& pose, double scale, int angle,
-                double minSim, Matches& matches, ScanControl& control) {
+                double minSim, bool legacyPixelMatch, int legacyPixelTolerance,
+                Matches& matches, ScanControl& control) {
         const auto& pts = pose.pts;
         if (pts.empty() || pose.size.width() > frame.width() || pose.size.height() > frame.height()) return;
         std::array<int,4096> count{};
@@ -638,32 +639,43 @@ public:
             if (hasInterior && a.interior != b.interior) return b.interior;
             return distance(a,p)<distance(b,p);
         });
+        const bool hasThird = pts.size() >= 3;
+        auto contrast=[&](const auto& a){return std::min(distance(a,p),distance(a,other));};
+        const auto& third= hasThird
+            ? *std::max_element(pts.begin(),pts.end(),[&](const auto& a,const auto& b){
+                if (hasInterior && a.interior != b.interior) return b.interior;
+                return contrast(a)<contrast(b);
+            })
+            : other;
+
         const auto* pixels=reinterpret_cast<const QRgb*>(frame.constBits());
         const auto stride=frame.bytesPerLine()/sizeof(QRgb);
-        const auto gate=3*std::max(16,tolerance)*std::max(16,tolerance);
+        const int gateTol = std::clamp(std::max(24, tolerance * 2), 24, 255);
+        const int gate = 3 * gateTol * gateTol;
         const int maxX=frame.width()-pose.size.width(), maxY=frame.height()-pose.size.height();
         const double maxSq=std::pow((1-minSim)*255,2)*3*pts.size()+1e-6;
+        const int legacyTol = minSim >= 0.9999 ? 0 : std::clamp(legacyPixelTolerance, 0, 255);
+        const int maxMismatches = static_cast<int>(std::floor((1.0 - minSim) * static_cast<double>(pts.size()) + 1e-9));
         auto lo=[&](int c){ return std::max(0,c-tolerance)>>4; };
         auto hi=[&](int c){ return std::min(255,c+tolerance)>>4; };
         int examined=0;
-        const auto test=[&](int qx,int qy) {
-            int x=qx-p.dx, y=qy-p.dy;
-            if (x<0 || y<0 || x>maxX || y>maxY) return;
-            const auto c=pixels[(y+other.dy)*stride+x+other.dx];
-            const int dr=qRed(c)-other.r, dg=qGreen(c)-other.g, db=qBlue(c)-other.b;
-            if (dr*dr+dg*dg+db*db>gate) return;
-            auto s=scoreAt(frame,x,y,pts,maxSq);
-            if (s>=minSim) matches.add(x,y,pose.size,s,scale,angle);
+
+        const auto matchesLandmark=[&](int x, int y, const PixelPoint& lm) {
+            const auto c = pixels[(y + lm.dy) * stride + x + lm.dx];
+            const int dr = qRed(c) - lm.r, dg = qGreen(c) - lm.g, db = qBlue(c) - lm.b;
+            return dr * dr + dg * dg + db * db <= gate;
         };
-        // Dense hits on textured frames: intersect the occurrence maps of
-        // three landmarks at the offsets dictated by this angle, 64 pixels
-        // at a time. The final placement check rejects any row wraparound.
-        if (frequency[bin(p)]>area/100 && pts.size()>=3) {
-            auto contrast=[&](const auto& a){return std::min(distance(a,p),distance(a,other));};
-            const auto& third=*std::max_element(pts.begin(),pts.end(),[&](const auto& a,const auto& b){
-                if (hasInterior && a.interior != b.interior) return b.interior;
-                return contrast(a)<contrast(b);
-            });
+        const auto scoreCandidate=[&](int x, int y) {
+            if (x < 0 || y < 0 || x > maxX || y > maxY) return;
+            const double s = legacyPixelMatch
+                ? pixelMatchScoreAt(frame, x, y, pts, legacyTol, maxMismatches)
+                : scoreAt(frame, x, y, pts, maxSq);
+            if (s >= minSim) matches.add(x, y, pose.size, s, scale, angle);
+        };
+
+        // Dense hits on textured frames: 2-of-3 landmark voting over packed
+        // occurrence maps tolerates single-landmark anti-aliasing while staying fast.
+        if (frequency[bin(p)]>area/100 && hasThird) {
             const auto* m0=mapFor(p);
             const auto* m1=mapFor(other);
             const auto* m2=mapFor(third);
@@ -672,15 +684,16 @@ public:
                 const ShiftedMap last(*m2,(third.dy-p.dy)*width+third.dx-p.dx);
                 for (qsizetype i=0;i<qsizetype(m0->size()-1);++i) {
                     if (!(i%1024) && !control.poll()) return;
-                    uint64_t candidates=(*m0)[i];
-                    if (!candidates) continue;
-                    candidates &= second.bits(i);
-                    if (!candidates) continue;
-                    candidates &= last.bits(i);
+                    const uint64_t b0=(*m0)[i];
+                    const uint64_t b1=second.bits(i);
+                    if (!(b0 | b1)) continue;
+                    const uint64_t b2=last.bits(i);
+                    uint64_t candidates=(b0 & b1) | (b0 & b2) | (b1 & b2);
                     while (candidates) {
                         if (!(++examined%256) && !control.poll()) return;
                         const auto linear=i*64+std::countr_zero(candidates);
-                        test(int(linear%width),int(linear/width));
+                        const int qx=int(linear%width), qy=int(linear/width);
+                        scoreCandidate(qx-p.dx,qy-p.dy);
                         if (matches.done()) return;
                         candidates &= candidates-1;
                     }
@@ -688,32 +701,85 @@ public:
                 return;
             }
         }
+        // Sparse path pass 1: enumerate primary landmark p, requiring either other or third to agree.
         for (int r=lo(p.r);r<=hi(p.r);++r)
         for (int g=lo(p.g);g<=hi(p.g);++g)
         for (int b=lo(p.b);b<=hi(p.b);++b) {
             for (const QPoint& q : index[(r<<8)|(g<<4)|b]) {
                 if (!(++examined%256) && !control.poll()) return;
-                test(q.x(),q.y());
+                const int x = q.x() - p.dx, y = q.y() - p.dy;
+                if (x < 0 || y < 0 || x > maxX || y > maxY) continue;
+                if (pts.size() >= 2 && !matchesLandmark(x, y, other) &&
+                    (!hasThird || !matchesLandmark(x, y, third))) {
+                    continue;
+                }
+                scoreCandidate(x, y);
                 if (matches.done()) return;
+            }
+        }
+        // Sparse path pass 2: rescue candidates where p was corrupted by anti-aliasing
+        // by voting on (other, third) when other is also reasonably sparse.
+        if (hasThird && frequency[bin(other)] <= area / 20) {
+            const int pLoR = lo(p.r), pHiR = hi(p.r);
+            const int pLoG = lo(p.g), pHiG = hi(p.g);
+            const int pLoB = lo(p.b), pHiB = hi(p.b);
+            for (int r=lo(other.r);r<=hi(other.r);++r)
+            for (int g=lo(other.g);g<=hi(other.g);++g)
+            for (int b=lo(other.b);b<=hi(other.b);++b) {
+                for (const QPoint& q : index[(r<<8)|(g<<4)|b]) {
+                    if (!(++examined%256) && !control.poll()) return;
+                    const int x = q.x() - other.dx, y = q.y() - other.dy;
+                    if (x < 0 || y < 0 || x > maxX || y > maxY) continue;
+                    const auto pc = pixels[(y + p.dy) * stride + x + p.dx];
+                    const int pr = qRed(pc) >> 4, pg = qGreen(pc) >> 4, pb = qBlue(pc) >> 4;
+                    if (pr >= pLoR && pr <= pHiR && pg >= pLoG && pg <= pHiG && pb >= pLoB && pb <= pHiB) {
+                        continue; // Already tested in pass 1
+                    }
+                    if (!matchesLandmark(x, y, third)) continue;
+                    scoreCandidate(x, y);
+                    if (matches.done()) return;
+                }
             }
         }
     }
 };
 
-QImage preKeyColorMask(const QImage& src, const TemplateSearchParams& params) {
+QImage preKeyColorMask(const QImage& src, const TemplateSearchParams& params, bool* keyedAnyOut = nullptr) {
+    if (keyedAnyOut) *keyedAnyOut = false;
     if (!params.useTransparentColor || src.isNull()) return src;
     QImage out = src.convertToFormat(QImage::Format_ARGB32);
     const int w = out.width(), h = out.height();
+    bool keyedAny = false;
     for (int y = 0; y < h; ++y) {
         auto* row = reinterpret_cast<QRgb*>(out.scanLine(y));
         for (int x = 0; x < w; ++x) {
             const QRgb c = row[x];
             if (isColorTransparent(qRed(c), qGreen(c), qBlue(c), params.transparentColor, params.colorTolerance)) {
                 row[x] = 0;
+                keyedAny = true;
+            } else if (!params.useAlphaMask) {
+                // Keep non-keyed pixels opaque so enabling alpha mask lookup for keyed pixels
+                // preserves the caller's useAlphaMask=false setting on low-alpha pixels.
+                row[x] = qRgb(qRed(c), qGreen(c), qBlue(c));
             }
         }
     }
+    if (keyedAnyOut) *keyedAnyOut = keyedAny;
     return out;
+}
+
+QPoint safeParkPoint(const QRect& fullGeom, const QRect& captureRect) {
+    // Park away from (0,0) to avoid triggering OS hot corners (Mission Control / GNOME Activities).
+    const QPoint br(std::max(fullGeom.left(), fullGeom.right() - 2),
+                    std::max(fullGeom.top(), fullGeom.bottom() - 2));
+    if (!captureRect.contains(br)) return br;
+    const QPoint tr(std::max(fullGeom.left(), fullGeom.right() - 2),
+                    std::min(fullGeom.bottom(), fullGeom.top() + 2));
+    if (!captureRect.contains(tr)) return tr;
+    const QPoint bl(std::min(fullGeom.right(), fullGeom.left() + 2),
+                    std::max(fullGeom.top(), fullGeom.bottom() - 2));
+    if (!captureRect.contains(bl)) return bl;
+    return br;
 }
 
 } // namespace
@@ -741,11 +807,13 @@ TemplateMatch VisionEngine::findTemplate(const QImage& haystack,
 
     // Pre-key color-key background to alpha=0 before scaling or pyramid downsampling
     // so bilinear interpolation cannot bleed opaque key colors into foreground edges.
-    const QImage baseNeedle = preKeyColorMask(needle.convertToFormat(QImage::Format_ARGB32), params);
+    bool keyedAny = false;
+    QImage baseNeedle = needle.convertToFormat(QImage::Format_ARGB32);
     TemplateSearchParams effParams = params;
     if (params.useTransparentColor) {
-        effParams.useAlphaMask = true;
+        baseNeedle = preKeyColorMask(baseNeedle, params, &keyedAny);
         effParams.useTransparentColor = false;
+        if (keyedAny) effParams.useAlphaMask = true;
     }
     QVector<double> scales = params.scaleFactors;
     if (params.multiScaleHiDpi) {
@@ -795,36 +863,36 @@ TemplateMatch VisionEngine::findOnScreen(PlatformBackend& platform,
     const QRect captureRect = params.roi.isEmpty() ? fullGeom : params.roi.intersected(fullGeom);
     if (captureRect.isEmpty()) return result;
     const QPoint originalCursor = platform.input->cursorPos();
+    const QPoint parkPoint = safeParkPoint(fullGeom, captureRect);
     if (moveCursorTopLeft && !platform.isDryRun) {
-        platform.input->moveMouse(0, 0);
+        platform.input->moveMouse(parkPoint.x(), parkPoint.y());
         QThread::msleep(25);
     }
 
-    const QImage screenImg = platform.screen->capture(captureRect);
+    const CapturedFrame frame = platform.screen->captureFrame(captureRect);
 
-    if (moveCursorTopLeft && (restoreCursorAfter || screenImg.isNull()) && !platform.isDryRun) {
+    if (moveCursorTopLeft && (restoreCursorAfter || frame.image.isNull()) && !platform.isDryRun) {
         platform.input->moveMouse(originalCursor.x(), originalCursor.y());
     }
 
-    if (screenImg.isNull()) {
+    if (frame.image.isNull() || frame.screenBounds.isEmpty()) {
         return result;
     }
 
     TemplateSearchParams localParams = params;
     localParams.roi = QRect(); // already cropped during capture
-    const double dpr = std::max(1.0, screenImg.width() > 0 && captureRect.width() > 0
-                                         ? static_cast<double>(screenImg.width()) / captureRect.width()
-                                         : 1.0);
-    result = findTemplate(screenImg, needle, localParams, keepGoing);
+    const double sx = std::max(1e-6, frame.scaleX);
+    const double sy = std::max(1e-6, frame.scaleY);
+    result = findTemplate(frame.image, needle, localParams, keepGoing);
     if (!result.found && moveCursorTopLeft && !restoreCursorAfter && !platform.isDryRun &&
-        platform.input->cursorPos() == QPoint(0, 0))
+        platform.input->cursorPos() == parkPoint)
         platform.input->moveMouse(originalCursor.x(), originalCursor.y());
     if (result.found) {
         // Convert back from physical capture pixels to logical screen coords
-        const int lx = captureRect.x() + static_cast<int>(std::lround(result.topLeft.x() / dpr));
-        const int ly = captureRect.y() + static_cast<int>(std::lround(result.topLeft.y() / dpr));
-        const int lw = static_cast<int>(std::lround(result.matchSize.width() / dpr));
-        const int lh = static_cast<int>(std::lround(result.matchSize.height() / dpr));
+        const int lx = frame.screenBounds.x() + static_cast<int>(std::lround(result.topLeft.x() / sx));
+        const int ly = frame.screenBounds.y() + static_cast<int>(std::lround(result.topLeft.y() / sy));
+        const int lw = std::max(1, static_cast<int>(std::lround(result.matchSize.width() / sx)));
+        const int lh = std::max(1, static_cast<int>(std::lround(result.matchSize.height() / sy)));
         result.topLeft = QPoint(lx, ly);
         result.matchSize = QSize(lw, lh);
         result.center = QPoint(lx + lw / 2, ly + lh / 2);
@@ -888,15 +956,19 @@ QVector<TemplateMatch> VisionEngine::findAllTemplates(const QImage& haystack,
             }
         }
         if (!visible) return {};
-        rotation.emplace(hayArgb,1-minSim,control);
+        const int minRotTol = params.legacyPixelMatch
+            ? (minSim >= 0.9999 ? 0 : std::clamp(params.legacyPixelTolerance, 0, 255))
+            : 0;
+        rotation.emplace(hayArgb, 1 - minSim, control, minRotTol);
         if (control.cancelled) return {};
     }
 
     TemplateSearchParams effParams = params;
     if (!params.rotation360 && params.useTransparentColor) {
-        base = preKeyColorMask(base, params);
-        effParams.useAlphaMask = true;
+        bool keyedAny = false;
+        base = preKeyColorMask(base, params, &keyedAny);
         effParams.useTransparentColor = false;
+        if (keyedAny) effParams.useAlphaMask = true;
     }
 
     for (double sc:scales) {
@@ -915,13 +987,15 @@ QVector<TemplateMatch> VisionEngine::findAllTemplates(const QImage& haystack,
             for (int angle=0;angle<360;++angle) {
                 if (!control.poll()) return {};
                 if (bank) {
-                    rotation->search(hayArgb,bank->poses[static_cast<size_t>(angle)],sc,angle,minSim,matches,control);
+                    rotation->search(hayArgb, bank->poses[static_cast<size_t>(angle)], sc, angle, minSim,
+                                     params.legacyPixelMatch, params.legacyPixelTolerance, matches, control);
                 } else {
                     // Avoid constructing an enormous diagonal image if it cannot fit.
                     const QRectF box = QTransform().rotate(angle).mapRect(QRectF(scaled.rect()));
                     if (box.width()>hw+0.001 || box.height()>hh+0.001) continue;
                     const auto pose = buildRotatedPose(scaled,angle);
-                    rotation->search(hayArgb,pose,sc,angle,minSim,matches,control);
+                    rotation->search(hayArgb, pose, sc, angle, minSim,
+                                     params.legacyPixelMatch, params.legacyPixelTolerance, matches, control);
                 }
                 if (control.cancelled) return {};
                 if (matches.done()) break;
@@ -970,31 +1044,31 @@ QVector<TemplateMatch> VisionEngine::findAllOnScreen(PlatformBackend& platform,
     const QRect captureRect = params.roi.isEmpty() ? fullGeom : params.roi.intersected(fullGeom);
     if (captureRect.isEmpty()) return matches;
     const QPoint originalCursor = platform.input->cursorPos();
+    const QPoint parkPoint = safeParkPoint(fullGeom, captureRect);
     if (moveCursorTopLeft && !platform.isDryRun) {
-        platform.input->moveMouse(0, 0);
+        platform.input->moveMouse(parkPoint.x(), parkPoint.y());
         QThread::msleep(25);
     }
-    const QImage screenImg = platform.screen->capture(captureRect);
-    if (moveCursorTopLeft && (restoreCursorAfter || screenImg.isNull()) && !platform.isDryRun) {
+    const CapturedFrame frame = platform.screen->captureFrame(captureRect);
+    if (moveCursorTopLeft && (restoreCursorAfter || frame.image.isNull()) && !platform.isDryRun) {
         platform.input->moveMouse(originalCursor.x(), originalCursor.y());
     }
-    if (screenImg.isNull()) return matches;
+    if (frame.image.isNull() || frame.screenBounds.isEmpty()) return matches;
 
     TemplateSearchParams localParams = params;
     localParams.roi = QRect();
-    const double dpr = std::max(1.0, screenImg.width() > 0 && captureRect.width() > 0
-                                         ? static_cast<double>(screenImg.width()) / captureRect.width()
-                                         : 1.0);
-    matches = findAllTemplates(screenImg, needle, localParams, maxMatches, keepGoing);
+    const double sx = std::max(1e-6, frame.scaleX);
+    const double sy = std::max(1e-6, frame.scaleY);
+    matches = findAllTemplates(frame.image, needle, localParams, maxMatches, keepGoing);
     if (matches.isEmpty() && moveCursorTopLeft && !restoreCursorAfter && !platform.isDryRun &&
-        platform.input->cursorPos() == QPoint(0, 0)) {
+        platform.input->cursorPos() == parkPoint) {
         platform.input->moveMouse(originalCursor.x(), originalCursor.y());
     }
     for (auto& m : matches) {
-        const int lx = captureRect.x() + static_cast<int>(std::lround(m.topLeft.x() / dpr));
-        const int ly = captureRect.y() + static_cast<int>(std::lround(m.topLeft.y() / dpr));
-        const int lw = static_cast<int>(std::lround(m.matchSize.width() / dpr));
-        const int lh = static_cast<int>(std::lround(m.matchSize.height() / dpr));
+        const int lx = frame.screenBounds.x() + static_cast<int>(std::lround(m.topLeft.x() / sx));
+        const int ly = frame.screenBounds.y() + static_cast<int>(std::lround(m.topLeft.y() / sy));
+        const int lw = std::max(1, static_cast<int>(std::lround(m.matchSize.width() / sx)));
+        const int lh = std::max(1, static_cast<int>(std::lround(m.matchSize.height() / sy)));
         m.topLeft = QPoint(lx, ly);
         m.matchSize = QSize(lw, lh);
         m.center = QPoint(lx + lw / 2, ly + lh / 2);
@@ -1075,6 +1149,20 @@ QImage VisionEngine::decodePng(const QByteArray& bytes) {
     QImage img;
     img.loadFromData(bytes, "PNG");
     return img;
+}
+
+QPoint safeParkPoint(const QRect& fullGeom, const QRect& captureRect) {
+    // Park away from (0,0) to avoid triggering OS hot corners (Mission Control / GNOME Activities).
+    const QPoint br(std::max(fullGeom.left(), fullGeom.right() - 2),
+                    std::max(fullGeom.top(), fullGeom.bottom() - 2));
+    if (!captureRect.contains(br)) return br;
+    const QPoint tr(std::max(fullGeom.left(), fullGeom.right() - 2),
+                    std::min(fullGeom.bottom(), fullGeom.top() + 2));
+    if (!captureRect.contains(tr)) return tr;
+    const QPoint bl(std::min(fullGeom.right(), fullGeom.left() + 2),
+                    std::max(fullGeom.top(), fullGeom.bottom() - 2));
+    if (!captureRect.contains(bl)) return bl;
+    return br;
 }
 
 } // namespace openamk

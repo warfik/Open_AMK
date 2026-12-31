@@ -4,7 +4,9 @@
 #include <QElapsedTimer>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
+#include <algorithm>
 #include <array>
 #include <utility>
 
@@ -79,13 +81,39 @@ private:
             }
         }
         if (options.recordKeyboard) {
+            auto isModifier = [](const QString& k) {
+                const QString u = k.trimmed().toUpper();
+                return u == QLatin1String("CTRL") || u == QLatin1String("LCTRL") || u == QLatin1String("RCTRL") ||
+                       u == QLatin1String("ALT") || u == QLatin1String("LALT") || u == QLatin1String("RALT") ||
+                       u == QLatin1String("SHIFT") || u == QLatin1String("LSHIFT") || u == QLatin1String("RSHIFT") ||
+                       u == QLatin1String("WIN") || u == QLatin1String("LWIN") || u == QLatin1String("RWIN") ||
+                       u == QLatin1String("CMD") || u == QLatin1String("LCMD") || u == QLatin1String("RCMD") ||
+                       u == QLatin1String("META");
+            };
+            QStringList pressedNow;
             for (const auto& k : std::as_const(current.keysDown)) {
-                if (!previous.keysDown.contains(k))
-                    append(RecordedEventType::KeyDown, MouseButton::Left, k);
+                if (!previous.keysDown.contains(k)) pressedNow.append(k);
             }
+            std::sort(pressedNow.begin(), pressedNow.end(), [&](const QString& a, const QString& b) {
+                const bool ma = isModifier(a), mb = isModifier(b);
+                if (ma != mb) return ma; // Modifiers first on KeyDown
+                return a < b;
+            });
+            for (const auto& k : std::as_const(pressedNow)) {
+                append(RecordedEventType::KeyDown, MouseButton::Left, k);
+            }
+
+            QStringList releasedNow;
             for (const auto& k : std::as_const(previous.keysDown)) {
-                if (!current.keysDown.contains(k))
-                    append(RecordedEventType::KeyUp, MouseButton::Left, k);
+                if (!current.keysDown.contains(k)) releasedNow.append(k);
+            }
+            std::sort(releasedNow.begin(), releasedNow.end(), [&](const QString& a, const QString& b) {
+                const bool ma = isModifier(a), mb = isModifier(b);
+                if (ma != mb) return !ma; // Non-modifiers first, modifiers last on KeyUp
+                return a < b;
+            });
+            for (const auto& k : std::as_const(releasedNow)) {
+                append(RecordedEventType::KeyUp, MouseButton::Left, k);
             }
         }
         previous = std::move(current);

@@ -20,12 +20,18 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <algorithm>
+#include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <utility>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #elif defined(Q_OS_MACOS)
 #include <CoreGraphics/CoreGraphics.h>
+#else
+#include <sys/uio.h>
+#include <xcb/xcb.h>
+#include <xcb/xcbext.h>
 #endif
 
 namespace openamk {
@@ -122,6 +128,26 @@ void AppSettingsStore::addRecentFile(const QString& path) {
     s.sync();
 }
 
+QString escapeDesktopExecArg(const QString& arg) {
+    QString out;
+    out.reserve(arg.size() + 16);
+    for (const QChar ch : arg) {
+        if (ch == QLatin1Char('\r') || ch == QLatin1Char('\n')) {
+            out.append(QLatin1Char(' '));
+        } else if (ch == QLatin1Char('\\')) {
+            out.append(QStringLiteral("\\\\\\\\"));
+        } else if (ch == QLatin1Char('"') || ch == QLatin1Char('$') || ch == QLatin1Char('`')) {
+            out.append(QStringLiteral("\\\\"));
+            out.append(ch);
+        } else if (ch == QLatin1Char('%')) {
+            out.append(QStringLiteral("%%"));
+        } else {
+            out.append(ch);
+        }
+    }
+    return out;
+}
+
 bool AppSettingsStore::setAutoStart(bool enabled, QString* errorOut) {
     QString exePath = portableLauncherPath();
     if (exePath.isEmpty()) exePath = QCoreApplication::applicationFilePath();
@@ -194,7 +220,7 @@ bool AppSettingsStore::setAutoStart(bool enabled, QString* errorOut) {
         "Type=Application\n"
         "Name=OpenAMK\n"
         "Exec=\"%1\" --minimized\n"
-        "X-GNOME-Autostart-enabled=true\n").arg(exePath);
+        "X-GNOME-Autostart-enabled=true\n").arg(escapeDesktopExecArg(exePath));
     QSaveFile f(desktopPath);
     const QByteArray bytes = desktop.toUtf8();
     if (!f.open(QIODevice::WriteOnly) || f.write(bytes) != bytes.size() || !f.commit()) {
@@ -469,80 +495,6 @@ void KeyPresserWorker::stop() {
     m_running.store(false);
 }
 
-SchedulerService::SchedulerService(QObject* parent) : QObject(parent) {
-    m_timer.setInterval(1000);
-    connect(&m_timer, &QTimer::timeout, this, &SchedulerService::checkTasks);
-}
-
-void SchedulerService::setTasks(const QVector<ScheduledTask>& tasks) {
-    QHash<QString, QDateTime> previousRuns;
-    for (const auto& task : std::as_const(m_tasks)) previousRuns.insert(task.id, task.lastRun);
-    m_tasks = tasks;
-    for (auto& task : m_tasks) {
-        const auto previous = previousRuns.value(task.id);
-        if (previous.isValid() && (!task.lastRun.isValid() || previous > task.lastRun)) {
-            task.lastRun = previous;
-        }
-    }
-}
-
-void SchedulerService::start() {
-    m_timer.start();
-}
-
-void SchedulerService::stop() {
-    m_timer.stop();
-}
-
-bool SchedulerService::isDue(const ScheduledTask& task,const QDateTime& now,qint64 idleMs){
-    if(!task.enabled || !task.triggerTime.isValid() || task.scriptPath.isEmpty() || !now.isValid())return false;
-    if(task.runLimit>0 && task.runCount>=task.runLimit)return false;
-    const auto start=task.startDate,today=now.date();
-    const auto mode=task.recurrence;
-    if((!start.isValid() && mode!="weekdays") || (start.isValid() && today<start))return false;
-    const auto minutes=[](QTime time){return time.hour()*60+time.minute();};
-    const int offset=minutes(now.time())-minutes(task.triggerTime);
-    if(task.lastRun.date()==today && minutes(task.lastRun.time())==minutes(now.time()))return false;
-    if(mode=="weekdays"){
-        if(!(task.daysMask & (1<<(today.dayOfWeek()-1))))return false;
-        return offset==0 || (offset>0 && task.repeatMinutes>0 && offset%task.repeatMinutes==0);
-    }
-    const auto days=start.daysTo(today);
-    const qint64 elapsed=days*1440+offset;
-    if(elapsed<0)return false;
-    if(mode=="custom")return task.repeatMinutes>0 && elapsed%task.repeatMinutes==0;
-    if(mode=="idle"){
-        if(task.repeatMinutes<1 || idleMs<qint64(task.repeatMinutes)*60000)return false;
-        return !task.lastRun.isValid() || task.lastRun<now.addMSecs(-idleMs);
-    }
-    if(offset)return false;
-    if(mode=="once")return days==0 && task.runCount==0;
-    if(mode=="day")return true;
-    if(mode=="week")return days%7==0;
-    if(mode=="month")return today.day()==qMin(start.day(),today.daysInMonth());
-    return false;
-}
-void SchedulerService::checkTasks() {
-    if(canStart && !canStart())return;
-    const auto now=QDateTime::currentDateTime();
-    qint64 idleMs=-1;
-#ifdef Q_OS_WIN
-    LASTINPUTINFO info{sizeof(LASTINPUTINFO),0};
-    if(GetLastInputInfo(&info))idleMs=DWORD(GetTickCount()-info.dwTime);
-#endif
-    QVector<ScheduledTask> due;
-    for(auto& task:m_tasks){
-        if(!isDue(task,now,idleMs))continue;
-        task.lastRun=now;
-        if(task.runCount<INT_MAX)++task.runCount;
-        due.append(task);
-        if(canStart)break; // Single-player GUI. Re-evaluate the others on the next timer tick.
-    }
-    // A connected slot can replace the task list, so finish the scan first.
-    for (const auto& task : std::as_const(due)) emit taskTriggered(task);
-}
-
-namespace {
 qint64 systemIdleMs() {
 #if defined(Q_OS_WIN)
     LASTINPUTINFO info{sizeof(LASTINPUTINFO), 0};
@@ -552,10 +504,231 @@ qint64 systemIdleMs() {
     const double secs = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
     return secs >= 0.0 ? static_cast<qint64>(secs * 1000.0) : -1;
 #else
-    return -1;
+    if (!qEnvironmentVariableIsSet("DISPLAY") || qEnvironmentVariable("DISPLAY").trimmed().isEmpty()) {
+        return -1;
+    }
+    int screenNum = 0;
+    xcb_connection_t* conn = xcb_connect(nullptr, &screenNum);
+    if (!conn || xcb_connection_has_error(conn)) {
+        if (conn) xcb_disconnect(conn);
+        return -1;
+    }
+    qint64 result = -1;
+    const xcb_setup_t* setup = xcb_get_setup(conn);
+    xcb_screen_iterator_t iter = xcb_setup_roots_iterator(setup);
+    for (int i = 0; i < screenNum && iter.rem > 0; ++i) xcb_screen_next(&iter);
+    if (iter.rem > 0 && iter.data) {
+        const xcb_window_t root = iter.data->root;
+        static constexpr char kExtName[] = "MIT-SCREEN-SAVER";
+        xcb_query_extension_cookie_t extCookie =
+            xcb_query_extension(conn, static_cast<uint16_t>(sizeof(kExtName) - 1), kExtName);
+        xcb_query_extension_reply_t* extReply = xcb_query_extension_reply(conn, extCookie, nullptr);
+        if (extReply) {
+            const bool present = extReply->present != 0;
+            const uint8_t majorOpcode = extReply->major_opcode;
+            std::free(extReply);
+            if (present) {
+                struct ScreenSaverQueryInfoReq {
+                    uint8_t major_opcode;
+                    uint8_t minor_opcode;
+                    uint16_t length;
+                    xcb_drawable_t drawable;
+                };
+                static_assert(sizeof(ScreenSaverQueryInfoReq) == 8);
+                ScreenSaverQueryInfoReq req{};
+                req.major_opcode = majorOpcode;
+                req.minor_opcode = 1; // ScreenSaverQueryInfo
+                req.length = 2;       // 8 bytes / 4
+                req.drawable = root;
+
+                struct iovec parts[3]{};
+                parts[2].iov_base = &req;
+                parts[2].iov_len = sizeof(req);
+                xcb_protocol_request_t xcbReq{};
+                xcbReq.count = 1;
+                xcbReq.ext = nullptr;
+                xcbReq.opcode = majorOpcode;
+                xcbReq.isvoid = 0;
+                const unsigned int seq = xcb_send_request(conn, XCB_REQUEST_CHECKED, parts + 2, &xcbReq);
+                xcb_flush(conn);
+                xcb_generic_error_t* err = nullptr;
+                void* reply = xcb_wait_for_reply(conn, seq, &err);
+                if (err) {
+                    std::free(err);
+                }
+                if (reply) {
+                    // MIT-SCREEN-SAVER QueryInfo reply: ms_since_user_input is uint32_t at byte offset 20.
+                    uint32_t ms = 0;
+                    std::memcpy(&ms, static_cast<const unsigned char*>(reply) + 20, sizeof(ms));
+                    result = static_cast<qint64>(ms);
+                    std::free(reply);
+                }
+            }
+        }
+    }
+    xcb_disconnect(conn);
+    return result;
 #endif
 }
-} // namespace
+
+SchedulerService::SchedulerService(QObject* parent) : QObject(parent) {
+    m_timer.setInterval(1000);
+    connect(&m_timer, &QTimer::timeout, this, &SchedulerService::checkTasks);
+}
+
+void SchedulerService::setTasks(const QVector<ScheduledTask>& tasks) {
+    struct PrevMeta {
+        QDateTime lastRun;
+        int runCount = 0;
+    };
+    QHash<QString, PrevMeta> previous;
+    for (const auto& task : std::as_const(m_tasks)) {
+        previous.insert(task.id, PrevMeta{task.lastRun, task.runCount});
+    }
+    m_tasks = tasks;
+    for (auto& task : m_tasks) {
+        const auto it = previous.constFind(task.id);
+        if (it == previous.constEnd()) continue;
+        if (it->lastRun.isValid() && (!task.lastRun.isValid() || it->lastRun > task.lastRun)) {
+            task.lastRun = it->lastRun;
+        }
+        if (it->runCount > task.runCount) {
+            task.runCount = it->runCount;
+        }
+    }
+    m_pendingTaskIds.erase(
+        std::remove_if(m_pendingTaskIds.begin(), m_pendingTaskIds.end(), [this](const QString& id) {
+            return std::none_of(m_tasks.cbegin(), m_tasks.cend(),
+                                [&id](const ScheduledTask& t) { return t.enabled && t.id == id; });
+        }),
+        m_pendingTaskIds.end());
+}
+
+void SchedulerService::start() {
+    m_timer.start();
+}
+
+void SchedulerService::stop() {
+    m_timer.stop();
+    m_pendingTaskIds.clear();
+}
+
+bool SchedulerService::isDue(const ScheduledTask& task,const QDateTime& now,qint64 idleMs){
+    if(!task.enabled || !task.triggerTime.isValid() || task.scriptPath.isEmpty() || !now.isValid())return false;
+    if(task.runLimit>0 && task.runCount>=task.runLimit)return false;
+    const auto start=task.startDate,today=now.date();
+    const auto mode=task.recurrence;
+    if((!start.isValid() && mode!="weekdays") || (start.isValid() && today<start))return false;
+    const auto minutes=[](QTime time){return time.hour()*60+time.minute();};
+    const int nowMins=minutes(now.time());
+    const int trigMins=minutes(task.triggerTime);
+    const int offset=nowMins-trigMins;
+    constexpr int kCatchUpWindowMin = 5;
+    if(task.lastRun.isValid() && task.lastRun.date()==today && minutes(task.lastRun.time())==nowMins)return false;
+
+    auto alreadyRanForSlot = [&](const QDateTime& slotDt) -> bool {
+        return task.lastRun.isValid() && task.lastRun >= slotDt;
+    };
+
+    if(mode=="weekdays"){
+        if(!(task.daysMask & (1<<(today.dayOfWeek()-1))))return false;
+        if(offset<0)return false;
+        if(task.repeatMinutes>0){
+            if(offset%task.repeatMinutes==0) return !alreadyRanForSlot(QDateTime(today, task.triggerTime.addSecs(offset*60)));
+            const int slotOffset=(offset/task.repeatMinutes)*task.repeatMinutes;
+            const int lag=offset-slotOffset;
+            if(lag>0 && lag<=kCatchUpWindowMin && task.lastRun.isValid()){
+                const QDateTime slotDt(today, task.triggerTime.addSecs(slotOffset*60));
+                return task.lastRun<slotDt;
+            }
+            return false;
+        }
+        if(offset>kCatchUpWindowMin)return false;
+        return !alreadyRanForSlot(QDateTime(today, task.triggerTime));
+    }
+    const auto days=start.daysTo(today);
+    const qint64 elapsed=days*1440+offset;
+    if(elapsed<0)return false;
+    if(mode=="custom"){
+        if(task.repeatMinutes<=0)return false;
+        if(elapsed%task.repeatMinutes==0){
+            const QDateTime slotDt=QDateTime(start, task.triggerTime).addSecs(elapsed*60);
+            return !alreadyRanForSlot(slotDt);
+        }
+        const qint64 slotElapsed=(elapsed/task.repeatMinutes)*task.repeatMinutes;
+        const qint64 lag=elapsed-slotElapsed;
+        if(lag>0 && lag<=kCatchUpWindowMin && task.lastRun.isValid()){
+            const QDateTime slotDt=QDateTime(start, task.triggerTime).addSecs(slotElapsed*60);
+            return task.lastRun<slotDt;
+        }
+        return false;
+    }
+    if(mode=="idle"){
+        if(task.repeatMinutes<1 || idleMs<qint64(task.repeatMinutes)*60000)return false;
+        return !task.lastRun.isValid() || task.lastRun<now.addMSecs(-idleMs);
+    }
+    if(offset<0 || offset>kCatchUpWindowMin)return false;
+    const QDateTime slotDt(today, task.triggerTime);
+    if(alreadyRanForSlot(slotDt))return false;
+    if(mode=="once")return days==0 && task.runCount==0;
+    if(mode=="day")return true;
+    if(mode=="week")return days%7==0;
+    if(mode=="month")return today.day()==qMin(start.day(),today.daysInMonth());
+    return false;
+}
+
+void SchedulerService::checkTasks() {
+    const auto now = QDateTime::currentDateTime();
+    const bool hasIdleTask = std::any_of(m_tasks.cbegin(), m_tasks.cend(), [](const ScheduledTask& t) {
+        return t.enabled && t.recurrence == QLatin1String("idle");
+    });
+    const qint64 idleMs = hasIdleTask ? systemIdleMs() : -1;
+
+    // Enqueue all newly due tasks so none are permanently dropped while busy.
+    for (const auto& task : std::as_const(m_tasks)) {
+        if (!isDue(task, now, idleMs)) continue;
+        if (!m_pendingTaskIds.contains(task.id)) {
+            if (m_pendingTaskIds.size() < 64) {
+                m_pendingTaskIds.append(task.id);
+            }
+        }
+    }
+    if (m_pendingTaskIds.isEmpty()) return;
+    if (canStart && !canStart()) return;
+
+    while (!m_pendingTaskIds.isEmpty()) {
+        if (canStart && !canStart()) break;
+        const QString nextId = m_pendingTaskIds.first();
+        int idx = -1;
+        for (int i = 0; i < m_tasks.size(); ++i) {
+            if (m_tasks.at(i).id == nextId) { idx = i; break; }
+        }
+        if (idx < 0 || !m_tasks.at(idx).enabled ||
+            (m_tasks.at(idx).runLimit > 0 && m_tasks.at(idx).runCount >= m_tasks.at(idx).runLimit)) {
+            m_pendingTaskIds.removeFirst();
+            continue;
+        }
+        ScheduledTask candidate = m_tasks.at(idx);
+        if (launchHandler) {
+            if (!launchHandler(candidate)) {
+                // Launch rejected (e.g. busy/modal/error): keep queued for next tick if still enabled.
+                break;
+            }
+        }
+        m_pendingTaskIds.removeFirst();
+        // Re-locate by id in case launchHandler mutated m_tasks via setTasks().
+        for (auto& t : m_tasks) {
+            if (t.id == nextId) {
+                t.lastRun = now;
+                if (t.runCount < INT_MAX) ++t.runCount;
+                candidate = t;
+                break;
+            }
+        }
+        emit taskTriggered(candidate);
+        if (canStart) break; // Single-player GUI: drain remaining queued tasks on subsequent ticks.
+    }
+}
 
 TriggerService::TriggerService(QObject* parent) : QObject(parent) {
     m_timer.setInterval(1000);
@@ -572,14 +745,21 @@ void TriggerService::setTriggers(const QVector<EventTrigger>& triggers) {
         const auto prev = previous.value(t.id);
         if (prev.isValid() && (!t.lastRun.isValid() || prev > t.lastRun)) t.lastRun = prev;
     }
+    m_pendingTriggerIds.erase(
+        std::remove_if(m_pendingTriggerIds.begin(), m_pendingTriggerIds.end(), [this](const QString& id) {
+            return std::none_of(m_triggers.cbegin(), m_triggers.cend(),
+                                [&id](const EventTrigger& t) { return t.enabled && t.id == id; });
+        }),
+        m_pendingTriggerIds.end());
     if (m_running) rebuildFileWatches();
 }
 
 void TriggerService::start() {
     m_running = true;
     m_windowsInitialized = false;
-    m_seenWindows.clear();
+    m_seenWindowTitles.clear();
     m_idleFired.clear();
+    m_pendingTriggerIds.clear();
     if (qobject_cast<QGuiApplication*>(QCoreApplication::instance())) {
         if (auto* cb = QGuiApplication::clipboard()) {
             m_lastClipboardText = cb->text();
@@ -596,6 +776,7 @@ void TriggerService::start() {
 void TriggerService::stop() {
     m_running = false;
     m_timer.stop();
+    m_pendingTriggerIds.clear();
     if (!m_watcher.files().isEmpty()) m_watcher.removePaths(m_watcher.files());
     if (!m_watcher.directories().isEmpty()) m_watcher.removePaths(m_watcher.directories());
 }
@@ -644,72 +825,150 @@ bool TriggerService::matchesTarget(const EventTrigger& tr, const QString& text) 
     return text.contains(pat, Qt::CaseInsensitive);
 }
 
-bool TriggerService::canFireTrigger(const EventTrigger& tr, const QDateTime& now) const {
+bool TriggerService::isEligible(const EventTrigger& tr, const QDateTime& now) const {
     if (!tr.enabled || tr.scriptPath.trimmed().isEmpty()) return false;
-    if (canStart && !canStart()) return false;
     if (tr.lastRun.isValid() && tr.cooldownSec > 0 && tr.lastRun.secsTo(now) < tr.cooldownSec) return false;
     return true;
 }
 
-void TriggerService::fire(int index, const QDateTime& now) {
+bool TriggerService::canFireTrigger(const EventTrigger& tr, const QDateTime& now) const {
+    if (!isEligible(tr, now)) return false;
+    if (canStart && !canStart()) return false;
+    return true;
+}
+
+bool TriggerService::fire(int index, const QDateTime& now) {
+    if (index < 0 || index >= m_triggers.size()) return false;
+    const QString trigId = m_triggers.at(index).id;
+    EventTrigger candidate = m_triggers.at(index);
+    if (launchHandler) {
+        if (!launchHandler(candidate)) return false;
+    }
+    for (auto& t : m_triggers) {
+        if (t.id == trigId) {
+            t.lastRun = now;
+            candidate = t;
+            break;
+        }
+    }
+    emit triggerFired(candidate);
+    return true;
+}
+
+void TriggerService::enqueueOrFire(int index, const QDateTime& now) {
     if (index < 0 || index >= m_triggers.size()) return;
-    m_triggers[index].lastRun = now;
-    const EventTrigger copy = m_triggers.at(index);
-    emit triggerFired(copy);
+    const auto& tr = m_triggers.at(index);
+    if (!isEligible(tr, now)) return;
+    if (canStart && !canStart()) {
+        if (!m_pendingTriggerIds.contains(tr.id) && m_pendingTriggerIds.size() < 64) {
+            m_pendingTriggerIds.append(tr.id);
+        }
+        return;
+    }
+    if (!fire(index, now)) {
+        if (!m_pendingTriggerIds.contains(tr.id) && m_pendingTriggerIds.size() < 64) {
+            m_pendingTriggerIds.append(tr.id);
+        }
+    }
+}
+
+void TriggerService::drainPending(const QDateTime& now) {
+    if (m_pendingTriggerIds.isEmpty()) return;
+    if (canStart && !canStart()) return;
+    while (!m_pendingTriggerIds.isEmpty()) {
+        if (canStart && !canStart()) break;
+        const QString id = m_pendingTriggerIds.first();
+        int idx = -1;
+        for (int i = 0; i < m_triggers.size(); ++i) {
+            if (m_triggers.at(i).id == id) { idx = i; break; }
+        }
+        if (idx < 0 || !isEligible(m_triggers.at(idx), now)) {
+            m_pendingTriggerIds.removeFirst();
+            continue;
+        }
+        if (!fire(idx, now)) break;
+        m_pendingTriggerIds.removeFirst();
+        if (canStart) break;
+    }
 }
 
 void TriggerService::pollTriggers() {
     if (!m_running || m_triggers.isEmpty()) return;
     const QDateTime now = QDateTime::currentDateTime();
 
-    // 1) Window appeared triggers
-    if (listWindows) {
+    // 1) Window appeared or dynamic title-transition triggers (only query OS when needed)
+    const bool hasWindowTrigger = std::any_of(m_triggers.cbegin(), m_triggers.cend(), [](const EventTrigger& tr) {
+        return tr.enabled && tr.kind == QLatin1String("window");
+    });
+    if (hasWindowTrigger && listWindows) {
         const QVector<WindowInfo> wins = listWindows();
-        QSet<uint64_t> currentHandles;
-        QVector<WindowInfo> newlyAppeared;
+        QHash<uint64_t, QString> currentTitles;
+        struct WindowDelta {
+            QString oldTitle;
+            QString newTitle;
+            bool isNew = false;
+        };
+        QVector<WindowDelta> deltas;
         for (const auto& w : wins) {
             if (!w.visible || w.title.trimmed().isEmpty()) continue;
-            currentHandles.insert(w.handle);
-            if (m_windowsInitialized && !m_seenWindows.contains(w.handle)) {
-                newlyAppeared.append(w);
+            currentTitles.insert(w.handle, w.title);
+            if (!m_windowsInitialized) continue;
+            const auto prevIt = m_seenWindowTitles.constFind(w.handle);
+            if (prevIt == m_seenWindowTitles.constEnd()) {
+                deltas.append(WindowDelta{{}, w.title, true});
+            } else if (prevIt.value() != w.title) {
+                deltas.append(WindowDelta{prevIt.value(), w.title, false});
             }
         }
-        m_seenWindows = std::move(currentHandles);
+        m_seenWindowTitles = std::move(currentTitles);
         if (!m_windowsInitialized) {
             m_windowsInitialized = true;
-        } else if (!newlyAppeared.isEmpty()) {
+        } else if (!deltas.isEmpty()) {
             for (int i = 0; i < m_triggers.size(); ++i) {
                 const auto& tr = m_triggers.at(i);
-                if (tr.kind != QLatin1String("window") || !canFireTrigger(tr, now)) continue;
-                for (const auto& nw : newlyAppeared) {
-                    if (matchesTarget(tr, nw.title)) {
-                        fire(i, now);
-                        return;
+                if (tr.kind != QLatin1String("window") || !isEligible(tr, now)) continue;
+                bool matched = false;
+                for (const auto& d : deltas) {
+                    const bool matchesNow = matchesTarget(tr, d.newTitle);
+                    const bool matchedBefore = !d.isNew && matchesTarget(tr, d.oldTitle);
+                    if (matchesNow && !matchedBefore) {
+                        matched = true;
+                        break;
                     }
+                }
+                if (matched) {
+                    enqueueOrFire(i, now);
                 }
             }
         }
     }
 
-    // 2) System idle triggers
-    const qint64 idleMs = systemIdleMs();
-    if (idleMs >= 0) {
-        for (int i = 0; i < m_triggers.size(); ++i) {
-            const auto& tr = m_triggers.at(i);
-            if (tr.kind != QLatin1String("idle") || !tr.enabled) continue;
-            const qint64 thresholdMs = qint64(std::max(1, tr.idleSeconds)) * 1000LL;
-            if (idleMs < thresholdMs) {
-                m_idleFired[tr.id] = false;
-                continue;
-            }
-            if (m_idleFired.value(tr.id, false)) continue;
-            if (canFireTrigger(tr, now)) {
-                m_idleFired[tr.id] = true;
-                fire(i, now);
-                return;
+    // 2) System idle triggers (always update m_idleFired reset even if busy or another trigger fired)
+    const bool hasIdleTrigger = std::any_of(m_triggers.cbegin(), m_triggers.cend(), [](const EventTrigger& tr) {
+        return tr.enabled && tr.kind == QLatin1String("idle");
+    });
+    if (hasIdleTrigger) {
+        const qint64 idleMs = systemIdleMs();
+        if (idleMs >= 0) {
+            for (int i = 0; i < m_triggers.size(); ++i) {
+                const auto& tr = m_triggers.at(i);
+                if (tr.kind != QLatin1String("idle") || !tr.enabled) continue;
+                const qint64 thresholdMs = qint64(std::max(1, tr.idleSeconds)) * 1000LL;
+                if (idleMs < thresholdMs) {
+                    m_idleFired[tr.id] = false;
+                    continue;
+                }
+                if (m_idleFired.value(tr.id, false)) continue;
+                if (isEligible(tr, now)) {
+                    m_idleFired[tr.id] = true;
+                    enqueueOrFire(i, now);
+                }
             }
         }
     }
+
+    // 3) Drain any queued triggers that were momentarily blocked by canStart/launchHandler.
+    drainPending(now);
 }
 
 void TriggerService::onFileOrDirChanged(const QString& path) {
@@ -721,9 +980,9 @@ void TriggerService::onFileOrDirChanged(const QString& path) {
 #endif
     const QDateTime now = QDateTime::currentDateTime();
     const QString normPath = normalizeWatchPath(path);
-    int toFire = -1;
+    QVector<int> toFire;
 
-    // Maintain watches across delete/recreate/atomic-save even when a trigger is in cooldown.
+    // Maintain watches across delete/recreate/atomic-save and newly-created directories.
     for (int i = 0; i < m_triggers.size(); ++i) {
         const auto& tr = m_triggers.at(i);
         if (!tr.enabled || tr.kind != QLatin1String("file") || tr.target.trimmed().isEmpty()) continue;
@@ -739,15 +998,15 @@ void TriggerService::onFileOrDirChanged(const QString& path) {
             } else if (targetInfo.dir().exists()) {
                 if (!isPathWatched(m_watcher, normParent)) m_watcher.addPath(absParent);
             }
-            if (toFire < 0 && canFireTrigger(tr, now)) toFire = i;
-        } else if (normParent.compare(normPath, cs) == 0 && (!targetInfo.exists() || !targetInfo.isDir())) {
-            if (!isPathWatched(m_watcher, normTarget) && targetInfo.exists()) {
+            if (isEligible(tr, now)) toFire.append(i);
+        } else if (normParent.compare(normPath, cs) == 0) {
+            if (targetInfo.exists() && !isPathWatched(m_watcher, normTarget)) {
                 m_watcher.addPath(absTarget);
-                if (toFire < 0 && canFireTrigger(tr, now)) toFire = i;
+                if (isEligible(tr, now)) toFire.append(i);
             }
         }
     }
-    if (toFire >= 0) fire(toFire, now);
+    for (int idx : toFire) enqueueOrFire(idx, now);
 }
 
 void TriggerService::onClipboardChanged() {
@@ -760,10 +1019,9 @@ void TriggerService::onClipboardChanged() {
     const QDateTime now = QDateTime::currentDateTime();
     for (int i = 0; i < m_triggers.size(); ++i) {
         const auto& tr = m_triggers.at(i);
-        if (tr.kind != QLatin1String("clipboard") || !canFireTrigger(tr, now)) continue;
+        if (tr.kind != QLatin1String("clipboard") || !isEligible(tr, now)) continue;
         if (matchesTarget(tr, txt)) {
-            fire(i, now);
-            return;
+            enqueueOrFire(i, now);
         }
     }
 }

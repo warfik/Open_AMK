@@ -26,6 +26,16 @@ Pre-built packages from the latest GitHub Release ([all releases](https://github
 
 ---
 
+## What's new in 1.6.0
+
+* **Security & Dry-Run Isolation:** Dry-run never reads real OS secrets (`<dry-secret:...>`) or host disk images and suppresses live OS notifications; automatic secret redaction (raw & URL-encoded) with `SecureZeroMemory` cleanup across logs, errors, HTTP, and expressions; consolidated case-sensitive DPAPI vault on Windows and strict `0600` Unix secret storage; fail-closed SHA-256 verification, GitHub host allowlist, UAC-safe de-elevated relaunch, and ZIP traversal hardening in the self-updater.
+* **Engine, Debugger & Editor Stability:** Structural control-flow retry guards, mid-body HTTP disconnect detection, `Goto` try-stack cleanup, full `CallScript` step-into debugging (`setPaused`, `setVariable`, breakpoints, `delayMs`), folding-aware copy/paste/move/drag-drop, `${=...}` numeric validators, multi-tab dirty checks on self-update, and modal/tray/recording restore safety.
+* **Threading, OCR, UIA & HiDPI Vision:** Persistent Windows MTA UIA worker and non-blocking cancellable WinRT/macOS/Linux OCR with 4K (`>2600 px`) downscaling & exact coordinate remapping; macOS per-app AX budgets, native-DPR single-display capture, and CJK OCR word splitting; multi-variant `TargetFinder` NMS merging, improved 360° anti-aliased/`legacyPixelMatch` rotation, Linux `XInitThreads()` + AltGr Level-3 typing, and unified `Num+` hotkey parsing across all OSes.
+* **Background Services, CLI & Data:** Unified cross-OS `systemIdleMs()` (Windows / macOS / raw XCB `MIT-SCREEN-SAVER` on Linux & FreeBSD), launch-confirmed `SchedulerService` (5-minute catch-up) and `TriggerService` (dynamic window title & new directory watching), CLI runner embedded `baseDir` + headless diagnostics + interactive/default form handlers, namespace-aware `.xlsx` reader, parameterized SQL `binds`, and `.amk` export fixes.
+* **Dark Theme & 100% 9-Language i18n:** Semantic WCAG AA `ThemePalette`, live OS `System` dark/light switching, dynamic `DebugOverlay` badge placement, live-rebuilt tray menus, and verified 100% 9-language UI translation coverage (`en`, `ru`, `de`, `fr`, `es`, `it`, `hi`, `ja`, `zh`).
+
+---
+
 ## Batch processing in 1.5.1
 
 * **Wait for file** (`WaitForFile`) waits for a file to appear or disappear. The default timeout is 10 seconds. Zero checks once. For downloads, set the time in milliseconds that size and modification time must remain unchanged. This check cannot guarantee that writing is complete.

@@ -16,7 +16,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(OpenAMK
-    VERSION 1.5.1
+    VERSION 1.6.0
     DESCRIPTION "Clean-Room Cross-Platform Mouse & Keyboard Automation Suite"
     LANGUAGES CXX
 )
@@ -72,7 +72,9 @@ set(OPENAMK_CORE_SOURCES
     src/core/ScriptIO.cpp
     src/core/Legacy.cpp
     src/core/Workbook.cpp
+    src/core/DataInternal.hpp
     src/core/Data.cpp
+    src/core/DataSqlXlsx.cpp
     src/core/Automation.cpp
     src/core/RecordText.cpp
     src/core/Engine.hpp
@@ -201,6 +203,7 @@ endif()
 set(OPENAMK_GUI_SOURCES
     src/gui/Dialogs.hpp
     src/gui/Dialogs.cpp
+    src/gui/Picture.hpp
     src/gui/Picture.cpp
     src/gui/ToolsDialogs.cpp
     src/gui/RecordEditor.cpp
@@ -209,6 +212,7 @@ set(OPENAMK_GUI_SOURCES
     src/gui/StepOutline.hpp
     src/gui/MainWindow.hpp
     src/gui/MainWindow.cpp
+    src/gui/TabManager.cpp
     src/gui/Playback.cpp
     src/main.cpp
 )

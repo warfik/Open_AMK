@@ -1,7 +1,7 @@
 #include "core/Workbook.hpp"
 #include <QBuffer>
-#include <QDomDocument>
 #include <QRegularExpression>
+#include <QXmlStreamReader>
 #include <QXmlStreamWriter>
 #include <QDir>
 #if defined(OPENAMK_ZIP)
@@ -26,6 +26,177 @@ QString letters(int c) {
 constexpr auto mainNS="http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 constexpr auto relNS="http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 constexpr auto pkgNS="http://schemas.openxmlformats.org/package/2006/relationships";
+
+bool parseSharedStringsXml(const QByteArray& data, QStringList& outStrings) {
+    if (data.isEmpty()) return true;
+    if (data.contains("<!DOCTYPE")) return false;
+    QXmlStreamReader xr(data);
+    while (!xr.atEnd()) {
+        xr.readNext();
+        if (xr.isStartElement() && xr.name() == QLatin1String("si")) {
+            QString text;
+            int depth = 1;
+            while (!xr.atEnd() && depth > 0) {
+                xr.readNext();
+                if (xr.isStartElement()) {
+                    ++depth;
+                    if (xr.name() == QLatin1String("t")) {
+                        text += xr.readElementText();
+                        --depth;
+                    } else if (xr.name() == QLatin1String("rPh")) {
+                        xr.skipCurrentElement();
+                        --depth;
+                    }
+                } else if (xr.isEndElement()) {
+                    --depth;
+                }
+            }
+            outStrings.append(text);
+        }
+    }
+    return !xr.hasError();
+}
+
+bool parseRelsXml(const QByteArray& data, QMap<QString, QString>& outPaths) {
+    if (data.isEmpty() || data.contains("<!DOCTYPE")) return false;
+    QXmlStreamReader xr(data);
+    while (!xr.atEnd()) {
+        xr.readNext();
+        if (xr.isStartElement() && xr.name() == QLatin1String("Relationship")) {
+            const auto attrs = xr.attributes();
+            const QString id = attrs.value(QLatin1String("Id")).toString();
+            const QString target = attrs.value(QLatin1String("Target")).toString();
+            if (!id.isEmpty() && !target.isEmpty()) {
+                outPaths[id] = QDir::cleanPath(target.startsWith(QLatin1Char('/'))
+                                                   ? target.mid(1)
+                                                   : (QStringLiteral("xl/") + target));
+            }
+        }
+    }
+    return !xr.hasError();
+}
+
+bool parseWorkbookSheetsXml(const QByteArray& data, QVector<QPair<QString, QString>>& outTabs) {
+    if (data.isEmpty() || data.contains("<!DOCTYPE")) return false;
+    QXmlStreamReader xr(data);
+    while (!xr.atEnd()) {
+        xr.readNext();
+        if (xr.isStartElement() && xr.name() == QLatin1String("sheet")) {
+            const auto attrs = xr.attributes();
+            const QString name = attrs.value(QLatin1String("name")).toString();
+            QString rId = attrs.value(QLatin1String(relNS), QLatin1String("id")).toString();
+            if (rId.isEmpty()) {
+                for (const auto& a : attrs) {
+                    if (a.name() == QLatin1String("id")) {
+                        rId = a.value().toString();
+                        break;
+                    }
+                }
+            }
+            outTabs.append({name, rId});
+        }
+    }
+    return !xr.hasError() && !outTabs.isEmpty();
+}
+
+bool parseWorksheetXml(const QByteArray& data, const QStringList& sharedStrings, Workbook::Sheet& sheet) {
+    if (data.isEmpty() || data.contains("<!DOCTYPE")) return false;
+    static const QRegularExpression refRe(QStringLiteral("^([A-Z]{1,3})([1-9][0-9]{0,6})$"));
+    QXmlStreamReader xr(data);
+    bool foundWorksheet = false;
+    int currentRow = 0;
+    int currentCol = 0;
+    while (!xr.atEnd()) {
+        xr.readNext();
+        if (!xr.isStartElement()) continue;
+        if (!foundWorksheet) {
+            if (xr.name() != QLatin1String("worksheet")) return false;
+            foundWorksheet = true;
+            continue;
+        }
+        if (xr.name() == QLatin1String("row")) {
+            const QString rAttr = xr.attributes().value(QLatin1String("r")).toString();
+            bool rOk = false;
+            const int parsedRow = rAttr.toInt(&rOk);
+            currentRow = (rOk && parsedRow >= 1) ? parsedRow : (currentRow + 1);
+            currentCol = 0;
+            continue;
+        }
+        if (xr.name() == QLatin1String("c")) {
+            const auto attrs = xr.attributes();
+            const QString cellRef = attrs.value(QLatin1String("r")).toString();
+            int row = currentRow;
+            int col = currentCol + 1;
+            if (!cellRef.isEmpty()) {
+                const auto m = refRe.match(cellRef);
+                if (!m.hasMatch()) return false;
+                col = 0;
+                for (QChar ch : m.captured(1)) col = col * 26 + ch.unicode() - 64;
+                row = m.captured(2).toInt();
+            }
+            if (col < 1 || col > 16384 || row < 1 || row > 1048576) return false;
+            currentRow = row;
+            currentCol = col;
+            const QString type = attrs.value(QLatin1String("t")).toString();
+
+            bool hasV = false;
+            bool hasIs = false;
+            bool hasF = false;
+            QString vText;
+            QString isText;
+            int depth = 1;
+            while (!xr.atEnd() && depth > 0) {
+                xr.readNext();
+                if (xr.isStartElement()) {
+                    ++depth;
+                    if (depth == 2 && xr.name() == QLatin1String("v")) {
+                        hasV = true;
+                        vText = xr.readElementText();
+                        --depth;
+                    } else if (depth == 2 && xr.name() == QLatin1String("f")) {
+                        hasF = true;
+                        xr.skipCurrentElement();
+                        --depth;
+                    } else if (depth == 2 && xr.name() == QLatin1String("is")) {
+                        hasIs = true;
+                        int isDepth = 1;
+                        while (!xr.atEnd() && isDepth > 0) {
+                            xr.readNext();
+                            if (xr.isStartElement()) {
+                                ++isDepth;
+                                if (xr.name() == QLatin1String("t")) {
+                                    isText += xr.readElementText();
+                                    --isDepth;
+                                } else if (xr.name() == QLatin1String("rPh")) {
+                                    xr.skipCurrentElement();
+                                    --isDepth;
+                                }
+                            } else if (xr.isEndElement()) {
+                                --isDepth;
+                            }
+                        }
+                        --depth;
+                    }
+                } else if (xr.isEndElement()) {
+                    --depth;
+                }
+            }
+            if (xr.hasError()) return false;
+            // Skip styled/empty placeholder cells that carry no value, inline string, or formula.
+            if (!hasV && !hasIs && !hasF) continue;
+            QString value = (type == QLatin1String("inlineStr")) ? isText : vText;
+            if (type == QLatin1String("s")) {
+                if (!hasV) continue;
+                bool ok = false;
+                const int idx = value.toInt(&ok);
+                if (!ok || idx < 0 || idx >= sharedStrings.size()) return false;
+                value = sharedStrings.at(idx);
+            }
+            sheet.insert({row, col}, value);
+        }
+    }
+    return foundWorksheet && !xr.hasError();
+}
 }
 
 bool Workbook::read(QByteArray bytes,QString& error) {
@@ -38,55 +209,22 @@ bool Workbook::read(QByteArray bytes,QString& error) {
     for(const auto& part:archive.fileInfoList()) {
         if(part.size<0 || part.size>32*1024*1024 || (total+=part.size)>64*1024*1024) return false;
     }
-    auto xml=[&](const QString& name) {
-        QDomDocument doc;
-        const auto data=archive.fileData(name);
-        if(data.isEmpty() || data.contains("<!DOCTYPE") || !doc.setContent(data)) return QDomDocument{};
-        return doc;
-    };
     QMap<QString,QString> paths;
-    auto relDoc=xml("xl/_rels/workbook.xml.rels");
-    auto rel=relDoc.elementsByTagName("Relationship");
-    for(int i=0;i<rel.size();++i) {
-        auto n=rel.at(i).toElement();
-        auto path=n.attribute("Target");
-        paths[n.attribute("Id")]=QDir::cleanPath(path.startsWith('/')?path.mid(1):"xl/"+path);
-    }
+    if (!parseRelsXml(archive.fileData(QStringLiteral("xl/_rels/workbook.xml.rels")), paths)) return false;
+
     QStringList strings;
-    auto sharedDoc=xml("xl/sharedStrings.xml");
-    auto shared=sharedDoc.elementsByTagName("si");
-    for(int i=0;i<shared.size();++i) strings.append(shared.at(i).toElement().text());
+    const QByteArray sharedData = archive.fileData(QStringLiteral("xl/sharedStrings.xml"));
+    if (!sharedData.isEmpty() && !parseSharedStringsXml(sharedData, strings)) return false;
+
+    QVector<QPair<QString, QString>> tabs;
+    if (!parseWorkbookSheetsXml(archive.fileData(QStringLiteral("xl/workbook.xml")), tabs)) return false;
+
     Workbook result;
-    auto tabsDoc=xml("xl/workbook.xml");
-    auto tabs=tabsDoc.elementsByTagName("sheet");
-    if(tabs.isEmpty())return false;
-    const QRegularExpression ref("^([A-Z]{1,3})([1-9][0-9]{0,6})$");
-    for(int i=0;i<tabs.size();++i) {
-        auto n=tabs.at(i).toElement();
-        const auto name=n.attribute("name");
-        if(!result.add(name))return false;
-        auto tab=xml(paths.value(n.attribute("r:id")));
-        if(tab.documentElement().tagName()!="worksheet")return false;
-        auto cells=tab.elementsByTagName("c");
-        auto& sheet=result.sheets[name];
-        for(int j=0;j<cells.size();++j) {
-            auto c=cells.at(j).toElement();
-            auto m=ref.match(c.attribute("r"));
-            if(!m.hasMatch())return false;
-            int column=0;
-            for(QChar ch:m.captured(1)) column=column*26+ch.unicode()-64;
-            int row=m.captured(2).toInt();
-            if(column>16384 || row>1048576)return false;
-            auto type=c.attribute("t");
-            QString value=c.firstChildElement(type=="inlineStr"?"is":"v").text();
-            if(type=="s") {
-                bool ok=false;
-                int index=value.toInt(&ok);
-                if(!ok || index<0 || index>=strings.size())return false;
-                value=strings.at(index);
-            }
-            sheet.insert({row,column},value);
-        }
+    for (const auto& [name, rId] : tabs) {
+        if (!result.add(name)) return false;
+        const QString sheetPath = paths.value(rId);
+        if (sheetPath.isEmpty()) return false;
+        if (!parseWorksheetXml(archive.fileData(sheetPath), strings, result.sheets[name])) return false;
     }
     *this=std::move(result);
     error.clear();

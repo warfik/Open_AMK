@@ -73,9 +73,11 @@ void showDonateDialog(QWidget* parent) {
     auto* addressRow = new QHBoxLayout;
     auto* addressEdit = new QLineEdit(kWalletAddress);
     addressEdit->setReadOnly(true);
+    const auto pal = themePalette();
     addressEdit->setStyleSheet(
-        "QLineEdit{background:#f4f7fb;color:#142538;border:1px solid #b8c7dc;"
-        "border-radius:4px;padding:6px 8px;font-family:monospace;}");
+        QStringLiteral("QLineEdit{background:%1;color:%2;border:1px solid %3;"
+                       "border-radius:4px;padding:6px 8px;font-family:monospace;}")
+            .arg(pal.surfaceAlt.name(), pal.textPrimary.name(), pal.border.name()));
     addressRow->addWidget(addressEdit, 1);
 
     auto* copyBtn = new QPushButton(L("help.donate_copy"));
@@ -125,6 +127,18 @@ MainWindow::MainWindow(const QString& path, bool renderOnly)
     setupTray();
     setupPlayback();
     setupUpdater();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    if (auto* hints = QGuiApplication::styleHints()) {
+        connect(hints, &QStyleHints::colorSchemeChanged, this, [this](Qt::ColorScheme) {
+            if (options.theme != UiTheme::System) return;
+            const bool wasDark = isDarkThemeActive();
+            applyTheme(options.theme);
+            if (isDarkThemeActive() != wasDark) {
+                QTimer::singleShot(0, this, [this] { if (!busy()) buildUi(); });
+            }
+        });
+    }
+#endif
     if (!path.isEmpty()) load(path);
     else if (options.autoLoadLastFile && QFileInfo::exists(options.lastFilePath)) load(options.lastFilePath);
     if (native.isWayland) status->setText(L("msg.wayland_warn"));
@@ -276,8 +290,10 @@ void MainWindow::buildUi() {
     auto* up = only(L("edit.move_up"), [this] { move(-1); }, QKeySequence("Ctrl+Up"));
     auto* down = only(L("edit.move_down"), [this] { move(1); }, QKeySequence("Ctrl+Down"));
     auto flip = [this](bool bp) {
+        const auto rows = bp ? selected() : expandCollapsedSelection(script, collapsed, selected());
+        if (rows.isEmpty()) return;
         auto draft = script;
-        for (int i : selected()) {
+        for (int i : rows) {
             auto& a = draft.actions[i];
             if (bp) a.breakpoint = !a.breakpoint; else a.enabled = !a.enabled;
         }
@@ -390,9 +406,12 @@ void MainWindow::buildUi() {
     playAction = add(tools, L("tools.run"), [this] { start(); }, QKeySequence("F5"));
     stopRemainLabel = new QLabel;
     stopRemainLabel->setObjectName("stopRemainLabel");
-    stopRemainLabel->setStyleSheet(isDarkThemeActive()
-        ? "QLabel#stopRemainLabel{color:#e6edf7;font-weight:600;padding:0 6px;}"
-        : "QLabel#stopRemainLabel{color:#142538;font-weight:600;padding:0 6px;}");
+    {
+        const auto pal = themePalette();
+        stopRemainLabel->setStyleSheet(
+            QStringLiteral("QLabel#stopRemainLabel{color:%1;font-weight:600;padding:0 6px;}")
+                .arg(pal.textPrimary.name()));
+    }
     stopRemainAction = bar->addWidget(stopRemainLabel);
     stopRemainAction->setVisible(false);
     button(playAction, Icon::Play, L("tb.play"))->setObjectName("play");
@@ -631,8 +650,13 @@ void MainWindow::buildUi() {
                     if(it==functions.cend()){signature->clear();return;}
                     auto argsList=it.value().second.split(' ');
                     const bool out=argsList.removeAll("var")>0;
-                    signature->setText((out?QString("Set <u>ReturnValue</u> = "):QString("Call "))+it.key()+
-                        "(<span style='color:#a61b1b'><u>"+argsList.join("</u>, <u>")+"</u></span>)");
+                    const auto pal = themePalette();
+                    const QString prefix = out
+                        ? (T("Set", "Задать", "Setzen") + QStringLiteral(" <u>ReturnValue</u> = "))
+                        : (T("Call", "Вызов", "Aufruf") + QStringLiteral(" "));
+                    signature->setText(prefix + it.key() +
+                        QStringLiteral("(<span style='color:%1'><u>").arg(pal.accentError.name()) +
+                        argsList.join(QStringLiteral("</u>, <u>")) + QStringLiteral("</u></span>)"));
                 };
                 connect(choice,&QComboBox::currentTextChanged,&box,updateSignature);
                 connect(buttons,&QDialogButtonBox::accepted,&box,&QDialog::accept);
@@ -767,6 +791,9 @@ void MainWindow::buildUi() {
     stepsTbl->setDefaultDropAction(Qt::MoveAction);
     stepsTbl->onRowsMoved = [this](const QList<int>& rows, int insertBefore) {
         if (!busy()) moveRowsTo(rows, insertBefore);
+    };
+    stepsTbl->resolveInsertRow = [this](int targetRow, bool belowItem) {
+        return resolveDropInsertRow(script, collapsed, targetRow, belowItem);
     };
     table = stepsTbl;
     table->setObjectName("steps");
@@ -912,19 +939,38 @@ void MainWindow::buildUi() {
         const QString next = QInputDialog::getText(
             this, T("Edit Variable", "Изменить переменную", "Variable bearbeiten"),
             QStringLiteral("%1 =").arg(vName), QLineEdit::Normal, lastVars.value(vName), &ok);
-        if (ok) engine.setVariable(vName, next);
+        if (ok) {
+            const auto afterSt = engine.state();
+            if (afterSt == EngineState::Paused || afterSt == EngineState::Stepping) {
+                engine.setVariable(vName, next);
+            }
+        }
     });
     connect(addWatchBtn, &QPushButton::clicked, this, [this] {
         QDialog d(this);
         d.setWindowTitle(T("Watch / Set Variable", "Watch / Задать переменную", "Variable beobachten / setzen"));
         auto* f = new QFormLayout(&d);
         auto* nEdit = new QLineEdit;
+        nEdit->setObjectName(QStringLiteral("watchVarName"));
+        auto* setValueCheck = new QCheckBox(T("Set value (allows empty string)", "Задать значение (можно пустое)", "Wert setzen (auch leer erlaubt)"));
+        setValueCheck->setObjectName(QStringLiteral("watchSetValue"));
         auto* vEdit = new QLineEdit;
-        const bool canEditNow = (engine.state() == EngineState::Paused || engine.state() == EngineState::Stepping);
-        vEdit->setEnabled(canEditNow);
-        vEdit->setPlaceholderText(canEditNow ? T("Optional new value", "Новое значение (опц.)", "Optionaler Wert")
-                                             : T("Pause debugger to edit value", "Поставьте паузу для изменения", "Für Änderung pausieren"));
+        vEdit->setObjectName(QStringLiteral("watchVarValue"));
+        auto syncEditControls = [this, setValueCheck, vEdit] {
+            const auto st = engine.state();
+            const bool canEdit = (st == EngineState::Paused || st == EngineState::Stepping);
+            setValueCheck->setEnabled(canEdit);
+            vEdit->setEnabled(canEdit);
+            vEdit->setPlaceholderText(canEdit ? T("New value (leave empty to set \"\")", "Новое значение (пусто — задать \"\")", "Neuer Wert (leer für \"\")")
+                                              : T("Pause debugger to edit value", "Поставьте паузу для изменения", "Für Änderung pausieren"));
+        };
+        syncEditControls();
+        connect(&engine, &ScriptEngine::stateChanged, &d, [syncEditControls](EngineState) { syncEditControls(); });
+        connect(vEdit, &QLineEdit::textChanged, &d, [setValueCheck](const QString& txt) {
+            if (!txt.isEmpty()) setValueCheck->setChecked(true);
+        });
         f->addRow(T("Variable", "Переменная", "Variable"), nEdit);
+        f->addRow(setValueCheck);
         f->addRow(T("Value", "Значение", "Wert"), vEdit);
         auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         f->addRow(btns);
@@ -934,7 +980,9 @@ void MainWindow::buildUi() {
         const QString vName = nEdit->text().trimmed();
         if (vName.isEmpty()) return;
         watchVars.insert(vName);
-        if (canEditNow && !vEdit->text().isEmpty()) {
+        const auto afterSt = engine.state();
+        const bool canEditAfter = (afterSt == EngineState::Paused || afterSt == EngineState::Stepping);
+        if (canEditAfter && setValueCheck->isChecked()) {
             engine.setVariable(vName, vEdit->text());
         } else {
             refreshVariablesTable(lastVars, lastArrays);
@@ -965,17 +1013,20 @@ void MainWindow::buildUi() {
     auto* viewLog = new QToolButton;
     viewLog->setObjectName("foldBtn");
     viewLog->setText(T("View Execution Log", "Журнал выполнения", "Ausführungsprotokoll"));
-    viewLog->setStyleSheet(isDarkThemeActive()
-        ? "QToolButton { background:transparent; border:1px solid transparent; padding:0px 3px;"
-          " font-weight:normal; text-decoration:underline; color:#60a5fa; }"
-          "QToolButton:hover { background:#27344a; border-color:#4b648f; color:#bfdbfe; }"
-          "QToolButton:pressed { background:#314568; border-color:#60a5fa; color:#ffffff; }"
-          "QToolButton:disabled { color:#7f8ea6; }"
-        : "QToolButton { background:transparent; border:1px solid transparent; padding:0px 3px;"
-          " font-weight:normal; text-decoration:underline; color:#184587; }"
-          "QToolButton:hover { background:#dce8f8; border-color:#9db9e2; color:#0f2e66; }"
-          "QToolButton:pressed { background:#c7dcf8; border-color:#7aa2d8; color:#0d2340; }"
-          "QToolButton:disabled { color:#4d5f75; }");
+    {
+        const auto pal = themePalette();
+        viewLog->setStyleSheet(isDarkThemeActive()
+            ? QStringLiteral("QToolButton { background:transparent; border:1px solid transparent; padding:0px 3px;"
+                             " font-weight:normal; text-decoration:underline; color:%1; }"
+                             "QToolButton:hover { background:#27344a; border-color:#4b648f; color:#bfdbfe; }"
+                             "QToolButton:pressed { background:#314568; border-color:%1; color:#ffffff; }"
+                             "QToolButton:disabled { color:%2; }").arg(pal.link.name(), pal.textMuted.name())
+            : QStringLiteral("QToolButton { background:transparent; border:1px solid transparent; padding:0px 3px;"
+                             " font-weight:normal; text-decoration:underline; color:%1; }"
+                             "QToolButton:hover { background:#dce8f8; border-color:#9db9e2; color:#0f2e66; }"
+                             "QToolButton:pressed { background:#c7dcf8; border-color:#7aa2d8; color:#0d2340; }"
+                             "QToolButton:disabled { color:%2; }").arg(pal.link.name(), pal.textMuted.name()));
+    }
     connect(viewLog, &QToolButton::clicked, this, [this] { details->setVisible(details->isHidden()); });
     right->addWidget(optHeader);
 
@@ -1049,7 +1100,7 @@ void MainWindow::buildUi() {
 
     auto* vSep = new QFrame;
     vSep->setFrameShape(QFrame::VLine);
-    vSep->setStyleSheet("color:#c2d0e2;");
+    vSep->setStyleSheet(QStringLiteral("color:%1;").arg(themePalette().border.name()));
     grid->addWidget(vSep, 0, 2, 3, 1);
 
     auto* speedRow = new QHBoxLayout;
@@ -1148,6 +1199,7 @@ void MainWindow::buildUi() {
     }
     statusBar()->hide();
     status->setText(L("app.ready"));
+    if (tray) rebuildTrayMenu();
     updateTabBar();
     refresh(row);
 }
@@ -1239,7 +1291,7 @@ void MainWindow::promptForUpdate(const ReleaseInfo& info) {
               "Stoppen Sie Wiedergabe oder Aufnahme vor dem Update."));
         return;
     }
-    if (!canReplace()) return;
+    if (!confirmCloseAllTabs()) return;
 
     auto* progress = new QProgressDialog(
         T("Preparing update...", "Подготовка обновления…", "Update wird vorbereitet..."),
@@ -1276,6 +1328,7 @@ void MainWindow::promptForUpdate(const ReleaseInfo& info) {
     connect(&updater, &UpdateManager::installReadyToRestart, connCtx, [this, progress](const QString& exePath) {
         progress->close();
         progress->deleteLater();
+        if (!confirmCloseAllTabs()) return;
         QStringList args;
         if (!filename.isEmpty()) args << filename;
         if (!QProcess::startDetached(exePath, args)) {
@@ -1285,12 +1338,15 @@ void MainWindow::promptForUpdate(const ReleaseInfo& info) {
                   "Update installiert. Bitte starten Sie OpenAMK manuell neu."));
             return;
         }
+        for (auto& t : tabs) t.dirty = false;
         dirty = false;
         QCoreApplication::quit();
     });
     connect(&updater, &UpdateManager::updateScriptLaunched, connCtx, [this, progress] {
         progress->close();
         progress->deleteLater();
+        if (!confirmCloseAllTabs()) return;
+        for (auto& t : tabs) t.dirty = false;
         dirty = false;
         QCoreApplication::quit();
     });

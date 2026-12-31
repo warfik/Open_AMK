@@ -1,18 +1,26 @@
 #include "core/OcrEngine.hpp"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryFile>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 #if defined(Q_OS_WIN)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <asyncinfo.h>
 #include <roapi.h>
 #include <winstring.h>
 #include <wrl/client.h>
@@ -23,11 +31,6 @@
 #include <windows.graphics.imaging.h>
 #include <windows.media.ocr.h>
 #include <MemoryBuffer.h>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <mutex>
-#include <thread>
 #endif
 
 namespace openamk {
@@ -76,10 +79,11 @@ public:
         return S_OK;
     }
 
-    bool wait(std::chrono::milliseconds timeout) {
+    bool waitSlice(std::chrono::milliseconds timeout, AsyncStatus& outStatus) {
         std::unique_lock<std::mutex> lock(m_mutex);
         const bool finished = m_cv.wait_for(lock, timeout, [this] { return m_done; });
-        return finished && m_status == AsyncStatus::Completed;
+        outStatus = m_status;
+        return finished;
     }
 
 private:
@@ -108,30 +112,72 @@ QString hstringToQString(HSTRING hs) {
     return QString::fromWCharArray(buf, static_cast<qsizetype>(len));
 }
 
-OcrResult recognizeImageWinMta(const QImage& input, const QString& language) {
+struct WinOcrState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    std::atomic<bool> cancelRequested{false};
+    OcrResult result;
+    QImage image;
+    QString language;
+};
+
+OcrResult recognizeImageWinMta(const QImage& input, const QString& language, const std::atomic<bool>& cancelRequested) {
     OcrResult res;
+    if (cancelRequested.load()) {
+        res.error = QStringLiteral("OCR cancelled");
+        return res;
+    }
     RoInitGuard ro(RO_INIT_MULTITHREADED);
     if (!ro.initialized) {
         res.error = QStringLiteral("Failed to initialize Windows Runtime (WinRT) for OCR");
         return res;
     }
 
-    int scale = 1;
+    ComPtr<WinOcr::IOcrEngineStatics> ocrStatics;
+    HRESULT hr = RoGetActivationFactory(
+        HStringReference(RuntimeClass_Windows_Media_Ocr_OcrEngine).Get(),
+        IID_PPV_ARGS(&ocrStatics));
+    if (FAILED(hr) || !ocrStatics) {
+        res.error = QStringLiteral("Windows.Media.Ocr.OcrEngine unavailable");
+        return res;
+    }
+
+    UINT32 maxDimRaw = 0;
+    const int maxDim = (SUCCEEDED(ocrStatics->get_MaxImageDimension(&maxDimRaw)) && maxDimRaw > 0)
+        ? static_cast<int>(maxDimRaw)
+        : 2600;
+
     QImage src = input;
-    if (src.width() < 32 || src.height() < 32) {
-        scale = 2;
-        src = src.scaled(src.width() * scale, src.height() * scale,
-                         Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    if (src.width() > maxDim || src.height() > maxDim) {
+        const QSize target = OcrEngine::computeOcrScaledSize(src.size(), maxDim);
+        if (!target.isValid() || target.isEmpty()) {
+            res.error = QStringLiteral("Invalid scaled image size for OCR");
+            return res;
+        }
+        src = src.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    } else if (src.width() < 32 || src.height() < 32) {
+        const QSize upscaled = OcrEngine::computeOcrScaledSize(
+            QSize(src.width() * 2, src.height() * 2), maxDim);
+        src = src.scaled(upscaled, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     }
     src = src.convertToFormat(QImage::Format_ARGB32_Premultiplied);
-    if (src.isNull()) {
+    if (src.isNull() || src.width() <= 0 || src.height() <= 0) {
         res.error = QStringLiteral("Invalid image for OCR");
+        return res;
+    }
+
+    const double scaleX = static_cast<double>(src.width()) / static_cast<double>(input.width());
+    const double scaleY = static_cast<double>(src.height()) / static_cast<double>(input.height());
+
+    if (cancelRequested.load()) {
+        res.error = QStringLiteral("OCR cancelled");
         return res;
     }
 
     // Create SoftwareBitmap (Bgra8 matches ARGB32_Premultiplied on little-endian Windows)
     ComPtr<WinImg::ISoftwareBitmapFactory> bmpFactory;
-    HRESULT hr = RoGetActivationFactory(
+    hr = RoGetActivationFactory(
         HStringReference(RuntimeClass_Windows_Graphics_Imaging_SoftwareBitmap).Get(),
         IID_PPV_ARGS(&bmpFactory));
     if (FAILED(hr) || !bmpFactory) {
@@ -190,12 +236,8 @@ OcrResult recognizeImageWinMta(const QImage& input, const QString& language) {
         }
     }
 
-    ComPtr<WinOcr::IOcrEngineStatics> ocrStatics;
-    hr = RoGetActivationFactory(
-        HStringReference(RuntimeClass_Windows_Media_Ocr_OcrEngine).Get(),
-        IID_PPV_ARGS(&ocrStatics));
-    if (FAILED(hr) || !ocrStatics) {
-        res.error = QStringLiteral("Windows.Media.Ocr.OcrEngine unavailable");
+    if (cancelRequested.load()) {
+        res.error = QStringLiteral("OCR cancelled");
         return res;
     }
 
@@ -235,8 +277,30 @@ OcrResult recognizeImageWinMta(const QImage& input, const QString& language) {
         res.error = QStringLiteral("Failed to attach OCR completion handler");
         return res;
     }
-    if (!handler->wait(std::chrono::seconds(15))) {
-        res.error = QStringLiteral("OCR recognition timed out or failed");
+
+    const auto startTime = std::chrono::steady_clock::now();
+    AsyncStatus status = AsyncStatus::Started;
+    bool finished = false;
+    while (!finished) {
+        finished = handler->waitSlice(std::chrono::milliseconds(20), status);
+        if (finished) break;
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - startTime).count();
+        if (cancelRequested.load() || elapsedMs >= 15000) {
+            ComPtr<::IAsyncInfo> asyncInfo;
+            if (SUCCEEDED(asyncOp.As(&asyncInfo)) && asyncInfo) {
+                asyncInfo->Cancel();
+            }
+            res.error = cancelRequested.load()
+                ? QStringLiteral("OCR cancelled")
+                : QStringLiteral("OCR recognition timed out");
+            return res;
+        }
+    }
+    if (status != AsyncStatus::Completed) {
+        res.error = (status == AsyncStatus::Canceled)
+            ? QStringLiteral("OCR cancelled")
+            : QStringLiteral("OCR recognition failed");
         return res;
     }
 
@@ -285,11 +349,15 @@ OcrResult recognizeImageWinMta(const QImage& input, const QString& language) {
                     if (!txt.isEmpty()) {
                         OcrWord ow;
                         ow.text = txt;
-                        ow.bounds = QRect(
-                            int(std::lround(r.X / scale)),
-                            int(std::lround(r.Y / scale)),
-                            std::max(1, int(std::lround(r.Width / scale))),
-                            std::max(1, int(std::lround(r.Height / scale))));
+                        const int bx = std::clamp(static_cast<int>(std::lround(r.X / scaleX)),
+                                                  0, std::max(0, input.width() - 1));
+                        const int by = std::clamp(static_cast<int>(std::lround(r.Y / scaleY)),
+                                                  0, std::max(0, input.height() - 1));
+                        const int bw = std::max(1, static_cast<int>(std::lround(r.Width / scaleX)));
+                        const int bh = std::max(1, static_cast<int>(std::lround(r.Height / scaleY)));
+                        ow.bounds = QRect(bx, by,
+                                          std::min(bw, std::max(1, input.width() - bx)),
+                                          std::min(bh, std::max(1, input.height() - by)));
                         res.words.append(std::move(ow));
                     }
                 } else if (hWord) {
@@ -306,21 +374,122 @@ OcrResult recognizeImageWinMta(const QImage& input, const QString& language) {
 } // namespace
 #endif // Q_OS_WIN
 
-OcrResult OcrEngine::recognizeImage(const QImage& image, const QString& language) {
+QSize OcrEngine::computeOcrScaledSize(QSize original, int maxDimension) {
+    if (!original.isValid() || original.width() <= 0 || original.height() <= 0) {
+        return {};
+    }
+    if (maxDimension <= 0 || (original.width() <= maxDimension && original.height() <= maxDimension)) {
+        return original;
+    }
+    if (original.width() >= original.height()) {
+        const double scale = static_cast<double>(maxDimension) / static_cast<double>(original.width());
+        const int h = std::clamp(static_cast<int>(std::lround(original.height() * scale)), 1, maxDimension);
+        return QSize(maxDimension, h);
+    }
+    const double scale = static_cast<double>(maxDimension) / static_cast<double>(original.height());
+    const int w = std::clamp(static_cast<int>(std::lround(original.width() * scale)), 1, maxDimension);
+    return QSize(w, maxDimension);
+}
+
+OcrResult OcrEngine::recognizeImage(const QImage& image,
+                                    const QString& language,
+                                    const std::function<bool()>& pumpEvents) {
     OcrResult res;
     if (image.isNull() || image.width() <= 0 || image.height() <= 0) {
         res.error = QStringLiteral("Empty image passed to OCR");
         return res;
     }
+    if (pumpEvents && !pumpEvents()) {
+        res.error = QStringLiteral("OCR cancelled");
+        return res;
+    }
 
 #if defined(Q_OS_WIN)
-    std::thread worker([&] {
-        res = recognizeImageWinMta(image, language);
+    auto state = std::make_shared<WinOcrState>();
+    state->image = image;
+    state->language = language;
+    std::thread worker([state] {
+        OcrResult r = recognizeImageWinMta(state->image, state->language, state->cancelRequested);
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->result = std::move(r);
+            state->done = true;
+        }
+        state->cv.notify_all();
     });
-    worker.join();
-    return res;
+
+    QElapsedTimer timer;
+    timer.start();
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            if (state->cv.wait_for(lock, std::chrono::milliseconds(15), [&] { return state->done; })) {
+                res = std::move(state->result);
+                lock.unlock();
+                if (worker.joinable()) worker.join();
+                return res;
+            }
+        }
+        if (timer.elapsed() >= 16000) {
+            state->cancelRequested.store(true);
+            if (worker.joinable()) worker.detach();
+            res.error = QStringLiteral("OCR recognition timed out");
+            return res;
+        }
+        if (pumpEvents && !pumpEvents()) {
+            state->cancelRequested.store(true);
+            if (worker.joinable()) worker.detach();
+            res.error = QStringLiteral("OCR cancelled");
+            return res;
+        }
+    }
 #elif defined(Q_OS_MACOS)
-    return detail::recognizeImageMac(image, language);
+    if (!pumpEvents) {
+        return detail::recognizeImageMac(image, language);
+    }
+    struct MacOcrState {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+        OcrResult result;
+        QImage image;
+        QString language;
+    };
+    auto state = std::make_shared<MacOcrState>();
+    state->image = image;
+    state->language = language;
+    std::thread worker([state] {
+        OcrResult r = detail::recognizeImageMac(state->image, state->language);
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->result = std::move(r);
+            state->done = true;
+        }
+        state->cv.notify_all();
+    });
+    QElapsedTimer timer;
+    timer.start();
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            if (state->cv.wait_for(lock, std::chrono::milliseconds(15), [&] { return state->done; })) {
+                res = std::move(state->result);
+                lock.unlock();
+                if (worker.joinable()) worker.join();
+                return res;
+            }
+        }
+        if (timer.elapsed() >= 16000) {
+            if (worker.joinable()) worker.detach();
+            res.error = QStringLiteral("OCR recognition timed out");
+            return res;
+        }
+        if (!pumpEvents()) {
+            if (worker.joinable()) worker.detach();
+            res.error = QStringLiteral("OCR cancelled");
+            return res;
+        }
+    }
 #else
     const QString tesseract = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
     if (tesseract.isEmpty()) {
@@ -344,11 +513,42 @@ OcrResult OcrEngine::recognizeImage(const QImage& image, const QString& language
     }
     QProcess proc;
     proc.start(tesseract, args);
-    if (!proc.waitForStarted(3000) || !proc.waitForFinished(15000)) {
-        proc.kill();
-        proc.waitForFinished(1000);
-        res.error = QStringLiteral("Tesseract OCR timed out or failed to start");
+    QElapsedTimer timer;
+    timer.start();
+    while (proc.state() == QProcess::Starting) {
+        if (proc.waitForStarted(15)) break;
+        if (proc.state() != QProcess::Starting) break;
+        if (timer.elapsed() >= 3000) {
+            proc.kill();
+            proc.waitForFinished(500);
+            res.error = QStringLiteral("Tesseract OCR timed out while starting");
+            return res;
+        }
+        if (pumpEvents && !pumpEvents()) {
+            proc.kill();
+            proc.waitForFinished(500);
+            res.error = QStringLiteral("OCR cancelled");
+            return res;
+        }
+    }
+    if (proc.state() == QProcess::NotRunning && proc.error() == QProcess::FailedToStart) {
+        res.error = QStringLiteral("Tesseract OCR failed to start");
         return res;
+    }
+    while (proc.state() != QProcess::NotRunning) {
+        if (proc.waitForFinished(15)) break;
+        if (timer.elapsed() >= 15000) {
+            proc.kill();
+            proc.waitForFinished(500);
+            res.error = QStringLiteral("Tesseract OCR timed out");
+            return res;
+        }
+        if (pumpEvents && !pumpEvents()) {
+            proc.kill();
+            proc.waitForFinished(500);
+            res.error = QStringLiteral("OCR cancelled");
+            return res;
+        }
     }
     if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
         res.error = QString::fromUtf8(proc.readAllStandardError()).trimmed();

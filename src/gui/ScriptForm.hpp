@@ -2,6 +2,7 @@
 #include <QCloseEvent>
 #include <QColor>
 #include "core/Types.hpp"
+#include "gui/Icons.hpp"
 #include <QDialog>
 #include <QInputDialog>
 #include <QMessageBox>
@@ -101,7 +102,9 @@ inline std::optional<QVariantMap> showScriptForm(QWidget* parent,const QVariantM
         const QString prompt=spec.value("prompt").toString();
         bool aborted=false;
         if(dialogKind=="confirm"){
-            QMessageBox box(QMessageBox::Question,title,prompt,QMessageBox::Yes|QMessageBox::No,parent);
+            QMessageBox box(QMessageBox::Question,title,{},QMessageBox::Yes|QMessageBox::No,parent);
+            box.setTextFormat(Qt::PlainText);
+            box.setText(prompt);
             box.setDefaultButton(QMessageBox::Yes);
             attachAbort(box, aborted);
             const int ans=box.exec();
@@ -191,14 +194,16 @@ inline std::optional<QVariantMap> showScriptForm(QWidget* parent,const QVariantM
             widget->setEnabled(c.value("enabled",true).toBool());
             widget->setVisible(c.value("visible",true).toBool());
             if(c.contains("foreground") || c.contains("background")){
+                const auto pal = themePalette();
                 QColor fg(c.value("foreground").toString());
                 QColor bg(c.value("background").toString());
-                if(!bg.isValid()) bg = qobject_cast<QPushButton*>(widget) ? QColor("#f5f8fd") : QColor("#ffffff");
+                if(!bg.isValid()) bg = qobject_cast<QPushButton*>(widget) ? pal.surfaceAlt : pal.surface;
                 if(!fg.isValid()){
                     const double lum = 0.2126 * bg.redF() + 0.7152 * bg.greenF() + 0.0722 * bg.blueF();
                     fg = lum > 0.5 ? QColor("#17283d") : QColor("#ffffff");
                 }
-                widget->setStyleSheet(QString("QWidget{color:%1;background:%2;}QWidget:disabled{color:#4d5f75;background:#e8eef6;}").arg(fg.name(), bg.name()));
+                widget->setStyleSheet(QString("QWidget{color:%1;background:%2;}QWidget:disabled{color:%3;background:%4;}")
+                    .arg(fg.name(), bg.name(), pal.textMuted.name(), pal.disabledBg.name()));
             }
             size=size.expandedTo(QSize(widget->x()+widget->width(),widget->y()+widget->height()));
         }

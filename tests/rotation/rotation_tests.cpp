@@ -158,6 +158,35 @@ void tests() {
                 " cy=" + std::to_string(hit.center.y()));
         }
     }
+
+    // Wave 2 (M-18): Anti-aliased rotated template match + legacyPixelMatch rotated match
+    {
+        QImage aaCanvas = scene(130, 130);
+        {
+            QPainter ap(&aaCanvas);
+            ap.setRenderHint(QPainter::Antialiasing, true);
+            ap.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            ap.translate(64.4, 62.6);
+            ap.rotate(53);
+            ap.drawImage(-15, -15, needle);
+        }
+        TemplateSearchParams aaOpts;
+        aaOpts.rotation360 = true;
+        aaOpts.minSimilarity = 0.88;
+        const auto aaHit = VisionEngine::findTemplate(aaCanvas, needle, aaOpts);
+        int aaDiff = std::abs(aaHit.angle - 53);
+        aaDiff = std::min(aaDiff, 360 - aaDiff);
+        CHECK(aaHit.found && aaDiff <= 3 && (aaHit.center - QPoint(64, 63)).manhattanLength() <= 2);
+
+        TemplateSearchParams legOpts;
+        legOpts.rotation360 = true;
+        legOpts.legacyPixelMatch = true;
+        legOpts.minSimilarity = 0.85;
+        const auto legHit = VisionEngine::findTemplate(aaCanvas, needle, legOpts);
+        int legDiff = std::abs(legHit.angle - 53);
+        legDiff = std::min(legDiff, 360 - legDiff);
+        CHECK(legHit.found && legDiff <= 3 && (legHit.center - QPoint(64, 63)).manhattanLength() <= 2);
+    }
 }
 
 void checkRectangles() {

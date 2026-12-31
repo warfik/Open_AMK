@@ -74,24 +74,9 @@ TargetResult locateTarget(const QImage& frame, const QRect& capture,
     TargetResult result;
     if (frame.isNull() || capture.isEmpty() || image.isNull() ||
         !query.acceptsMarker(marker)) return {};
-    if (!query.variants.isEmpty()) {
-        auto one=query;
-        one.variants.clear();
-        auto hit=locateTarget(frame,capture,image,marker,one,last,previousFrame,keepGoing);
-        for (const auto& item:query.variants) {
-            if (hit.match.found || (keepGoing && !keepGoing())) break;
-            if (item.first.isNull()) continue;
-            one.primary.minSimilarity=item.second;
-            const auto next=locateTarget(frame,capture,item.first,marker,one,last,previousFrame,keepGoing);
-            if (next.match.found || next.count > hit.count ||
-                (next.count == hit.count && next.primaryCount > hit.primaryCount)) {
-                hit = next;
-            }
-        }
-        return hit;
-    }
     const auto cancelled = [&]{ return keepGoing && !keepGoing(); };
-    const auto sx = double(frame.width())/capture.width(), sy = double(frame.height())/capture.height();
+    const auto sx = std::max(1e-6, double(frame.width()) / capture.width());
+    const auto sy = std::max(1e-6, double(frame.height()) / capture.height());
     auto screenPoint = [&](QPoint p) {
         return capture.topLeft() + QPoint(qRound(p.x()/sx),qRound(p.y()/sy));
     };
@@ -101,10 +86,26 @@ TargetResult locateTarget(const QImage& frame, const QRect& capture,
         m.center = screenPoint(m.center);
         return m;
     };
+
+    struct TemplateSpec {
+        QImage img;
+        double minSim;
+    };
+    QVector<TemplateSpec> specs;
+    specs.reserve(1 + query.variants.size());
+    specs.append({image, query.primary.minSimilarity});
+    int minTemplateHeight = image.height();
+    for (const auto& item : query.variants) {
+        if (!item.first.isNull()) {
+            specs.append({item.first, item.second});
+            minTemplateHeight = std::min(minTemplateHeight, item.first.height());
+        }
+    }
+
     auto p = query.primary;
     p.roi = {}; // capture is already intersected with the user-defined ROI
     const bool requireMotion = !last && query.onlyMoving;
-    if (p.legacyPixelMatch && !last && query.index == 1 && !query.countAll &&
+    if (specs.size() == 1 && p.legacyPixelMatch && !last && query.index == 1 && !query.countAll &&
         query.neighbor == N::None && !requireMotion) {
         const auto best = VisionEngine::findTemplate(frame, image, p, keepGoing);
         if (cancelled()) return {};
@@ -115,15 +116,65 @@ TargetResult locateTarget(const QImage& frame, const QRect& capture,
         }
         return result;
     }
+
+    const int rowHeight = std::max(1, minTemplateHeight / 2);
+    auto collectCandidates = [&](const QImage& targetFrame) -> QVector<TemplateMatch> {
+        if (specs.size() == 1) {
+            return VisionEngine::findAllTemplates(targetFrame, specs.first().img, p, 256, keepGoing);
+        }
+        QVector<TemplateMatch> raw;
+        for (const auto& spec : specs) {
+            if (cancelled()) return {};
+            TemplateSearchParams sp = p;
+            sp.minSimilarity = spec.minSim;
+            auto hits = VisionEngine::findAllTemplates(targetFrame, spec.img, sp, 256, keepGoing);
+            if (cancelled()) return {};
+            for (auto& h : hits) raw.append(std::move(h));
+        }
+        if (raw.isEmpty()) return {};
+        const auto position = [](const TemplateMatch& a, const TemplateMatch& b) {
+            if (a.topLeft.y() != b.topLeft.y()) return a.topLeft.y() < b.topLeft.y();
+            return a.topLeft.x() < b.topLeft.x();
+        };
+        std::sort(raw.begin(), raw.end(), [&](const TemplateMatch& a, const TemplateMatch& b) {
+            if (a.similarity != b.similarity) return a.similarity > b.similarity;
+            return position(a, b);
+        });
+        QVector<TemplateMatch> deduped;
+        deduped.reserve(std::min<qsizetype>(raw.size(), 256));
+        for (const auto& m : raw) {
+            const bool overlaps = std::any_of(deduped.cbegin(), deduped.cend(), [&](const TemplateMatch& kept) {
+                const QPoint dist = kept.center - m.center;
+                const QSize size = kept.matchSize.expandedTo(m.matchSize);
+                return std::abs(dist.x()) < std::max(1, size.width() / 2) &&
+                       std::abs(dist.y()) < std::max(1, size.height() / 2);
+            });
+            if (overlaps) continue;
+            deduped.append(m);
+            if (deduped.size() >= 256) break;
+        }
+        std::sort(deduped.begin(), deduped.end(), position);
+        for (auto first = deduped.begin(); first != deduped.end();) {
+            auto lastIt = first + 1;
+            while (lastIt != deduped.end() && lastIt->topLeft.y() - first->topLeft.y() < rowHeight) ++lastIt;
+            std::stable_sort(first, lastIt, [](const TemplateMatch& a, const TemplateMatch& b) {
+                return a.topLeft.x() < b.topLeft.x();
+            });
+            first = lastIt;
+        }
+        return deduped;
+    };
+
     // Keep the same spatial ordering for every index, even when the caller
     // does not request the total count.
     QVector<TemplateMatch> before;
     if (requireMotion) {
         if (previousFrame.size() != frame.size()) return {};
-        before = VisionEngine::findAllTemplates(previousFrame,image,p,256,keepGoing);
+        before = collectCandidates(previousFrame);
         if (before.isEmpty() || cancelled()) return {};
     }
-    auto candidates = VisionEngine::findAllTemplates(frame,image,p,256,keepGoing);
+    auto candidates = collectCandidates(frame);
+    if (cancelled()) return {};
     result.primaryCount = int(candidates.size());
     if (last) {
         // Filtering first can transfer the lock (and the pending click) to

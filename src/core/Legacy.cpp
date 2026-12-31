@@ -175,7 +175,9 @@ const QMap<A,QStringList> statementSignatures={
     {A::SetScriptOptions,{"speedPercent","stopOnError","moveCursorTopLeft"}}
 };
 void checkText(const QString& text,const QString& step){
-    require(!text.contains(QChar::Null) && !text.contains('$') && text.count('%')<2 && text.size()<524288,step+" unsupported literal");
+    static const QRegularExpression pctVarRe(QStringLiteral("%[A-Za-z_][A-Za-z0-9_]*%"));
+    require(!text.contains(QChar::Null) && !text.contains(QStringLiteral("${")) &&
+            !pctVarRe.match(text).hasMatch() && text.size()<524288,step+" unsupported literal");
 }
 bool readArguments(const Fields& f,const QMap<A,QStringList>& table,Action& a,const QString& step){
     const auto fn=decode(f.value("NUF"));
@@ -219,8 +221,22 @@ QByteArray writeArguments(const Action& a,const QStringList& keys,const QString&
         const bool numeric=k.startsWith('#');
         if(numeric)k.remove(0,1);
         const bool optionalArg=(k=="argument" && (a.type==A::CallScript || a.type==A::PlayRandomScript));
-        if(!optionalArg)require(a.params.contains(k),step+" missing "+k);
-        auto val=a.params.value(k).toString();
+        const bool optionalPowerImmediate=(k=="immediate" && (a.type==A::ShutdownComputer || a.type==A::RebootComputer || a.type==A::LogoffComputer));
+        const bool optionalDatePart=(a.type==A::DateTime && (k=="year" || k=="month" || k=="day" || k=="hour" || k=="minute" || k=="second"));
+        if(!optionalArg && !optionalPowerImmediate && !optionalDatePart)require(a.params.contains(k),step+" missing "+k);
+        const QVariant rawVar=a.params.value(k);
+        QString val=rawVar.toString();
+        if(numeric){
+            if(rawVar.typeId()==QMetaType::Bool){
+                val=rawVar.toBool()?QStringLiteral("1"):QStringLiteral("0");
+            }else if(val.trimmed().compare(QStringLiteral("true"),Qt::CaseInsensitive)==0){
+                val=QStringLiteral("1");
+            }else if(val.trimmed().compare(QStringLiteral("false"),Qt::CaseInsensitive)==0){
+                val=QStringLiteral("0");
+            }else if(val.trimmed().isEmpty() && (optionalPowerImmediate || optionalDatePart)){
+                val=QStringLiteral("0");
+            }
+        }
         QByteArray encoded;
         if(val.startsWith('%') && val.endsWith('%') && val.size()>2)
             encoded=field("EPYT",256)+block("RAV",wide("$"+variableName(val.mid(1,val.size()-2))));

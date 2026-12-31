@@ -73,8 +73,7 @@ ParsedVersion parseVersion(const QString& raw) {
 }
 
 bool isTrustedHttpsUrl(const QString& urlStr) {
-    const QUrl url(urlStr.trimmed());
-    return url.isValid() && url.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0 && !url.host().isEmpty();
+    return isTrustedUpdateUrl(urlStr);
 }
 
 QNetworkRequest makeRequest(const QUrl& url, const QString& accept, const QString& version) {
@@ -89,6 +88,36 @@ QNetworkRequest makeRequest(const QUrl& url, const QString& accept, const QStrin
 }
 
 } // namespace
+
+bool isTrustedUpdateUrl(const QString& urlStr) {
+    const QUrl url(urlStr.trimmed());
+    if (!url.isValid() || url.host().isEmpty()) return false;
+    const QString scheme = url.scheme().toLower();
+    const QString host = url.host().toLower();
+    const auto isGitHubHost = [](const QString& h) {
+        return h == QLatin1String("github.com") ||
+               h == QLatin1String("api.github.com") ||
+               h == QLatin1String("objects.githubusercontent.com") ||
+               h == QLatin1String("release-assets.githubusercontent.com") ||
+               h == QLatin1String("codeload.github.com");
+    };
+    if (scheme == QLatin1String("https") && isGitHubHost(host)) {
+        return true;
+    }
+    const QString overrideRaw = qEnvironmentVariable("OPENAMK_UPDATE_API_URL").trimmed();
+    if (!overrideRaw.isEmpty()) {
+        const QUrl overrideUrl(overrideRaw);
+        if (overrideUrl.isValid() && !overrideUrl.host().isEmpty() &&
+            host == overrideUrl.host().toLower()) {
+            if (scheme == QLatin1String("https")) return true;
+            const bool isLoopback = host == QLatin1String("127.0.0.1") ||
+                                    host == QLatin1String("localhost") ||
+                                    host == QLatin1String("::1");
+            if (scheme == QLatin1String("http") && isLoopback) return true;
+        }
+    }
+    return false;
+}
 
 QString normalizeVersion(const QString& raw) {
     QString s = raw.trimmed();
@@ -309,7 +338,8 @@ bool isSafeZipRelativePath(const QString& rel) {
 }
 
 bool hasForbiddenBatchChars(const QString& s) {
-    return s.contains(QLatin1Char('\r')) || s.contains(QLatin1Char('\n')) || s.contains(QLatin1Char('"'));
+    return s.contains(QLatin1Char('\r')) || s.contains(QLatin1Char('\n')) ||
+           s.contains(QLatin1Char('"')) || s.contains(QLatin1Char('%'));
 }
 
 QString normalizeRobocopyDir(QString path) {
@@ -404,13 +434,23 @@ bool extractZipArchive(const QString& zipPath, const QString& destDir, QString* 
         if (errorOut) *errorOut = QStringLiteral("Update archive is empty");
         return false;
     }
+    constexpr qint64 kMaxFileExtracted = 256LL * 1024 * 1024;
     constexpr qint64 kMaxTotalExtracted = 512LL * 1024 * 1024;
     qint64 totalExtracted = 0;
     for (const auto& entry : entries) {
         const QString rel = entry.filePath;
+        if (entry.isSymLink) {
+            if (errorOut) *errorOut = QStringLiteral("Symlink entry not allowed in update archive: ") + rel;
+            return false;
+        }
         if (rel.isEmpty() || rel.endsWith('/') || rel.endsWith('\\') || entry.isDir) {
-            if (!rel.isEmpty() && isSafeZipRelativePath(rel)) {
-                root.mkpath(rel);
+            if (rel.isEmpty() || !isSafeZipRelativePath(rel)) {
+                if (errorOut) *errorOut = QStringLiteral("Unsafe directory path in update archive: ") + rel;
+                return false;
+            }
+            if (!root.mkpath(rel)) {
+                if (errorOut) *errorOut = QStringLiteral("Cannot create extracted directory: ") + rel;
+                return false;
             }
             continue;
         }
@@ -418,7 +458,7 @@ bool extractZipArchive(const QString& zipPath, const QString& destDir, QString* 
             if (errorOut) *errorOut = QStringLiteral("Unsafe path in update archive: ") + rel;
             return false;
         }
-        if (entry.size < 0 || entry.size > kMaxTotalExtracted - totalExtracted) {
+        if (entry.size < 0 || entry.size > kMaxFileExtracted || entry.size > kMaxTotalExtracted - totalExtracted) {
             if (errorOut) *errorOut = QStringLiteral("Update archive exceeds maximum safe extraction size");
             return false;
         }
@@ -431,6 +471,10 @@ bool extractZipArchive(const QString& zipPath, const QString& destDir, QString* 
         const QByteArray data = zip.fileData(rel);
         if (zip.status() != QZipReader::NoError || data.size() != entry.size) {
             if (errorOut) *errorOut = QStringLiteral("Corrupted or unsupported entry in update archive: ") + rel;
+            return false;
+        }
+        if (data.size() > kMaxFileExtracted || data.size() > kMaxTotalExtracted - totalExtracted) {
+            if (errorOut) *errorOut = QStringLiteral("Update archive exceeds maximum safe extraction size");
             return false;
         }
         QFile out(outPath);
@@ -450,6 +494,25 @@ bool extractZipArchive(const QString& zipPath, const QString& destDir, QString* 
     }
     return true;
 #else
+    QProcess listProc;
+    listProc.start(QStringLiteral("tar"), {QStringLiteral("-tf"), zipPath});
+    if (!listProc.waitForFinished(60000) || listProc.exitStatus() != QProcess::NormalExit || listProc.exitCode() != 0) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to inspect update archive");
+        return false;
+    }
+    const QString listing = QString::fromUtf8(listProc.readAllStandardOutput());
+    const QStringList lines = listing.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    if (lines.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Update archive is empty");
+        return false;
+    }
+    for (QString line : lines) {
+        if (line.endsWith(QLatin1Char('\r'))) line.chop(1);
+        if (!isSafeZipRelativePath(line)) {
+            if (errorOut) *errorOut = QStringLiteral("Unsafe path in update archive: ") + line;
+            return false;
+        }
+    }
     QProcess proc;
     proc.start(QStringLiteral("tar"), {QStringLiteral("-xf"), zipPath, QStringLiteral("-C"), destDir});
     if (!proc.waitForFinished(180000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
@@ -518,18 +581,41 @@ bool stageDirectoryUpdateScript(const QString& extractedDir,
     }
 
     QString quotedArgs;
+    QString runasArgs;
     for (const QString& a : relaunchArgs) {
         if (hasForbiddenBatchChars(a)) {
             if (errorOut) *errorOut = QStringLiteral("Relaunch argument contains unsupported control or quote characters");
             return false;
         }
-        quotedArgs += QStringLiteral(" \"%1\"").arg(escapeBatchValue(a));
+        const QString escaped = escapeBatchValue(a);
+        quotedArgs += QStringLiteral(" \"%1\"").arg(escaped);
+        runasArgs += QStringLiteral(" \\\"%1\\\"").arg(escaped);
     }
 
     const QString nativeSrc = escapeBatchValue(rawSrc);
     const QString nativeDst = escapeBatchValue(rawDst);
     const QString nativeExe = escapeBatchValue(rawExe);
     const QString nativeStage = escapeBatchValue(rawStage);
+
+    QString relaunchBlock;
+    if (relaunchArgs.isEmpty()) {
+        relaunchBlock = QStringLiteral(
+            "net session >nul 2>&1\r\n"
+            "if not errorlevel 1 (\r\n"
+            "    start \"\" explorer.exe \"%EXE%\"\r\n"
+            ") else (\r\n"
+            "    start \"\" \"%EXE%\"\r\n"
+            ")\r\n");
+    } else {
+        relaunchBlock = QStringLiteral(
+            "net session >nul 2>&1\r\n"
+            "if not errorlevel 1 (\r\n"
+            "    runas /trustlevel:0x20000 \"\\\"%EXE%\\\"%1\" >nul 2>&1\r\n"
+            "    if errorlevel 1 start \"\" \"%EXE%\"%2\r\n"
+            ") else (\r\n"
+            "    start \"\" \"%EXE%\"%2\r\n"
+            ")\r\n").arg(runasArgs, quotedArgs);
+    }
 
     const QString script = QStringLiteral(
         "@echo off\r\n"
@@ -547,10 +633,15 @@ bool stageDirectoryUpdateScript(const QString& extractedDir,
         ")\r\n"
         ":copy\r\n"
         "robocopy \"%SRC%\" \"%DST%\" /E /IS /IT /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS >nul\r\n"
-        "start \"\" \"%EXE%\"%6\r\n"
+        "set \"RC=%errorlevel%\"\r\n"
+        "if errorlevel 8 goto :copy_failed\r\n"
+        "%6"
         "start \"\" /b cmd /v:on /c \"ping -n 3 127.0.0.1 >nul & rmdir /s /q ^\"!STAGE!^\"\"\r\n"
-        "exit /b 0\r\n")
-        .arg(QString::number(pid), nativeSrc, nativeDst, nativeExe, nativeStage, quotedArgs);
+        "exit /b 0\r\n"
+        ":copy_failed\r\n"
+        "echo OpenAMK update copy failed (robocopy exit %RC%)>>\"%STAGE%\\update_error.log\"\r\n"
+        "exit /b %RC%\r\n")
+        .arg(QString::number(pid), nativeSrc, nativeDst, nativeExe, nativeStage, relaunchBlock);
 
     QFile sf(scriptPath);
     if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -623,8 +714,10 @@ bool UpdateManager::isBusy() const {
 }
 
 void UpdateManager::cancel() {
+    ++m_requestId;
     m_cancelled = true;
     if (m_activeReply) {
+        m_activeReply->disconnect(this);
         m_activeReply->abort();
         m_activeReply->deleteLater();
         m_activeReply.clear();
@@ -651,14 +744,20 @@ void UpdateManager::cleanupDownload() {
 void UpdateManager::checkForUpdates(const QString& currentVersion, bool manual) {
     if (isBusy()) return;
     m_cancelled = false;
-    const QUrl apiUrl(defaultApiUrl());
-    if (!apiUrl.isValid() || (apiUrl.scheme() != QStringLiteral("https") && apiUrl.scheme() != QStringLiteral("http"))) {
+    const QString rawApiUrl = defaultApiUrl();
+    const QUrl apiUrl(rawApiUrl);
+    if (!isTrustedHttpsUrl(rawApiUrl)) {
         emit checkFailed(T("Invalid update URL.", "Некорректный адрес обновлений.", "Ungültige Update-URL."), manual);
         return;
     }
+    const uint64_t reqId = ++m_requestId;
     QNetworkReply* reply = m_nam->get(makeRequest(apiUrl, QStringLiteral("application/vnd.github+json"), currentVersion));
     m_activeReply = reply;
-    connect(reply, &QNetworkReply::finished, this, [this, reply, currentVersion, manual] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, reqId, currentVersion, manual] {
+        if (reqId != m_requestId) {
+            reply->deleteLater();
+            return;
+        }
         if (m_activeReply == reply) m_activeReply.clear();
         const auto err = reply->error();
         const QString errStr = reply->errorString();
@@ -689,15 +788,20 @@ void UpdateManager::downloadAndInstallPortable(const ReleaseInfo& info, const QS
         emit installFailed(T("Update package URL is unavailable.", "Ссылка на пакет обновления недоступна.", "Download-URL für das Update nicht verfügbar."));
         return;
     }
-    m_cancelled = false;
-    if (info.checksumsUrl.isEmpty()) {
-        startAssetDownload(info, targetPortableExe, {});
+    if (info.checksumsUrl.isEmpty() || !isTrustedHttpsUrl(info.checksumsUrl)) {
+        emit installFailed(T("Checksum entry for the update package was not found.", "Контрольная сумма для пакета обновления не найдена.", "Prüfsumme für das Update-Paket wurde nicht gefunden."));
         return;
     }
+    m_cancelled = false;
+    const uint64_t reqId = ++m_requestId;
     emit statusText(T("Fetching checksums...", "Загрузка контрольных сумм…", "Prüfsummen werden geladen..."));
     QNetworkReply* reply = m_nam->get(makeRequest(QUrl(info.checksumsUrl), QStringLiteral("text/plain"), info.version));
     m_activeReply = reply;
-    connect(reply, &QNetworkReply::finished, this, [this, reply, info, targetPortableExe] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, reqId, info, targetPortableExe] {
+        if (reqId != m_requestId) {
+            reply->deleteLater();
+            return;
+        }
         if (m_activeReply == reply) m_activeReply.clear();
         const auto err = reply->error();
         const QString errStr = reply->errorString();
@@ -718,6 +822,10 @@ void UpdateManager::downloadAndInstallPortable(const ReleaseInfo& info, const QS
 }
 
 void UpdateManager::startAssetDownload(const ReleaseInfo& info, const QString& targetPortableExe, const QString& expectedSha256) {
+    if (expectedSha256.trimmed().isEmpty()) {
+        emit installFailed(T("Checksum entry for the update package was not found.", "Контрольная сумма для пакета обновления не найдена.", "Prüfsumme für das Update-Paket wurde nicht gefunden."));
+        return;
+    }
     cleanupDownload();
     m_downloadPath = targetPortableExe + QStringLiteral(".download");
     m_downloadFile = new QFile(m_downloadPath, this);
@@ -728,29 +836,50 @@ void UpdateManager::startAssetDownload(const ReleaseInfo& info, const QString& t
         return;
     }
     emit statusText(T("Downloading update...", "Загрузка обновления…", "Update wird heruntergeladen..."));
+    const uint64_t reqId = ++m_requestId;
     QNetworkRequest req = makeRequest(QUrl(info.assetUrl), QStringLiteral("application/octet-stream"), info.version);
     req.setTransferTimeout(180000);
     QNetworkReply* reply = m_nam->get(req);
     m_activeReply = reply;
 
-    connect(reply, &QNetworkReply::readyRead, this, [this, reply] {
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply, reqId] {
+        if (reqId != m_requestId) {
+            reply->deleteLater();
+            return;
+        }
         if (!m_downloadFile || !m_downloadFile->isOpen()) return;
         const QByteArray chunk = reply->readAll();
         if (!chunk.isEmpty() && m_downloadFile->write(chunk) != chunk.size()) {
             reply->abort();
         }
     });
-    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 rec, qint64 tot) {
+    connect(reply, &QNetworkReply::downloadProgress, this, [this, reply, reqId](qint64 rec, qint64 tot) {
+        if (reqId != m_requestId) {
+            reply->deleteLater();
+            return;
+        }
         emit downloadProgress(rec, tot);
     });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, targetPortableExe, expectedSha256] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, reqId, targetPortableExe, expectedSha256] {
+        if (reqId != m_requestId) {
+            reply->deleteLater();
+            return;
+        }
         if (m_activeReply == reply) m_activeReply.clear();
         const auto err = reply->error();
         const QString errStr = reply->errorString();
+        bool writeOk = true;
+        QString writeErr;
         if (m_downloadFile && m_downloadFile->isOpen()) {
             const QByteArray tail = reply->readAll();
-            if (!tail.isEmpty()) m_downloadFile->write(tail);
-            m_downloadFile->flush();
+            if (!tail.isEmpty() && m_downloadFile->write(tail) != tail.size()) {
+                writeOk = false;
+                writeErr = m_downloadFile->errorString();
+            }
+            if (writeOk && !m_downloadFile->flush()) {
+                writeOk = false;
+                writeErr = m_downloadFile->errorString();
+            }
             m_downloadFile->close();
         }
         reply->deleteLater();
@@ -763,6 +892,11 @@ void UpdateManager::startAssetDownload(const ReleaseInfo& info, const QString& t
             emit installFailed(T("Download failed: ", "Ошибка загрузки: ", "Download fehlgeschlagen: ") + errStr);
             return;
         }
+        if (!writeOk) {
+            cleanupDownload();
+            emit installFailed(T("Cannot write update file: ", "Не удалось создать файл обновления: ", "Update-Datei kann nicht geschrieben werden: ") + writeErr);
+            return;
+        }
 
         const QString stagedPath = m_downloadPath;
         if (m_downloadFile) {
@@ -771,7 +905,7 @@ void UpdateManager::startAssetDownload(const ReleaseInfo& info, const QString& t
         }
 
         emit statusText(T("Verifying update...", "Проверка целостности…", "Update wird überprüft..."));
-        if (!expectedSha256.isEmpty()) {
+        {
             QString hashErr;
             const QString actual = computeFileSha256(stagedPath, &hashErr);
             if (actual.isEmpty() || actual.compare(expectedSha256, Qt::CaseInsensitive) != 0) {
@@ -805,15 +939,20 @@ void UpdateManager::downloadAndInstallDirectory(const ReleaseInfo& info,
         emit installFailed(T("Update package URL is unavailable.", "Ссылка на пакет обновления недоступна.", "Download-URL für das Update nicht verfügbar."));
         return;
     }
-    m_cancelled = false;
-    if (info.checksumsUrl.isEmpty()) {
-        startDirectoryDownload(info, currentExePath, relaunchArgs, {});
+    if (info.checksumsUrl.isEmpty() || !isTrustedHttpsUrl(info.checksumsUrl)) {
+        emit installFailed(T("Checksum entry for the update package was not found.", "Контрольная сумма для пакета обновления не найдена.", "Prüfsumme für das Update-Paket wurde nicht gefunden."));
         return;
     }
+    m_cancelled = false;
+    const uint64_t reqId = ++m_requestId;
     emit statusText(T("Fetching checksums...", "Загрузка контрольных сумм…", "Prüfsummen werden geladen..."));
     QNetworkReply* reply = m_nam->get(makeRequest(QUrl(info.checksumsUrl), QStringLiteral("text/plain"), info.version));
     m_activeReply = reply;
-    connect(reply, &QNetworkReply::finished, this, [this, reply, info, currentExePath, relaunchArgs] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, reqId, info, currentExePath, relaunchArgs] {
+        if (reqId != m_requestId) {
+            reply->deleteLater();
+            return;
+        }
         if (m_activeReply == reply) m_activeReply.clear();
         const auto err = reply->error();
         const QString errStr = reply->errorString();
@@ -837,6 +976,10 @@ void UpdateManager::startDirectoryDownload(const ReleaseInfo& info,
                                            const QString& currentExePath,
                                            const QStringList& relaunchArgs,
                                            const QString& expectedSha256) {
+    if (expectedSha256.trimmed().isEmpty()) {
+        emit installFailed(T("Checksum entry for the update package was not found.", "Контрольная сумма для пакета обновления не найдена.", "Prüfsumme für das Update-Paket wurde nicht gefunden."));
+        return;
+    }
     cleanupDownload();
     const QString tempRoot = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
     m_stagingDir = QDir(tempRoot).filePath(QStringLiteral("openamk-update-%1").arg(QCoreApplication::applicationPid()));
@@ -857,29 +1000,50 @@ void UpdateManager::startDirectoryDownload(const ReleaseInfo& info,
     }
 
     emit statusText(T("Downloading update...", "Загрузка обновления…", "Update wird heruntergeladen..."));
+    const uint64_t reqId = ++m_requestId;
     QNetworkRequest req = makeRequest(QUrl(info.zipAssetUrl), QStringLiteral("application/octet-stream"), info.version);
     req.setTransferTimeout(180000);
     QNetworkReply* reply = m_nam->get(req);
     m_activeReply = reply;
 
-    connect(reply, &QNetworkReply::readyRead, this, [this, reply] {
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply, reqId] {
+        if (reqId != m_requestId) {
+            reply->deleteLater();
+            return;
+        }
         if (!m_downloadFile || !m_downloadFile->isOpen()) return;
         const QByteArray chunk = reply->readAll();
         if (!chunk.isEmpty() && m_downloadFile->write(chunk) != chunk.size()) {
             reply->abort();
         }
     });
-    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 rec, qint64 tot) {
+    connect(reply, &QNetworkReply::downloadProgress, this, [this, reply, reqId](qint64 rec, qint64 tot) {
+        if (reqId != m_requestId) {
+            reply->deleteLater();
+            return;
+        }
         emit downloadProgress(rec, tot);
     });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, currentExePath, relaunchArgs, expectedSha256] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, reqId, currentExePath, relaunchArgs, expectedSha256] {
+        if (reqId != m_requestId) {
+            reply->deleteLater();
+            return;
+        }
         if (m_activeReply == reply) m_activeReply.clear();
         const auto err = reply->error();
         const QString errStr = reply->errorString();
+        bool writeOk = true;
+        QString writeErr;
         if (m_downloadFile && m_downloadFile->isOpen()) {
             const QByteArray tail = reply->readAll();
-            if (!tail.isEmpty()) m_downloadFile->write(tail);
-            m_downloadFile->flush();
+            if (!tail.isEmpty() && m_downloadFile->write(tail) != tail.size()) {
+                writeOk = false;
+                writeErr = m_downloadFile->errorString();
+            }
+            if (writeOk && !m_downloadFile->flush()) {
+                writeOk = false;
+                writeErr = m_downloadFile->errorString();
+            }
             m_downloadFile->close();
         }
         reply->deleteLater();
@@ -892,6 +1056,11 @@ void UpdateManager::startDirectoryDownload(const ReleaseInfo& info,
             emit installFailed(T("Download failed: ", "Ошибка загрузки: ", "Download fehlgeschlagen: ") + errStr);
             return;
         }
+        if (!writeOk) {
+            cleanupDownload();
+            emit installFailed(T("Cannot write update file: ", "Не удалось создать файл обновления: ", "Update-Datei kann nicht geschrieben werden: ") + writeErr);
+            return;
+        }
 
         const QString zipPath = m_downloadPath;
         if (m_downloadFile) {
@@ -900,7 +1069,7 @@ void UpdateManager::startDirectoryDownload(const ReleaseInfo& info,
         }
 
         emit statusText(T("Verifying update...", "Проверка целостности…", "Update wird überprüft..."));
-        if (!expectedSha256.isEmpty()) {
+        {
             QString hashErr;
             const QString actual = computeFileSha256(zipPath, &hashErr);
             if (actual.isEmpty() || actual.compare(expectedSha256, Qt::CaseInsensitive) != 0) {

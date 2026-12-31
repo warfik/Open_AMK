@@ -222,6 +222,42 @@ void matching() {
     opts2.repeatSeconds=1;
     REQUIRE(eng2.executeSync(relScript,opts2).success);
     REQUIRE(eng2.state()==EngineState::Completed && inp2->cursorPos().x()<700);
+
+    // Wave 2 (M-17): Multi-variant merging + NMS deduplication + matchIndex / closest tracking
+    {
+        const auto var1 = tile(9, Qt::green);
+        const auto var2 = tile(9, Qt::cyan);
+        QImage mvCanvas(220, 90, QImage::Format_ARGB32);
+        mvCanvas.fill(Qt::black);
+        {
+            QPainter mp(&mvCanvas);
+            mp.drawImage(20, 25, target); // primary at center (24, 29)
+            mp.drawImage(100, 25, var1);  // variant 1 at center (104, 29)
+            mp.drawImage(170, 25, var2);  // variant 2 at center (174, 29)
+        }
+        TargetQuery mq;
+        mq.primary.minSimilarity = 0.99;
+        mq.variants = {{var1, 0.99}, {var2, 0.99}, {target, 0.99}}; // duplicate primary tests NMS dedup
+        mq.countAll = true;
+        mq.index = 1;
+        const auto m1 = locateTarget(mvCanvas, mvCanvas.rect(), target, {}, mq);
+        REQUIRE(m1.match.found && m1.count == 3 && m1.primaryCount == 3);
+        REQUIRE(m1.match.center == QPoint(24, 29));
+
+        mq.index = 2;
+        const auto m2 = locateTarget(mvCanvas, mvCanvas.rect(), target, {}, mq);
+        REQUIRE(m2.match.found && m2.count == 3 && m2.match.center == QPoint(104, 29));
+
+        mq.index = 3;
+        const auto m3 = locateTarget(mvCanvas, mvCanvas.rect(), target, {}, mq);
+        REQUIRE(m3.match.found && m3.count == 3 && m3.match.center == QPoint(174, 29));
+
+        // Tracking lock selects closest candidate across primary + variants
+        mq.index = 1;
+        mq.maxJump = 16;
+        const auto tracked = locateTarget(mvCanvas, mvCanvas.rect(), target, {}, mq, QPoint(171, 30));
+        REQUIRE(tracked.match.found && tracked.match.center == QPoint(174, 29));
+    }
 }
 
 void rotatingPair() {

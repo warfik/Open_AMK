@@ -4,6 +4,7 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QTemporaryDir>
 #include <QHostAddress>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -13,6 +14,7 @@
 #ifdef Q_OS_WIN
 #include <windows.h>
 #undef CreateDialog
+#undef LoadImage
 #endif
 using namespace openamk;
 using A=ActionType;
@@ -360,6 +362,143 @@ int main(int argc,char** argv){
         CHECK(elapsed.elapsed()>=900 && elapsed.elapsed()<4000);
         CHECK(r.success);
         CHECK(!r.finalVariables.contains("body"));
+    }
+
+    // Wave 3 (H16 / M-21): Namespace-prefixed XLSX Workbook::read skipping empty styled cells,
+    // DateTime blank hour/minute/second, and LoadImage dry-run isolation
+    {
+        // DateTime with blank hour/minute/second -> 00:00:00
+        Script dtScript;
+        Action dtAct;
+        dtAct.type = A::DateTime;
+        dtAct.params = {{"year","2025"},{"month","3"},{"day","14"},{"hour",""},{"minute",""},{"second",""},{"var","ts"}};
+        Action dtHr;
+        dtHr.type = A::DateTimeGetHour;
+        dtHr.params = {{"value","%ts%"},{"var","h"}};
+        dtScript.actions = {dtAct, dtHr};
+        ScriptEngine dtEng(createDryRunPlatform());
+        const auto dtRes = dtEng.executeSync(dtScript);
+        CHECK(dtRes.success && dtRes.finalVariables.value("h") == "0");
+
+        // LoadImage dry-run isolation
+        Script imgScript;
+        Action ld; ld.type = A::LoadImage; ld.params = {{"name","x"},{"path","nonexistent_disk_file.png"}};
+        imgScript.actions = {ld};
+        CHECK(!dtEng.executeSync(imgScript).success);
+
+#ifdef OPENAMK_ZIP
+        // Build a stored ZIP in memory with x:-prefixed OOXML parts and trailing styled empty cell
+        auto buildStoredZip = [](const QList<QPair<QByteArray, QByteArray>>& files) -> QByteArray {
+            auto put16 = [](QByteArray& b, quint16 v) {
+                b.append(char(v & 0xFF)); b.append(char((v >> 8) & 0xFF));
+            };
+            auto put32 = [](QByteArray& b, quint32 v) {
+                b.append(char(v & 0xFF)); b.append(char((v >> 8) & 0xFF));
+                b.append(char((v >> 16) & 0xFF)); b.append(char((v >> 24) & 0xFF));
+            };
+            auto crc32 = [](const QByteArray& data) -> quint32 {
+                quint32 c = 0xFFFFFFFFu;
+                for (unsigned char ch : data) {
+                    c ^= ch;
+                    for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                }
+                return c ^ 0xFFFFFFFFu;
+            };
+            QByteArray zip, cd;
+            for (const auto& [name, data] : files) {
+                const quint32 off = quint32(zip.size());
+                const quint32 crc = crc32(data);
+                put32(zip, 0x04034b50u); put16(zip, 20); put16(zip, 0); put16(zip, 0);
+                put16(zip, 0); put16(zip, 0); put32(zip, crc);
+                put32(zip, quint32(data.size())); put32(zip, quint32(data.size()));
+                put16(zip, quint16(name.size())); put16(zip, 0);
+                zip.append(name); zip.append(data);
+
+                put32(cd, 0x02014b50u); put16(cd, 20); put16(cd, 20); put16(cd, 0); put16(cd, 0);
+                put16(cd, 0); put16(cd, 0); put32(cd, crc);
+                put32(cd, quint32(data.size())); put32(cd, quint32(data.size()));
+                put16(cd, quint16(name.size())); put16(cd, 0); put16(cd, 0); put16(cd, 0); put16(cd, 0);
+                put32(cd, 0); put32(cd, off);
+                cd.append(name);
+            }
+            const quint32 cdOff = quint32(zip.size());
+            zip.append(cd);
+            put32(zip, 0x06054b50u); put16(zip, 0); put16(zip, 0);
+            put16(zip, quint16(files.size())); put16(zip, quint16(files.size()));
+            put32(zip, quint32(cd.size())); put32(zip, cdOff); put16(zip, 0);
+            return zip;
+        };
+        const QByteArray nsXlsx = buildStoredZip({
+            {"xl/_rels/workbook.xml.rels",
+             R"(<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>)"},
+            {"xl/workbook.xml",
+             R"(<?xml version="1.0" encoding="UTF-8"?>
+<x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <x:sheets><x:sheet name="Data" sheetId="1" r:id="rId1"/></x:sheets>
+</x:workbook>)"},
+            {"xl/sharedStrings.xml",
+             R"(<?xml version="1.0" encoding="UTF-8"?>
+<x:sst xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1">
+  <x:si><x:t>HelloNS</x:t></x:si>
+</x:sst>)"},
+            {"xl/worksheets/sheet1.xml",
+             R"(<?xml version="1.0" encoding="UTF-8"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <x:sheetData>
+    <x:row r="1">
+      <x:c r="A1" t="s"><x:v>0</x:v></x:c>
+      <x:c r="B1"><x:v>42</x:v></x:c>
+      <x:c r="C1" s="1"/>
+    </x:row>
+  </x:sheetData>
+</x:worksheet>)"}
+        });
+        Workbook nsBook;
+        QString nsErr;
+        CHECK(nsBook.read(nsXlsx, nsErr));
+        CHECK(nsBook.sheets.contains("Data"));
+        CHECK(nsBook.sheets["Data"].value(qMakePair(1, 1)) == "HelloNS");
+        CHECK(nsBook.sheets["Data"].value(qMakePair(1, 2)) == "42");
+        CHECK(!nsBook.sheets["Data"].contains(qMakePair(1, 3)));
+#endif
+    }
+
+    // Wave 4: Parameterized SQL binds (injection-safe) & resolveScriptPath baseDir resolution
+    {
+        QTemporaryDir w4Tmp;
+        CHECK(w4Tmp.isValid());
+        {
+            QFile rf(w4Tmp.filePath(QStringLiteral("rel_probe.txt")));
+            CHECK(rf.open(QIODevice::WriteOnly));
+            rf.write("hello");
+        }
+        auto w4Plat = createDryRunPlatform();
+        w4Plat.isDryRun = false;
+        ScriptEngine w4Eng(w4Plat);
+        w4Eng.setBaseDirectory(w4Tmp.path());
+        const QString evilPayload = QStringLiteral("'; DROP TABLE items; --");
+        Script sqlBindScript;
+        auto addW4 = [&](A t, QVariantMap p = {}) {
+            Action a; a.type = t; a.params = std::move(p); a.delayMs = 0; sqlBindScript.actions.append(a);
+        };
+        addW4(A::IsFileExist, {{"path", "rel_probe.txt"}, {"var", "relFound"}});
+        addW4(A::Database_ConnectSQLite, {{"path", "rel_test.db"}});
+        addW4(A::Database_Execute, {{"sql", "CREATE TABLE items(id INTEGER, name TEXT)"}});
+        addW4(A::Database_Execute, {{"sql", "INSERT INTO items VALUES(?, ?)"},
+                                    {"binds", QVariantList{1, evilPayload}}});
+        addW4(A::Database_Execute, {{"sql", "SELECT name FROM items WHERE id = ?"},
+                                    {"binds", QStringLiteral("[1]")}});
+        addW4(A::Database_GetField, {{"column", "name"}, {"var", "gotName"}});
+        addW4(A::Database_Close);
+        const auto w4Res = w4Eng.executeSync(sqlBindScript);
+        if (!w4Res.success) std::cerr << w4Res.errorMessage.toStdString() << std::endl;
+        CHECK(w4Res.success);
+        CHECK(w4Res.finalVariables.value("relFound") == "1");
+        CHECK(w4Res.finalVariables.value("gotName") == evilPayload);
+        CHECK(QFile::exists(w4Tmp.filePath(QStringLiteral("rel_test.db"))));
     }
     return 0;
 }

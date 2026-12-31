@@ -26,12 +26,14 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
+#include <QRegion>
 #include <QScreen>
 #include <QScrollArea>
 #include <QShortcut>
 #include <QSpinBox>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <utility>
 
@@ -183,6 +185,43 @@ QSpinBox* spin(int value, int lo, int hi) {
 
 enum class Input { Text, Required, Variable, Integer, Number };
 
+struct HiddenWindowState {
+    QPointer<QWidget> win;
+    qreal opacity = 1.0;
+    QRegion prevMask;
+    bool prevMouseTransparent = false;
+};
+
+struct WindowFadeGuard {
+    QList<HiddenWindowState> states;
+    void restore() {
+        for (const auto& s : states) {
+            if (!s.win) continue;
+            if (s.prevMask.isEmpty()) s.win->clearMask();
+            else s.win->setMask(s.prevMask);
+            s.win->setAttribute(Qt::WA_TransparentForMouseEvents, s.prevMouseTransparent);
+            s.win->setWindowOpacity(s.opacity > 0.05 ? s.opacity : 1.0);
+        }
+        states.clear();
+    }
+    ~WindowFadeGuard() { restore(); }
+};
+
+struct InlineHotkeyGuard {
+    IGlobalHotkeyService* svc = nullptr;
+    int id = 0;
+    bool registered = false;
+    void release() {
+        if (svc) {
+            if (registered) svc->unregisterHotkey(id);
+            svc->setCallback({});
+            svc = nullptr;
+            registered = false;
+        }
+    }
+    ~InlineHotkeyGuard() { release(); }
+};
+
 class ActionEditor final : public QDialog {
     Action draft;
     Script& script;
@@ -203,9 +242,10 @@ class ActionEditor final : public QDialog {
         } else {
             supportsExpressions = true;
             if (mode == Input::Integer || mode == Input::Number) {
-                const QString pattern = mode == Input::Number ? R"([+-]?[0-9]+(?:\.[0-9]+)?)" : R"([+-]?[0-9]{1,9})";
-                line->setValidator(new QRegularExpressionValidator(QRegularExpression(
-                    pattern + R"(|\$\{[A-Za-z0-9_]+\}|%[A-Za-z0-9_]+%)"), line));
+                const QString pattern = mode == Input::Number
+                    ? QStringLiteral(R"(^(?:[+-]?[0-9]+(?:[.,][0-9]+)?|\$\{[^}]+\}|%[A-Za-z0-9_]+%)$)")
+                    : QStringLiteral(R"(^(?:[+-]?[0-9]+|\$\{[^}]+\}|%[A-Za-z0-9_]+%)$)");
+                line->setValidator(new QRegularExpressionValidator(QRegularExpression(pattern), line));
             }
         }
         draft.params[key] = line->text();
@@ -386,6 +426,12 @@ void ActionEditor::recording() {
     propsRow->addLayout(statsCol, 1);
     propsRow->addLayout(btnCol);
     form->addRow(propsBox);
+    if (platform.isWayland) {
+        auto* wlNote = new QLabel(L("msg.wayland_warn"));
+        wlNote->setWordWrap(true);
+        wlNote->setObjectName("caption");
+        form->addRow(wlNote);
+    }
 
     const auto refresh = [this, duration, mouseCount, keyCount, edit] {
         qint64 ms = 0;
@@ -408,34 +454,68 @@ void ActionEditor::recording() {
         auto cfg = AppSettingsStore::load();
         if (!cfg.record.recordMouseClick && !cfg.record.recordMouseMove && !cfg.record.recordKeyboard)
             cfg.record.recordMouseClick = true;
-        QList<QPair<QPointer<QWidget>, qreal>> faded;
+        auto recOpts = cfg.record;
+        if (platform.isWayland) recOpts.recordKeyboard = false;
+
+        WindowFadeGuard fadeGuard;
         for (QWidget* w = this; w; w = w->parentWidget()) {
             QWidget* win = w->window();
-            faded.append({win, win->windowOpacity()});
+            fadeGuard.states.append({win, win->windowOpacity(), win->mask(),
+                                     win->testAttribute(Qt::WA_TransparentForMouseEvents)});
+            win->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+            win->setMask(QRegion(-1, -1, 1, 1));
             win->setWindowOpacity(0.0);
             w = win;
         }
         QDialog stopDlg(nullptr, Qt::Tool | Qt::WindowStaysOnTopHint | Qt::FramelessWindowHint);
-        stopDlg.setStyleSheet(
-            "QDialog{background:#ffffff;color:#17283d;border:1px solid #1f57bc;border-radius:4px;}"
-            "QLabel{background:transparent;color:#a61b1b;font-weight:700;padding:0 4px;}"
-            "QPushButton{background:#f5f8fd;color:#142538;border:1px solid #9eb2cc;border-radius:3px;padding:2px 8px;font-weight:600;}"
-            "QPushButton:hover{background:#fee2e2;border-color:#dc2626;color:#991b1b;}"
-            "QPushButton:pressed{background:#fecaca;border-color:#a61b1b;color:#7f1d1d;}"
-            "QPushButton:disabled{background:#e8eef6;color:#4d5f75;border-color:#b8c7dc;}"
-            "QToolButton{background:transparent;color:#142538;border:1px solid transparent;border-radius:3px;padding:2px 5px;font-weight:600;}"
-            "QToolButton:hover{background:#e5f0ff;border-color:#9eb2cc;color:#0f2847;}"
-            "QToolButton:pressed{background:#cfe2ff;border-color:#1f57bc;color:#0d2340;}"
-            "QToolButton:disabled{background:#e8eef6;color:#4d5f75;}");
+        stopDlg.setAttribute(Qt::WA_ShowWithoutActivating);
+        stopDlg.setObjectName(QStringLiteral("inlineStopPill"));
+        const auto pal = themePalette();
+        stopDlg.setStyleSheet(isDarkThemeActive()
+            ? QStringLiteral(
+                  "QDialog#inlineStopPill{background:%1;color:%2;border:1px solid %3;border-radius:4px;}"
+                  "QLabel{background:transparent;color:%4;font-weight:700;padding:0 4px;}"
+                  "QPushButton{background:%5;color:%2;border:1px solid %6;border-radius:3px;padding:2px 8px;font-weight:600;}"
+                  "QPushButton:hover{background:#5c1d24;border-color:#ef4444;color:#fecaca;}"
+                  "QPushButton:pressed{background:#7f1d1d;border-color:%4;color:#ffffff;}"
+                  "QToolButton{background:%5;color:%2;border:1px solid %6;border-radius:3px;padding:2px 5px;font-weight:600;}"
+                  "QToolButton:hover{background:#313e57;border-color:#60a5fa;color:#ffffff;}")
+                  .arg(pal.pillBg.name(), pal.pillFg.name(), pal.pillBorder.name(),
+                       pal.accentError.name(), pal.surfaceAlt.name(), pal.border.name())
+            : QStringLiteral(
+                  "QDialog#inlineStopPill{background:%1;color:%2;border:1px solid %3;border-radius:4px;}"
+                  "QLabel{background:transparent;color:%4;font-weight:700;padding:0 4px;}"
+                  "QPushButton{background:%5;color:%2;border:1px solid %6;border-radius:3px;padding:2px 8px;font-weight:600;}"
+                  "QPushButton:hover{background:#fee2e2;border-color:#dc2626;color:#991b1b;}"
+                  "QPushButton:pressed{background:#fecaca;border-color:%4;color:#7f1d1d;}"
+                  "QPushButton:disabled{background:%7;color:%8;border-color:%6;}"
+                  "QToolButton{background:transparent;color:%2;border:1px solid transparent;border-radius:3px;padding:2px 5px;font-weight:600;}"
+                  "QToolButton:hover{background:#e5f0ff;border-color:%6;color:#0f2847;}"
+                  "QToolButton:pressed{background:#cfe2ff;border-color:%3;color:#0d2340;}"
+                  "QToolButton:disabled{background:%7;color:%8;}")
+                  .arg(pal.pillBg.name(), pal.pillFg.name(), pal.pillBorder.name(),
+                       pal.accentError.name(), pal.surfaceAlt.name(), pal.border.name(),
+                       pal.disabledBg.name(), pal.textMuted.name()));
         auto* hl = new QHBoxLayout(&stopDlg);
         hl->setContentsMargins(6, 4, 6, 4);
         hl->setSpacing(4);
-        auto* countLbl = new QLabel(QStringLiteral("● REC  0"));
+        int countdownLeft = std::max(0, cfg.record.startDelaySeconds);
+        const QString initialLabel = countdownLeft > 0
+            ? T("Rec in %1 s…", "Запись через %1 с…", "Aufn. in %1 s…").arg(countdownLeft)
+            : QStringLiteral("● REC  0");
+        auto* countLbl = new QLabel(initialLabel);
         auto* stopBtn = push(T("Stop (Esc)", "Стоп (Esc)", "Stopp (Esc)"));
         auto* swapBtn = new QToolButton;
         swapBtn->setText(QStringLiteral("⇄"));
         swapBtn->setToolTip(T("Move to opposite corner", "Переместить в другой угол", "In andere Ecke verschieben"));
         hl->addWidget(countLbl);
+        if (platform.isWayland && cfg.record.recordKeyboard) {
+            auto* wlPill = new QLabel(T("(Wayland: mouse only)", "(Wayland: только мышь)", "(Wayland: nur Maus)"));
+            wlPill->setStyleSheet(
+                QStringLiteral("QLabel{background:transparent;color:%1;font-weight:500;padding:0 3px;}")
+                    .arg(pal.link.name()));
+            hl->addWidget(wlPill);
+        }
         hl->addWidget(stopBtn);
         hl->addWidget(swapBtn);
         bool atLeft = false;
@@ -460,37 +540,86 @@ void ActionEditor::recording() {
         QVector<RecordedEvent> captured;
         QElapsedTimer recClock;
         qint64 prevEventMs = 0;
-        recClock.start();
-        if (!platform.recorder->start(cfg.record, [&](const RecordedEvent& ev) {
-                const bool isMouse = (ev.type == RecordedEventType::MouseMove ||
-                                      ev.type == RecordedEventType::MouseDown ||
-                                      ev.type == RecordedEventType::MouseUp ||
-                                      ev.type == RecordedEventType::MouseWheel);
-                if (isMouse && pillRect.contains(QCursor::pos())) return;
-                if (captured.size() >= 500000) return;
-                RecordedEvent copy = ev;
-                const qint64 now = recClock.elapsed();
-                copy.delayMs = now - prevEventMs;
-                prevEventMs = now;
-                captured.append(std::move(copy));
-            })) {
-            for (const auto& f : faded) if (f.first) f.first->setWindowOpacity(f.second);
+        bool recordingStarted = false;
+        auto beginCapture = [&]() -> bool {
+            if (!recOpts.recordMouseMove && !recOpts.recordMouseClick && !recOpts.recordKeyboard) {
+                recordingStarted = true;
+                recClock.start();
+                countLbl->setText(QStringLiteral("● REC  0"));
+                placePill();
+                return true;
+            }
+            recClock.start();
+            prevEventMs = 0;
+            if (!platform.recorder->start(recOpts, [&](const RecordedEvent& ev) {
+                    const bool isMouse = (ev.type == RecordedEventType::MouseMove ||
+                                          ev.type == RecordedEventType::MouseDown ||
+                                          ev.type == RecordedEventType::MouseUp ||
+                                          ev.type == RecordedEventType::MouseWheel);
+                    if (isMouse && pillRect.contains(QCursor::pos())) return;
+                    if (captured.size() >= 500000) return;
+                    RecordedEvent copy = ev;
+                    const qint64 now = recClock.elapsed();
+                    copy.delayMs = now - prevEventMs;
+                    prevEventMs = now;
+                    captured.append(std::move(copy));
+                })) {
+                return false;
+            }
+            recordingStarted = true;
+            countLbl->setText(QStringLiteral("● REC  0"));
+            placePill();
+            return true;
+        };
+        if (countdownLeft == 0 && !beginCapture()) {
+            fadeGuard.restore();
             return;
         }
+        static constexpr int kInlineEscHotkeyId = 9001;
+        InlineHotkeyGuard hotkeyGuard;
+        if (platform.hotkeys) {
+            hotkeyGuard.svc = platform.hotkeys.get();
+            hotkeyGuard.id = kInlineEscHotkeyId;
+            QPointer<QDialog> dlgPtr(&stopDlg);
+            platform.hotkeys->setCallback([dlgPtr](int id) {
+                if (id == kInlineEscHotkeyId && dlgPtr) dlgPtr->accept();
+            });
+            hotkeyGuard.registered = platform.hotkeys->registerHotkey(kInlineEscHotkeyId, QStringLiteral("Esc"));
+        }
+        QTimer countdownTimer(&stopDlg);
+        if (countdownLeft > 0) {
+            countdownTimer.setInterval(1000);
+            connect(&countdownTimer, &QTimer::timeout, &stopDlg, [&] {
+                --countdownLeft;
+                if (countdownLeft <= 0) {
+                    countdownTimer.stop();
+                    if (!beginCapture()) stopDlg.reject();
+                } else {
+                    countLbl->setText(T("Rec in %1 s…", "Запись через %1 с…", "Aufn. in %1 s…").arg(countdownLeft));
+                    placePill();
+                }
+            });
+            countdownTimer.start();
+        }
         QTimer ticker;
-        ticker.setInterval(80);
+        ticker.setInterval(40);
         connect(&ticker, &QTimer::timeout, &stopDlg, [&] {
+            if (platform.hotkeys) platform.hotkeys->poll();
+            if (!recordingStarted) return;
             const QString txt = QStringLiteral("● REC  %1").arg(captured.size());
             if (countLbl->text() != txt) {
                 countLbl->setText(txt);
                 if (countLbl->sizeHint().width() > countLbl->width()) placePill();
             }
+            if (captured.size() >= 500000) stopDlg.accept();
         });
         ticker.start();
         stopDlg.exec();
+        countdownTimer.stop();
         ticker.stop();
-        platform.recorder->stop();
-        for (const auto& f : faded) if (f.first) f.first->setWindowOpacity(f.second);
+        if (recordingStarted && platform.recorder->isRecording()) platform.recorder->stop();
+        hotkeyGuard.release();
+        fadeGuard.restore();
         activateWindow();
         if (!captured.isEmpty()) {
             draft.recordedEvents = std::move(captured);
@@ -684,7 +813,44 @@ void ActionEditor::parameters() {
         auto* fromWidget = form->itemAt(fromRow, QFormLayout::FieldRole)
                                ? form->itemAt(fromRow, QFormLayout::FieldRole)->widget()
                                : nullptr;
-        point(T("To / Offset (X, Y)", "До / Смещение (X, Y)", "Bis / Versatz (X, Y)"), "x2", "y2", true, 100, 100);
+        auto* x2 = field("x2", "100", Input::Integer);
+        auto* y2 = field("y2", "100", Input::Integer);
+        auto* toGroup = new QWidget;
+        auto* toControls = new QHBoxLayout(toGroup);
+        toControls->setContentsMargins(0, 0, 0, 0);
+        toControls->addWidget(x2);
+        toControls->addWidget(y2);
+        auto* pickTo = push(L("dlg.clicker.capture_pos"));
+        pickTo->setEnabled(bool(platform.input));
+        toControls->addWidget(pickTo);
+        connect(pickTo, &QPushButton::clicked, this, [this, pickTo, rel, x2, y2] {
+            if (!platform.input) return;
+            pickTo->setEnabled(false);
+            if (!rel->isChecked()) {
+                pickTo->setText(T("Move cursor…", "Наведите курсор…", "Maus bewegen…"));
+                QTimer::singleShot(3000, pickTo, [this, pickTo, x2, y2] {
+                    const QPoint cursor = platform.input->cursorPos();
+                    x2->setText(QString::number(cursor.x()));
+                    y2->setText(QString::number(cursor.y()));
+                    pickTo->setText(L("dlg.clicker.capture_pos"));
+                    pickTo->setEnabled(true);
+                });
+            } else {
+                pickTo->setText(T("Move to start…", "Наведите на начало…", "Zum Start bewegen…"));
+                QTimer::singleShot(1500, pickTo, [this, pickTo, x2, y2] {
+                    const QPoint start = platform.input->cursorPos();
+                    pickTo->setText(T("Move to end…", "Наведите на конец…", "Zum Ziel bewegen…"));
+                    QTimer::singleShot(1500, pickTo, [this, pickTo, x2, y2, start] {
+                        const QPoint end = platform.input->cursorPos();
+                        x2->setText(QString::number(end.x() - start.x()));
+                        y2->setText(QString::number(end.y() - start.y()));
+                        pickTo->setText(L("dlg.clicker.capture_pos"));
+                        pickTo->setEnabled(true);
+                    });
+                });
+            }
+        });
+        form->addRow(T("To / Offset (X, Y)", "До / Смещение (X, Y)", "Bis / Versatz (X, Y)"), toGroup);
         auto syncRel = [this, fromWidget](bool isRel) {
             draft.params["relative"] = isRel;
             if (fromWidget) fromWidget->setDisabled(isRel);
@@ -922,9 +1088,9 @@ void ActionEditor::parameters() {
         countName->setValidator(new QRegularExpressionValidator(QRegularExpression("[A-Za-z0-9_]*"), countName));
         form->addRow(T("Count variable", "Переменная количества", "Variable für Anzahl"),countName);
         {
-            auto* note = new QLabel(T("Use *.png for PNG files. Subfolders are skipped.",
-                "Пример маски — *.png. Вложенные папки пропускаются.",
-                "Beispiel: *.png. Unterordner werden übersprungen."));
+            auto* note = new QLabel(T("Use *.png for PNG files. Enable \"Include subfolders\" to search recursively.",
+                "Пример маски — *.png. Включите «Включая вложенные папки» для рекурсивного поиска.",
+                "Beispiel: *.png. Aktivieren Sie „Unterordner einschließen“ für eine rekursive Suche."));
             note->setWordWrap(true);
             note->setObjectName("caption");
             form->addRow(note);
@@ -1505,6 +1671,12 @@ ActionEditor::ActionEditor(QWidget* parent, const Action& act, Script& owner, Pl
     buttons->button(QDialogButtonBox::Cancel)->setMinimumWidth(86);
     buttons->button(QDialogButtonBox::Ok)->setText(L("dlg.common.ok"));
     buttons->button(QDialogButtonBox::Cancel)->setText(L("dlg.common.cancel"));
+    if (picture) {
+        QPointer<QPushButton> okBtn = buttons->button(QDialogButtonBox::Ok);
+        picture->onBusyChanged = [okBtn](bool busyNow) {
+            if (okBtn) okBtn->setEnabled(!busyNow);
+        };
+    }
     connect(buttons, &QDialogButtonBox::accepted, this, &ActionEditor::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     outer->addWidget(buttons);
@@ -1611,11 +1783,57 @@ void ActionEditor::accept() {
         }
         if (constant) draft.params["ms"] = draft.delayMs = ms;
     }
+    if (draft.type == ActionType::ClickUiElement || draft.type == ActionType::GetUiElementText ||
+        draft.type == ActionType::WaitUiElement) {
+        const QString elName = draft.params.value("name").toString().trimmed();
+        const QString autoId = draft.params.value("automationId").toString().trimmed();
+        const QString ctrlType = draft.params.value("controlType").toString().trimmed();
+        if (elName.isEmpty() && autoId.isEmpty() && ctrlType.isEmpty()) {
+            QMessageBox::warning(this, windowTitle(),
+                T("Specify at least one UI element criterion (Name, Automation ID, or Control type).",
+                  "Укажите хотя бы один критерий элемента UI (Имя, Automation ID или Тип элемента).",
+                  "Geben Sie mindestens ein UI-Kriterium an (Name, Automation-ID oder Steuerelementtyp)."));
+            return;
+        }
+    }
+    if (draft.type == ActionType::SendNotification) {
+        const QString channel = draft.params.value("channel", "system").toString().trimmed().toLower();
+        const QString msgText = draft.params.value("text").toString().trimmed();
+        const QString tgt = draft.params.value("target").toString().trimmed();
+        const QString tok = draft.params.value("token").toString().trimmed();
+        if (msgText.isEmpty()) {
+            QMessageBox::warning(this, windowTitle(),
+                T("Enter a notification message.", "Введите текст уведомления.", "Geben Sie eine Benachrichtigung ein."));
+            return;
+        }
+        if (channel == QLatin1String("telegram")) {
+            if (tgt.isEmpty() || tok.isEmpty()) {
+                QMessageBox::warning(this, windowTitle(),
+                    T("Telegram notifications require both a Chat ID (Target) and a Bot Token.",
+                      "Для уведомления Telegram укажите Chat ID (Получатель) и токен бота.",
+                      "Für Telegram-Benachrichtigungen sind Chat-ID (Ziel) und Bot-Token erforderlich."));
+                return;
+            }
+        } else if (channel == QLatin1String("webhook")) {
+            const bool isExpr = tgt.contains(QStringLiteral("${")) || tgt.contains(QLatin1Char('%'));
+            const QUrl u(tgt);
+            const bool validUrl = u.isValid() && !u.host().isEmpty() &&
+                                  (u.scheme().compare(QStringLiteral("http"), Qt::CaseInsensitive) == 0 ||
+                                   u.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0);
+            if (tgt.isEmpty() || (!isExpr && !validUrl)) {
+                QMessageBox::warning(this, windowTitle(),
+                    T("Webhook notifications require a valid http:// or https:// URL in Target.",
+                      "Для Webhook укажите корректный URL http:// или https:// в поле получателя.",
+                      "Für Webhook-Benachrichtigungen ist eine gültige http://- oder https://-URL erforderlich."));
+                return;
+            }
+        }
+    }
     if (atCursor && atCursor->isChecked()) {
         draft.params.remove("x");
         draft.params.remove("y");
     }
-    if (picture && !picture->commit(draft, script)) return;
+    if (picture && (picture->isBusy() || !picture->commit(draft, script))) return;
     QDialog::accept();
 }
 

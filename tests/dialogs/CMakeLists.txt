@@ -1,6 +1,7 @@
 add_executable(OpenAMKDialogTests
     dialog_tests.cpp
     ../../src/gui/MainWindow.cpp
+    ../../src/gui/TabManager.cpp
     ../../src/gui/Playback.cpp
     ../../src/gui/ToolsDialogs.cpp
     ../../src/gui/Transfer.cpp

@@ -151,6 +151,29 @@ int main(int argc,char** argv){
         bad2.append("\x01\x00\x00\x80", 4);
         if(ScriptIO::readLegacy(bad2, rejected, &error)) return 28;
     }
+    // Wave 3 (H16): GUI-created ShutdownComputer (omitted / bool immediate), blank DateTime year,
+    // and StringFormat("%s: %d") / URL "%20" round-trip cleanly to .amk
+    {
+        Script w3;
+        Action sdDefault; sdDefault.type=ActionType::ShutdownComputer; sdDefault.params={{"timeoutSec",0}}; // immediate omitted
+        Action sdTrue; sdTrue.type=ActionType::ShutdownComputer; sdTrue.params={{"immediate",true},{"timeoutSec",30}};
+        Action sdFalse; sdFalse.type=ActionType::ShutdownComputer; sdFalse.params={{"immediate",false},{"timeoutSec",0}};
+        Action dtBlank; dtBlank.type=ActionType::DateTime;
+        dtBlank.params={{"year",""},{"month","5"},{"day","1"},{"hour",""},{"minute",""},{"second",""},{"var","dt"}};
+        Action fmt; fmt.type=ActionType::StringFormat;
+        fmt.params={{"format","%s: %d"},{"params","[\"a\",1]"},{"var","f"}};
+        Action urlAct; urlAct.type=ActionType::HttpGet;
+        urlAct.params={{"url","https://example.com/a%20b"},{"timeoutMs","5000"},{"var","resp"}};
+        w3.actions={sdDefault,sdTrue,sdFalse,dtBlank,fmt,urlAct};
+        Script w3Out;
+        if(!ScriptIO::writeLegacy(path,w3,&error) || !ScriptIO::loadFromFile(path,w3Out,&error)
+           || w3Out.actions.size()!=w3.actions.size()) {
+            std::cerr<<"Wave 3 legacy round-trip failed: "<<error.toStdString()<<'\n';
+            return 29;
+        }
+        if(w3Out.actions[4].params.value("format").toString()!="%s: %d") return 30;
+        if(w3Out.actions[5].params.value("url").toString()!="https://example.com/a%20b") return 31;
+    }
     for(const auto& src:app.arguments().mid(1)) {
         if(!ScriptIO::loadFromFile(src,copy,&error) || !ScriptIO::writeLegacy(path,copy,&error)){
             std::cerr<<error.toStdString();return 6;

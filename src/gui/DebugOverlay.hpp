@@ -5,9 +5,11 @@
 #include <QColor>
 #include <QElapsedTimer>
 #include <QFont>
+#include <QFontMetrics>
 #include <QGuiApplication>
 #include <QPainter>
 #include <QRect>
+#include <QScreen>
 #include <QString>
 #include <QTimer>
 #include <QWidget>
@@ -18,6 +20,49 @@ namespace openamk {
 
 class DebugOverlay final : public QWidget {
 public:
+    struct BadgeLayout {
+        QRect widgetRect;
+        QRect boxRect;
+        QRect badgeRect;
+        bool placedBelow = false;
+    };
+
+    static BadgeLayout computeLayout(const QRect& logicalRect, const QSize& badgeSize, const QRect& screenBounds) {
+        constexpr int kPad = 14;
+        constexpr int kGap = 4;
+        const bool hasBadge = !badgeSize.isEmpty();
+        const int badgeW = hasBadge ? std::clamp(badgeSize.width(), 40, 640) : 0;
+        const int badgeH = hasBadge ? std::max(20, badgeSize.height()) : 0;
+        const bool placeBelow = hasBadge && (logicalRect.top() - badgeH - kGap < screenBounds.top());
+        const int extraTop = (hasBadge && !placeBelow) ? (badgeH + kGap) : 0;
+        const int extraBottom = (hasBadge && placeBelow) ? (badgeH + kGap) : 0;
+
+        const int w = std::max(logicalRect.width() + kPad * 2, badgeW + kPad * 2);
+        const int h = logicalRect.height() + kPad * 2 + extraTop + extraBottom;
+        int left = logicalRect.left() - kPad;
+        int top = logicalRect.top() - kPad - extraTop;
+        if (screenBounds.isValid() && !screenBounds.isEmpty()) {
+            const int maxLeft = std::max(screenBounds.left(), screenBounds.right() - w + 1);
+            left = std::clamp(left, screenBounds.left(), maxLeft);
+            const int maxTop = std::max(screenBounds.top(), screenBounds.bottom() - h + 1);
+            top = std::clamp(top, screenBounds.top(), maxTop);
+        }
+
+        BadgeLayout out;
+        out.widgetRect = QRect(left, top, w, h);
+        out.boxRect = logicalRect.translated(-out.widgetRect.topLeft());
+        out.placedBelow = placeBelow;
+        if (hasBadge) {
+            const int pillW = std::min(w - 4, badgeW);
+            const int pillX = std::clamp(out.boxRect.left(), 2, std::max(2, w - pillW - 2));
+            const int pillY = placeBelow
+                ? std::min(h - badgeH - 2, out.boxRect.bottom() + kGap)
+                : std::max(2, out.boxRect.top() - badgeH - kGap);
+            out.badgeRect = QRect(pillX, pillY, pillW, badgeH);
+        }
+        return out;
+    }
+
     explicit DebugOverlay(QWidget* parent = nullptr)
         : QWidget(parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
                           Qt::WindowTransparentForInput | Qt::WindowDoesNotAcceptFocus) {
@@ -42,19 +87,27 @@ public:
         if (!targetRect.isValid() || targetRect.isEmpty()) return;
 
         const QRect logicalRect = physicalToLogicalRect(targetRect);
+        QSize badgeSize;
+        if (!label.isEmpty()) {
+            QFont f = font();
+            f.setPointSize(8);
+            f.setBold(true);
+            const QFontMetrics fm(f);
+            const QRect textBounds = fm.boundingRect(label).adjusted(-8, -3, 8, 3);
+            badgeSize = textBounds.size();
+        }
+        QScreen* scr = QGuiApplication::screenAt(logicalRect.center());
+        if (!scr) scr = QGuiApplication::primaryScreen();
+        const QRect screenBounds = scr ? scr->geometry() : QRect(0, 0, 1920, 1080);
 
-        constexpr int kPad = 14;
-        constexpr int kLabelH = 22;
-        const QRect widgetRect(logicalRect.left() - kPad,
-                               logicalRect.top() - kPad - (label.isEmpty() ? 0 : kLabelH),
-                               std::max(logicalRect.width() + kPad * 2, label.isEmpty() ? 32 : 160),
-                               logicalRect.height() + kPad * 2 + (label.isEmpty() ? 0 : kLabelH));
-        m_box = logicalRect.translated(-widgetRect.topLeft());
+        const BadgeLayout layout = computeLayout(logicalRect, badgeSize, screenBounds);
+        m_box = layout.boxRect;
+        m_badgeRect = layout.badgeRect;
         m_label = label;
         m_color = color;
         m_progress = 0.0;
         m_clock.restart();
-        setGeometry(widgetRect);
+        setGeometry(layout.widgetRect);
         show();
         raise();
         update();
@@ -87,23 +140,21 @@ protected:
             p.drawRoundedRect(drawBox, 4, 4);
         }
 
-        if (!m_label.isEmpty()) {
+        if (!m_label.isEmpty() && m_badgeRect.isValid()) {
             QFont f = p.font();
             f.setPointSize(8);
             f.setBold(true);
             p.setFont(f);
-            const QRect textBounds = p.fontMetrics().boundingRect(m_label).adjusted(-7, -3, 7, 3);
-            const QRect pill(m_box.left(), std::max(2, m_box.top() - textBounds.height() - 4),
-                             std::min(width() - 4, textBounds.width()), textBounds.height());
             QColor bg(15, 23, 42);
             bg.setAlphaF(0.88 * alpha);
             p.setBrush(bg);
             p.setPen(QPen(stroke, 1.2));
-            p.drawRoundedRect(pill, 3, 3);
+            p.drawRoundedRect(m_badgeRect, 3, 3);
             QColor fg(Qt::white);
             fg.setAlphaF(alpha);
             p.setPen(fg);
-            p.drawText(pill, Qt::AlignCenter, m_label);
+            const QString elided = p.fontMetrics().elidedText(m_label, Qt::ElideRight, std::max(10, m_badgeRect.width() - 10));
+            p.drawText(m_badgeRect, Qt::AlignCenter, elided);
         }
     }
 
@@ -112,6 +163,7 @@ private:
     QTimer m_animTimer;
     QElapsedTimer m_clock;
     QRect m_box;
+    QRect m_badgeRect;
     QString m_label;
     QColor m_color = QColor(QStringLiteral("#ef4444"));
     double m_progress = 0.0;

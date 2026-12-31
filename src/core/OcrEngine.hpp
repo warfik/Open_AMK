@@ -2,9 +2,11 @@
 
 #include <QImage>
 #include <QRect>
+#include <QSize>
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <functional>
 
 namespace openamk {
 
@@ -22,7 +24,10 @@ struct OcrResult {
 
 class OcrEngine {
 public:
-    static OcrResult recognizeImage(const QImage& image, const QString& language = {});
+    static OcrResult recognizeImage(const QImage& image,
+                                    const QString& language = {},
+                                    const std::function<bool()>& pumpEvents = {});
+    static QSize computeOcrScaledSize(QSize original, int maxDimension);
     static QStringList availableLanguages();
 };
 

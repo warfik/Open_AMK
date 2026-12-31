@@ -12,6 +12,7 @@
 #include <QTemporaryFile>
 #include <QtEndian>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -259,7 +260,137 @@ bool embedWindowsIcon(const QString& pePath, const QString& icoPath, QString* er
     }
     return ok;
 }
+
+QByteArray buildWinVersionBlock(const QString& key, const QByteArray& valueBytes, WORD valueLenUnits, WORD type, const QVector<QByteArray>& children = {}) {
+    QByteArray buf;
+    const auto appendU16 = [&](uint16_t v) {
+        const uint16_t le = qToLittleEndian(v);
+        buf.append(reinterpret_cast<const char*>(&le), 2);
+    };
+    const auto pad4 = [&]() {
+        while ((buf.size() % 4) != 0) buf.append('\0');
+    };
+    appendU16(0); // wLength placeholder
+    appendU16(valueLenUnits);
+    appendU16(type);
+    const std::u16string keyU16 = key.toStdU16String();
+    for (char16_t ch : keyU16) appendU16(static_cast<uint16_t>(ch));
+    appendU16(0); // NUL terminator
+    pad4();
+    if (!valueBytes.isEmpty()) {
+        buf.append(valueBytes);
+        pad4();
+    }
+    for (const QByteArray& child : children) {
+        pad4();
+        buf.append(child);
+    }
+    const uint16_t totalLen = qToLittleEndian(static_cast<uint16_t>(buf.size()));
+    std::memcpy(buf.data(), &totalLen, 2);
+    return buf;
+}
+
+QByteArray buildWinVersionStringEntry(const QString& key, const QString& value) {
+    const std::u16string valU16 = value.toStdU16String();
+    QByteArray valBytes;
+    valBytes.reserve(static_cast<qsizetype>((valU16.size() + 1) * 2));
+    for (char16_t ch : valU16) {
+        const uint16_t le = qToLittleEndian(static_cast<uint16_t>(ch));
+        valBytes.append(reinterpret_cast<const char*>(&le), 2);
+    }
+    const uint16_t nul = 0;
+    valBytes.append(reinterpret_cast<const char*>(&nul), 2);
+    return buildWinVersionBlock(key, valBytes, static_cast<WORD>(valU16.size() + 1), 1);
+}
+
+bool embedWindowsCopyright(const QString& pePath, const QString& productName, const QString& copyright, QString* errorOut) {
+    const QString trimmed = copyright.trimmed();
+    if (trimmed.isEmpty()) return true;
+
+    VS_FIXEDFILEINFO ffi{};
+    ffi.dwSignature = 0xFEEF04BD;
+    ffi.dwStrucVersion = 0x00010000;
+    ffi.dwFileVersionMS = 0x00010006;
+    ffi.dwFileVersionLS = 0x00000000;
+    ffi.dwProductVersionMS = 0x00010006;
+    ffi.dwProductVersionLS = 0x00000000;
+    ffi.dwFileFlagsMask = VS_FFI_FILEFLAGSMASK;
+    ffi.dwFileFlags = 0;
+    ffi.dwFileOS = VOS_NT_WINDOWS32;
+    ffi.dwFileType = VFT_APP;
+    ffi.dwFileSubtype = 0;
+
+    const QVector<QByteArray> stringEntries = {
+        buildWinVersionStringEntry(QStringLiteral("FileDescription"), productName.isEmpty() ? QStringLiteral("OpenAMK Compiled Script") : productName),
+        buildWinVersionStringEntry(QStringLiteral("ProductName"), productName.isEmpty() ? QStringLiteral("OpenAMK") : productName),
+        buildWinVersionStringEntry(QStringLiteral("ProductVersion"), QStringLiteral(OPENAMK_VERSION)),
+        buildWinVersionStringEntry(QStringLiteral("FileVersion"), QStringLiteral(OPENAMK_VERSION)),
+        buildWinVersionStringEntry(QStringLiteral("LegalCopyright"), trimmed)
+    };
+    const QByteArray stringTable = buildWinVersionBlock(QStringLiteral("040904B0"), {}, 0, 1, stringEntries);
+    const QByteArray stringFileInfo = buildWinVersionBlock(QStringLiteral("StringFileInfo"), {}, 0, 1, {stringTable});
+
+    const uint32_t trans = qToLittleEndian<uint32_t>(0x04B00409u); // lang 0x0409 (en-US), codepage 0x04B0 (UTF-16)
+    const QByteArray transBytes(reinterpret_cast<const char*>(&trans), 4);
+    const QByteArray varEntry = buildWinVersionBlock(QStringLiteral("Translation"), transBytes, 4, 0);
+    const QByteArray varFileInfo = buildWinVersionBlock(QStringLiteral("VarFileInfo"), {}, 0, 1, {varEntry});
+
+    const QByteArray ffiBytes(reinterpret_cast<const char*>(&ffi), sizeof(ffi));
+    const QByteArray verResource = buildWinVersionBlock(QStringLiteral("VS_VERSION_INFO"), ffiBytes,
+                                                        static_cast<WORD>(sizeof(ffi)), 0,
+                                                        {stringFileInfo, varFileInfo});
+
+    const std::wstring wPath = QDir::toNativeSeparators(pePath).toStdWString();
+    std::vector<ExistingWinResource> oldVersions;
+    if (HMODULE hMod = LoadLibraryExW(wPath.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)) {
+        EnumResContext vCtx{RT_VERSION, &oldVersions};
+        EnumResourceNamesW(hMod, RT_VERSION, enumIconNameProc, reinterpret_cast<LONG_PTR>(&vCtx));
+        FreeLibrary(hMod);
+    }
+
+    HANDLE hUpdate = BeginUpdateResourceW(wPath.c_str(), FALSE);
+    if (!hUpdate) {
+        if (errorOut) *errorOut = QStringLiteral("BeginUpdateResource(RT_VERSION) failed (error %1)").arg(GetLastError());
+        return false;
+    }
+    for (const auto& v : oldVersions) {
+        LPCWSTR resName = v.isInt ? MAKEINTRESOURCEW(v.intId) : v.strName.c_str();
+        UpdateResourceW(hUpdate, RT_VERSION, resName, v.lang, nullptr, 0);
+    }
+    const BOOL ok = UpdateResourceW(hUpdate, RT_VERSION, MAKEINTRESOURCEW(VS_VERSION_INFO),
+                                    MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+                                    const_cast<char*>(verResource.constData()),
+                                    static_cast<DWORD>(verResource.size()));
+    if (!ok && errorOut) {
+        *errorOut = QStringLiteral("UpdateResource(RT_VERSION) failed (error %1)").arg(GetLastError());
+    }
+    if (!EndUpdateResourceW(hUpdate, ok ? FALSE : TRUE)) {
+        if (ok && errorOut) *errorOut = QStringLiteral("EndUpdateResource(RT_VERSION) failed (error %1)").arg(GetLastError());
+        return false;
+    }
+    return ok != FALSE;
+}
 #endif
+
+bool copyDirectoryTreePreservingSymlinks(const QString& srcDirPath, const QString& dstDirPath, QString* errorOut) {
+    std::error_code ec;
+    const std::filesystem::path src(QDir::toNativeSeparators(srcDirPath).toStdU16String());
+    const std::filesystem::path dst(QDir::toNativeSeparators(dstDirPath).toStdU16String());
+    if (!std::filesystem::exists(src, ec) || !std::filesystem::is_directory(src, ec)) return true;
+    std::filesystem::remove_all(dst, ec);
+    ec.clear();
+    std::filesystem::copy(src, dst,
+                          std::filesystem::copy_options::recursive |
+                          std::filesystem::copy_options::copy_symlinks |
+                          std::filesystem::copy_options::overwrite_existing,
+                          ec);
+    if (ec) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot copy bundle directory %1: %2")
+                                      .arg(srcDirPath, QString::fromLocal8Bit(ec.message().c_str()));
+        return false;
+    }
+    return true;
+}
 
 } // namespace
 
@@ -316,15 +447,20 @@ bool Packager::compileToExe(const QString& runnerExePath,
 
     QByteArray finalStub(stubBytes.constData(), baseSize);
 #if defined(_WIN32)
-    if (!metadata.iconPath.trimmed().isEmpty()) {
+    if (!metadata.iconPath.trimmed().isEmpty() || !metadata.copyright.trimmed().isEmpty()) {
         QTemporaryFile tmpPe(QDir::tempPath() + QStringLiteral("/openamk_stub_XXXXXX.exe"));
         if (!tmpPe.open() || tmpPe.write(finalStub) != finalStub.size()) {
-            if (errorOut) *errorOut = QStringLiteral("Cannot stage temporary executable for icon embedding.");
+            if (errorOut) *errorOut = QStringLiteral("Cannot stage temporary executable for resource embedding.");
             return false;
         }
         const QString tmpName = tmpPe.fileName();
         tmpPe.close();
-        if (!embedWindowsIcon(tmpName, metadata.iconPath.trimmed(), errorOut)) {
+        if (!metadata.iconPath.trimmed().isEmpty() &&
+            !embedWindowsIcon(tmpName, metadata.iconPath.trimmed(), errorOut)) {
+            return false;
+        }
+        if (!metadata.copyright.trimmed().isEmpty() &&
+            !embedWindowsCopyright(tmpName, QFileInfo(outputExePath).completeBaseName(), metadata.copyright, errorOut)) {
             return false;
         }
         QFile patched(tmpName);
@@ -412,15 +548,28 @@ bool Packager::compileToMacAppBundle(const QString& runnerExePath,
         if (errorOut) *errorOut = QStringLiteral("Script is empty.");
         return false;
     }
+    const QFileInfo appInfo(outputAppPath);
+    const QString bundleName = appInfo.completeBaseName().isEmpty()
+                                   ? QStringLiteral("OpenAMKScript")
+                                   : appInfo.completeBaseName();
+    const QString macosDir = outputAppPath + QStringLiteral("/Contents/MacOS");
+    const QString resDir = outputAppPath + QStringLiteral("/Contents/Resources");
+    const QString binPath = macosDir + QLatin1Char('/') + bundleName;
+    if (QFileInfo(runnerExePath) == QFileInfo(binPath)) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot overwrite the runner stub.");
+        return false;
+    }
+
     QFile stubFile(runnerExePath);
     if (!stubFile.open(QIODevice::ReadOnly)) {
         if (errorOut) *errorOut = QStringLiteral("Cannot open runner stub: %1").arg(stubFile.errorString());
         return false;
     }
     const QByteArray stubBytes = stubFile.readAll();
+    const qint64 expectedStubSize = stubFile.size();
     stubFile.close();
-    if (stubBytes.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("Runner stub is empty.");
+    if (stubBytes.isEmpty() || stubBytes.size() != expectedStubSize) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot read runner stub.");
         return false;
     }
 
@@ -435,12 +584,6 @@ bool Packager::compileToMacAppBundle(const QString& runnerExePath,
         return false;
     }
 
-    const QFileInfo appInfo(outputAppPath);
-    const QString bundleName = appInfo.completeBaseName().isEmpty()
-                                   ? QStringLiteral("OpenAMKScript")
-                                   : appInfo.completeBaseName();
-    const QString macosDir = outputAppPath + QStringLiteral("/Contents/MacOS");
-    const QString resDir = outputAppPath + QStringLiteral("/Contents/Resources");
     if (!QDir().mkpath(macosDir) || !QDir().mkpath(resDir)) {
         if (errorOut) *errorOut = QStringLiteral("Cannot create .app bundle directories.");
         return false;
@@ -453,11 +596,13 @@ bool Packager::compileToMacAppBundle(const QString& runnerExePath,
         quint64 prevComp = 0;
         std::memcpy(&prevComp, stubBytes.constData() + stubBytes.size() - kTrailerSize, 8);
         prevComp = qFromLittleEndian(prevComp);
-        if (prevComp < quint64(stubBytes.size() - kTrailerSize))
-            baseSize = stubBytes.size() - kTrailerSize - qint64(prevComp);
+        if (prevComp >= quint64(stubBytes.size() - kTrailerSize)) {
+            if (errorOut) *errorOut = QStringLiteral("Invalid embedded stub payload.");
+            return false;
+        }
+        baseSize = stubBytes.size() - kTrailerSize - qint64(prevComp);
     }
 
-    const QString binPath = macosDir + QLatin1Char('/') + bundleName;
     QSaveFile binOut(binPath);
     if (!binOut.open(QIODevice::WriteOnly) || binOut.write(stubBytes.constData(), baseSize) != baseSize) {
         if (errorOut) *errorOut = QStringLiteral("Cannot write bundle executable: %1").arg(binOut.errorString());
@@ -469,6 +614,35 @@ bool Packager::compileToMacAppBundle(const QString& runnerExePath,
     if (!binOut.commit()) {
         if (errorOut) *errorOut = binOut.errorString();
         return false;
+    }
+
+    // If the runner stub lives inside an .app/Contents/MacOS/ bundle, copy sibling
+    // Frameworks, PlugIns, and Resources/qt.conf so the output .app is self-contained.
+    const QDir runnerDir = QFileInfo(runnerExePath).dir();
+    if (runnerDir.dirName() == QLatin1String("MacOS")) {
+        QDir srcContents = runnerDir;
+        if (srcContents.cdUp() && srcContents.dirName() == QLatin1String("Contents")) {
+            const QString dstContents = outputAppPath + QStringLiteral("/Contents");
+            const QString srcFrameworks = srcContents.filePath(QStringLiteral("Frameworks"));
+            const QString dstFrameworks = dstContents + QStringLiteral("/Frameworks");
+            if (QFileInfo(srcFrameworks).isDir() && QFileInfo(srcFrameworks) != QFileInfo(dstFrameworks)) {
+                if (!copyDirectoryTreePreservingSymlinks(srcFrameworks, dstFrameworks, errorOut)) return false;
+            }
+            const QString srcPlugIns = srcContents.filePath(QStringLiteral("PlugIns"));
+            const QString dstPlugIns = dstContents + QStringLiteral("/PlugIns");
+            if (QFileInfo(srcPlugIns).isDir() && QFileInfo(srcPlugIns) != QFileInfo(dstPlugIns)) {
+                if (!copyDirectoryTreePreservingSymlinks(srcPlugIns, dstPlugIns, errorOut)) return false;
+            }
+            const QString srcQtConf = srcContents.filePath(QStringLiteral("Resources/qt.conf"));
+            const QString dstQtConf = resDir + QStringLiteral("/qt.conf");
+            if (QFileInfo(srcQtConf).isFile() && QFileInfo(srcQtConf) != QFileInfo(dstQtConf)) {
+                QFile::remove(dstQtConf);
+                if (!QFile::copy(srcQtConf, dstQtConf)) {
+                    if (errorOut) *errorOut = QStringLiteral("Cannot copy qt.conf into .app bundle.");
+                    return false;
+                }
+            }
+        }
     }
 
     // Write sidecar resource payload Contents/Resources/embedded.oamkpkg

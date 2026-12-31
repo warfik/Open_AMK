@@ -3,6 +3,7 @@
 #include "core/Platform.hpp"
 #include "core/PollingMouseRecorder.hpp"
 
+#include <QFile>
 #include <QGuiApplication>
 #include <QHash>
 #include <QKeySequence>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 // Keep Xlib's KeyPress, None, Bool and Status macros out of Qt headers.
@@ -228,42 +230,20 @@ KeySym unicodeToLegacyX11KeySym(char32_t ch) {
 bool parseLinuxShortcut(const QString& shortcut, uint16_t& outMask, KeySym& outSym) {
     outMask = 0;
     outSym = NoSymbol;
-    QString norm = shortcut.trimmed();
-    if (norm.isEmpty()) return false;
-    norm.replace(QStringLiteral("Num++"), QStringLiteral("NUMPLUS"), Qt::CaseInsensitive);
-    norm.replace(QStringLiteral("Num+"), QStringLiteral("NUM"), Qt::CaseInsensitive);
-
     QStringList mods;
-    QString keyTok;
-    bool parsedSplit = true;
-    if (norm == QStringLiteral("+")) {
-        keyTok = QStringLiteral("+");
-    } else if (norm.endsWith(QStringLiteral("++"))) {
-        const QString prefix = norm.left(norm.size() - 2);
-        if (!prefix.isEmpty()) mods = prefix.split(QLatin1Char('+'), Qt::KeepEmptyParts);
-        keyTok = QStringLiteral("+");
-    } else {
-        QStringList parts = norm.split(QLatin1Char('+'), Qt::KeepEmptyParts);
-        if (parts.isEmpty()) parsedSplit = false;
-        else {
-            keyTok = parts.takeLast();
-            mods = std::move(parts);
-        }
-    }
-    if (parsedSplit) {
+    QString keyUpper;
+    if (normalizeHotkeyTokens(shortcut, mods, keyUpper)) {
         uint16_t m = 0;
         bool modsOk = true;
-        for (const QString& rawMod : mods) {
-            const QString mod = rawMod.trimmed().toUpper();
+        for (const QString& mod : mods) {
             if (mod == QStringLiteral("CTRL") || mod == QStringLiteral("CONTROL")) m |= ControlMask;
             else if (mod == QStringLiteral("ALT")) m |= Mod1Mask;
             else if (mod == QStringLiteral("SHIFT")) m |= ShiftMask;
             else if (mod == QStringLiteral("WIN") || mod == QStringLiteral("META") || mod == QStringLiteral("SUPER")) m |= Mod4Mask;
             else { modsOk = false; break; }
         }
-        const QString keyUpper = keyTok.trimmed().toUpper();
-        if (modsOk && !keyUpper.isEmpty() && !isPureModifierToken(keyUpper)) {
-            const KeySym sym = keyNameToKeySym(keyTok);
+        if (modsOk && !isPureModifierToken(keyUpper)) {
+            const KeySym sym = keyNameToKeySym(keyUpper);
             if (sym != NoSymbol) {
                 outMask = m;
                 outSym = sym;
@@ -289,9 +269,35 @@ bool parseLinuxShortcut(const QString& shortcut, uint16_t& outMask, KeySym& outS
     return true;
 }
 
+void ensureX11Threads() {
+    static std::once_flag once;
+    std::call_once(once, [] { XInitThreads(); });
+}
+
+unsigned int findModifierMask(Display* dpy, KeyCode kc) {
+    if (!dpy || !kc) return 0;
+    XModifierKeymap* modmap = XGetModifierMapping(dpy);
+    if (!modmap) return 0;
+    unsigned int mask = 0;
+    const int maxPerMod = modmap->max_keypermod;
+    for (int mod = 0; mod < 8 && !mask; ++mod) {
+        for (int k = 0; k < maxPerMod; ++k) {
+            if (modmap->modifiermap[mod * maxPerMod + k] == kc) {
+                mask = 1u << mod;
+                break;
+            }
+        }
+    }
+    XFreeModifiermap(modmap);
+    return mask;
+}
+
 class X11DisplayHolder {
 public:
-    X11DisplayHolder() : dpy(XOpenDisplay(nullptr)) {}
+    X11DisplayHolder() {
+        ensureX11Threads();
+        dpy = XOpenDisplay(nullptr);
+    }
     X11DisplayHolder(const X11DisplayHolder&) = delete;
     X11DisplayHolder& operator=(const X11DisplayHolder&) = delete;
     ~X11DisplayHolder() { if (dpy) XCloseDisplay(dpy); }
@@ -301,24 +307,28 @@ public:
 class LinuxInputInjector final : public IInputInjector {
 public:
     bool moveMouse(int x, int y) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_x.dpy) return false;
         XTestFakeMotionEvent(m_x.dpy, -1, x, y, CurrentTime);
         XFlush(m_x.dpy);
         return true;
     }
     bool moveMouseRelative(int dx, int dy) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_x.dpy) return false;
         XTestFakeRelativeMotionEvent(m_x.dpy, dx, dy, CurrentTime);
         XFlush(m_x.dpy);
         return true;
     }
     bool mouseDown(MouseButton btn) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_x.dpy) return false;
         XTestFakeButtonEvent(m_x.dpy, buttonToX11(btn), True, CurrentTime);
         XFlush(m_x.dpy);
         return true;
     }
     bool mouseUp(MouseButton btn) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_x.dpy) return false;
         XTestFakeButtonEvent(m_x.dpy, buttonToX11(btn), False, CurrentTime);
         XFlush(m_x.dpy);
@@ -336,6 +346,7 @@ public:
         return ok;
     }
     bool mouseScroll(int delta) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_x.dpy) return false;
         if (!delta) return true;
         const unsigned int btn = (delta >= 0) ? 4 : 5;
@@ -349,6 +360,7 @@ public:
         return true;
     }
     bool keyDown(const QString& keyName) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_x.dpy) return false;
         const KeySym sym = keyNameToKeySym(keyName);
         if (sym == NoSymbol) return false;
@@ -359,6 +371,7 @@ public:
         return true;
     }
     bool keyUp(const QString& keyName) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_x.dpy) return false;
         const KeySym sym = keyNameToKeySym(keyName);
         if (sym == NoSymbol) return false;
@@ -379,17 +392,31 @@ public:
         return ok;
     }
     bool typeText(const QString& text) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_x.dpy) return false;
         QString normalized = text;
         normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
         normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-        // Resolve the complete string against available XKB groups before typing.
-        // A missing glyph should be reported, not silently dropped.
+        // Resolve the complete string against available XKB groups (including AltGr / Level-3)
+        // before typing so a missing glyph is reported rather than silently dropped.
         XkbStateRec state{};
         if (XkbGetState(m_x.dpy, XkbUseCoreKbd, &state) != Success) return false;
-        struct Stroke { KeyCode code; bool shifted; unsigned char group; };
+        struct Stroke {
+            KeyCode code;
+            bool shifted;
+            bool altGr;
+            unsigned char group;
+        };
         QVector<Stroke> sequence;
-        const auto shiftCode = XKeysymToKeycode(m_x.dpy, XK_Shift_L);
+        const KeyCode shiftCode = XKeysymToKeycode(m_x.dpy, XK_Shift_L);
+        KeyCode altGrCode = XKeysymToKeycode(m_x.dpy, XK_ISO_Level3_Shift);
+        if (!altGrCode) altGrCode = XKeysymToKeycode(m_x.dpy, XK_Mode_switch);
+        unsigned int altGrMask = findModifierMask(m_x.dpy, altGrCode);
+        if (altGrCode && !altGrMask) altGrMask = Mod5Mask;
+
+        int minKc = 8, maxKc = 255;
+        XDisplayKeycodes(m_x.dpy, &minKc, &maxKc);
+
         for (const auto ch : normalized.toUcs4()) {
             QVector<KeySym> candidates;
             if (ch == '\n') candidates.append(XK_Return);
@@ -403,9 +430,10 @@ public:
             KeyCode chosenCode = 0;
             unsigned char chosenGroup = state.group;
             bool chosenShift = false;
-            for (const KeySym sym : candidates) {
-                const auto code = XKeysymToKeycode(m_x.dpy, sym);
-                if (!code) continue;
+            bool chosenAltGr = false;
+
+            auto probeCode = [&](KeyCode code, KeySym sym) -> bool {
+                if (!code) return false;
                 const auto matchInGroup = [&](unsigned int mods, unsigned char grp) {
                     unsigned int used = 0;
                     KeySym result = NoSymbol;
@@ -415,24 +443,45 @@ public:
                 for (unsigned int offset = 0; offset < XkbNumKbdGroups; ++offset) {
                     const unsigned char grp = static_cast<unsigned char>((state.group + offset) % XkbNumKbdGroups);
                     if (matchInGroup(state.mods, grp)) {
-                        chosenCode = code;
-                        chosenGroup = grp;
-                        chosenShift = false;
-                        found = true;
-                        break;
+                        chosenCode = code; chosenGroup = grp; chosenShift = false; chosenAltGr = false;
+                        return true;
                     }
                     if (shiftCode && matchInGroup(state.mods | ShiftMask, grp)) {
-                        chosenCode = code;
-                        chosenGroup = grp;
-                        chosenShift = true;
-                        found = true;
-                        break;
+                        chosenCode = code; chosenGroup = grp; chosenShift = true; chosenAltGr = false;
+                        return true;
+                    }
+                    if (altGrCode && altGrMask && matchInGroup(state.mods | altGrMask, grp)) {
+                        chosenCode = code; chosenGroup = grp; chosenShift = false; chosenAltGr = true;
+                        return true;
+                    }
+                    if (altGrCode && altGrMask && shiftCode && matchInGroup(state.mods | altGrMask | ShiftMask, grp)) {
+                        chosenCode = code; chosenGroup = grp; chosenShift = true; chosenAltGr = true;
+                        return true;
                     }
                 }
-                if (found) break;
+                return false;
+            };
+
+            for (const KeySym sym : candidates) {
+                if (probeCode(XKeysymToKeycode(m_x.dpy, sym), sym)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                // Fallback scan for XKB Level-3/Level-4 keysyms not mirrored in core columns.
+                for (const KeySym sym : candidates) {
+                    for (int kc = minKc; kc <= maxKc; ++kc) {
+                        if (probeCode(static_cast<KeyCode>(kc), sym)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
+                }
             }
             if (!found) return false;
-            sequence.append(Stroke{chosenCode, chosenShift, chosenGroup});
+            sequence.append(Stroke{chosenCode, chosenShift, chosenAltGr, chosenGroup});
         }
         unsigned char activeGroup = state.group;
         for (const auto& stroke : std::as_const(sequence)) {
@@ -441,10 +490,12 @@ public:
                 XSync(m_x.dpy, False);
                 activeGroup = stroke.group;
             }
+            if (stroke.altGr) XTestFakeKeyEvent(m_x.dpy, altGrCode, True, CurrentTime);
             if (stroke.shifted) XTestFakeKeyEvent(m_x.dpy, shiftCode, True, CurrentTime);
             XTestFakeKeyEvent(m_x.dpy, stroke.code, True, CurrentTime);
             XTestFakeKeyEvent(m_x.dpy, stroke.code, False, CurrentTime);
             if (stroke.shifted) XTestFakeKeyEvent(m_x.dpy, shiftCode, False, CurrentTime);
+            if (stroke.altGr) XTestFakeKeyEvent(m_x.dpy, altGrCode, False, CurrentTime);
         }
         if (activeGroup != state.group) {
             XkbLockGroup(m_x.dpy, XkbUseCoreKbd, state.group);
@@ -453,6 +504,7 @@ public:
         return true;
     }
     QPoint cursorPos() const override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_x.dpy) return {};
         Window root = DefaultRootWindow(m_x.dpy);
         Window retRoot, retChild;
@@ -463,6 +515,7 @@ public:
     }
 
 private:
+    mutable std::mutex m_mutex;
     X11DisplayHolder m_x;
 };
 
@@ -640,7 +693,7 @@ class LinuxWindowManager final : public IWindowManager {
     }
 
     bool message(uint64_t handle, const char* name, uint32_t first,
-                 uint32_t second = 0, uint32_t third = 0) {
+                 uint32_t second = 0, uint32_t third = 0, uint32_t fourth = 0) {
         if (!x.root || !handle) return false;
         xcb_client_message_event_t event{};
         event.response_type = XCB_CLIENT_MESSAGE;
@@ -650,7 +703,7 @@ class LinuxWindowManager final : public IWindowManager {
         event.data.data32[0] = first;
         event.data.data32[1] = second;
         event.data.data32[2] = third;
-        event.data.data32[3] = 2;
+        event.data.data32[3] = fourth;
         return x.ok(xcb_send_event_checked(x.conn, false, x.root,
             XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
             reinterpret_cast<const char*>(&event)));
@@ -665,6 +718,18 @@ public:
             info.title = title(handle);
             if (info.title.isEmpty()) return;
             info.handle = handle;
+#if defined(__linux__)
+            if (auto pidProp = x.property(handle, "_NET_WM_PID", XCB_ATOM_CARDINAL);
+                pidProp && pidProp->format == 32 && pidProp->value_len >= 1) {
+                const uint32_t pid = *static_cast<const uint32_t*>(xcb_get_property_value(pidProp.get()));
+                if (pid > 0) {
+                    QFile commFile(QStringLiteral("/proc/%1/comm").arg(pid));
+                    if (commFile.open(QIODevice::ReadOnly)) {
+                        info.processName = QString::fromUtf8(commFile.readLine()).trimmed();
+                    }
+                }
+            }
+#endif
             auto attrs = reply(xcb_get_window_attributes_reply(
                 x.conn, xcb_get_window_attributes(x.conn, handle), nullptr));
             info.visible = attrs && attrs->map_state == XCB_MAP_STATE_VIEWABLE;
@@ -698,20 +763,24 @@ public:
         return 0;
     }
     bool activateWindow(uint64_t handle) override {
-        return message(handle, "_NET_ACTIVE_WINDOW", 2, XCB_CURRENT_TIME);
+        // EWMH _NET_ACTIVE_WINDOW: data32[0]=source(1=application), data32[1]=timestamp, data32[2]=0, data32[3]=0.
+        return message(handle, "_NET_ACTIVE_WINDOW", 1, XCB_CURRENT_TIME, 0, 0);
     }
     bool closeWindow(uint64_t handle) override {
-        return message(handle, "_NET_CLOSE_WINDOW", XCB_CURRENT_TIME, 2);
+        return message(handle, "_NET_CLOSE_WINDOW", XCB_CURRENT_TIME, 2, 0, 0);
     }
     bool minimizeWindow(uint64_t handle) override {
-        return message(handle, "WM_CHANGE_STATE", IconicState);
+        return message(handle, "WM_CHANGE_STATE", IconicState, 0, 0, 0);
     }
     bool maximizeWindow(uint64_t handle) override {
         return x.root && message(handle, "_NET_WM_STATE", 1,
-                                 x.atom("_NET_WM_STATE_MAXIMIZED_HORZ"), x.atom("_NET_WM_STATE_MAXIMIZED_VERT"));
+                                 x.atom("_NET_WM_STATE_MAXIMIZED_HORZ"), x.atom("_NET_WM_STATE_MAXIMIZED_VERT"), 2);
     }
     bool moveResizeWindow(uint64_t handle, const QRect& rect) override {
         if (!x.root || !handle || rect.isEmpty()) return false;
+        // Clear maximized state first so EWMH window managers accept configure requests.
+        message(handle, "_NET_WM_STATE", 0,
+                x.atom("_NET_WM_STATE_MAXIMIZED_HORZ"), x.atom("_NET_WM_STATE_MAXIMIZED_VERT"), 2);
         const uint32_t coords[] = { uint32_t(rect.x()), uint32_t(rect.y()), uint32_t(rect.width()), uint32_t(rect.height()) };
         return x.ok(xcb_configure_window_checked(x.conn, static_cast<xcb_window_t>(handle),
             XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, coords));
@@ -836,9 +905,30 @@ QString keySymToName(KeySym sym) {
         case XK_Left: return QStringLiteral("Left");
         case XK_Right: return QStringLiteral("Right");
         case XK_Control_L: case XK_Control_R: return QStringLiteral("Ctrl");
-        case XK_Alt_L: case XK_Alt_R: return QStringLiteral("Alt");
+        case XK_Alt_L: case XK_Alt_R: case XK_ISO_Level3_Shift: return QStringLiteral("Alt");
         case XK_Shift_L: case XK_Shift_R: return QStringLiteral("Shift");
         case XK_Super_L: case XK_Super_R: return QStringLiteral("Win");
+        case XK_Caps_Lock: return QStringLiteral("CapsLock");
+        case XK_Num_Lock: return QStringLiteral("NumLock");
+        case XK_Scroll_Lock: return QStringLiteral("ScrollLock");
+        case XK_Print: return QStringLiteral("PrintScreen");
+        case XK_Pause: return QStringLiteral("Pause");
+        case XK_KP_Add: return QStringLiteral("Num+");
+        case XK_KP_Subtract: return QStringLiteral("Num-");
+        case XK_KP_Multiply: return QStringLiteral("Num*");
+        case XK_KP_Divide: return QStringLiteral("Num/");
+        case XK_KP_Decimal: return QStringLiteral("Num.");
+        case XK_minus: return QStringLiteral("-");
+        case XK_equal: return QStringLiteral("=");
+        case XK_comma: return QStringLiteral(",");
+        case XK_period: return QStringLiteral(".");
+        case XK_slash: return QStringLiteral("/");
+        case XK_semicolon: return QStringLiteral(";");
+        case XK_apostrophe: return QStringLiteral("'");
+        case XK_bracketleft: return QStringLiteral("[");
+        case XK_bracketright: return QStringLiteral("]");
+        case XK_backslash: return QStringLiteral("\\");
+        case XK_grave: return QStringLiteral("`");
         default: return {};
     }
 }

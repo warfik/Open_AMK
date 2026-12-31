@@ -108,6 +108,8 @@ public:
 
     // Expands ${var}, %var%, dynamic runtime tokens, and inline ${= expr } math
     QString expandVariables(const QString& input) const;
+    // Scrubs all resolved secret values from text (replacing with "***")
+    QString redactSecrets(const QString& text) const;
 
     // Sleep respecting stop/pause/speed flags (ms is unscaled)
     bool waitScaled(int baseMs);
@@ -154,6 +156,9 @@ private:
     bool tryCatchFailure(const QString& errText);
     double toDoubleOrZero(const QString& val) const;
     void emitLog(const QString& msg);
+    void rememberSecret(const QString& value) const;
+    void clearSecrets();
+    void mergeSecretsFrom(const ScriptEngine& other);
 
     PlatformBackend m_platform;
     Script m_script;
@@ -206,10 +211,15 @@ private:
     QSet<MouseButton> m_heldButtons;
     QMap<QString, QString> m_mockFiles;
     QString m_mockClipboard;
+    mutable QMap<QString, QString> m_secretCache;
+    mutable QSet<QString> m_secretMissing;
+    mutable QStringList m_secretValues;
     FormHandler m_formHandler;
     InputHandler m_inputHandler;
     std::shared_ptr<struct DataContext> m_data;
+    QString resolveScriptPath(const QString& rawPath) const;
     bool executeData(const Action&,QString&);
+    bool executeDataSqlXlsx(const Action&,QString&);
 
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_pauseRequested{false};
