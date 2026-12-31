@@ -341,7 +341,9 @@ bool isDirectoryWritable(const QString& dirPath) {
 }
 #endif
 
-bool launchBatchScript(const QString& scriptPath, const QString& installDir, QString* errorOut) {
+} // namespace
+
+bool launchDirectoryUpdateScript(const QString& scriptPath, const QString& installDir, QString* errorOut) {
 #if defined(Q_OS_WIN)
     const QString nativeScript = QDir::toNativeSeparators(scriptPath);
     if (hasForbiddenBatchChars(nativeScript)) {
@@ -356,8 +358,9 @@ bool launchBatchScript(const QString& scriptPath, const QString& installDir, QSt
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
+        // DETACHED_PROCESS overrides CREATE_NO_WINDOW and can hang the tasklist | find pipe.
         if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
-                            CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
             if (errorOut) *errorOut = QStringLiteral("Failed to launch updater script (error %1)").arg(GetLastError());
             return false;
         }
@@ -383,8 +386,6 @@ bool launchBatchScript(const QString& scriptPath, const QString& installDir, QSt
     return false;
 #endif
 }
-
-} // namespace
 
 bool extractZipArchive(const QString& zipPath, const QString& destDir, QString* errorOut) {
     QDir root(destDir);
@@ -931,7 +932,7 @@ void UpdateManager::startDirectoryDownload(const ReleaseInfo& info,
         }
 
         QString launchErr;
-        if (!launchBatchScript(scriptPath, installDir, &launchErr)) {
+        if (!launchDirectoryUpdateScript(scriptPath, installDir, &launchErr)) {
             cleanupDownload();
             emit installFailed(launchErr);
             return;

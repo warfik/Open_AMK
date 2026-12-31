@@ -77,12 +77,21 @@ void checkActions(QWidget& parent, PlatformBackend& dry) {
                 if (field && field->text().isEmpty()) field->setText("example");
             }
             if (auto* url = dialog->findChild<QLineEdit*>("url")) url->setText("https://example.org");
+            if (a.type == A::GetFileInfo) {
+                auto* prop = dialog->findChild<QComboBox*>("property");
+                check(prop && prop->count() == 5, "File properties missing");
+                if (prop) prop->setCurrentIndex(prop->findData("size"));
+            }
             if (auto* delay = dialog->findChild<QSpinBox*>("delayMs")) delay->setValue(42);
             if (auto* ms = dialog->findChild<QLineEdit*>("ms")) ms->setText("42");
             dialog->accept();
         });
         check(editAction(&parent, a, script, dry), "Failed to apply action");
         check(a.delayMs == 42, "Wrong delay");
+        if (a.type == A::GetFileInfo) check(a.params.value("property") == "size", "Wrong file property");
+        if (a.type == A::ForEach) check(a.params.value("varIndex") == "index" && a.params.value("var") == "item", "Wrong loop variables");
+        if (a.type == A::WaitForFile) check(a.params.value("timeoutMs").toInt() == 10000, "Wrong file timeout");
+        if (a.type == A::CsvReadColumn) check(!a.params.contains("row") && a.params.value("name") == "items", "Invalid column settings");
         if (a.type == A::MouseClick) check(!a.params.contains("x") && !a.params.contains("y"), "Cursor click added coordinates");
         if (a.type == A::KeyPress) check(a.params.value("key").toString() == "Enter", "Wrong default key");
         if (a.type == A::SearchPicture) {

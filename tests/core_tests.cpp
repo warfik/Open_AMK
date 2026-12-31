@@ -56,6 +56,90 @@ RecordedEvent event(E type, int x, int y, int delay, const QString& name = {}) {
     return e;
 }
 
+void batchActions(const QString& dir) {
+    ScriptEngine engine(createDryRunPlatform());
+    const QString path = dir + "/report.daily.csv";
+    const QString csv = QStringLiteral("id;name\r\n1;\"Анна; А.\"\r\n2;\r\n3;\"Jo\"\"e\"\r\n");
+    const auto write = act(A::WriteFile, {{"path", path}, {"text", csv}});
+    const auto read = act(A::CsvReadColumn, {{"path", path}, {"delimiter", ";"}, {"col", "1"},
+                                             {"skipHeader", true}, {"skipEmpty", true}, {"name", "files"}});
+    const auto each = act(A::ForEach);
+    const auto end = act(A::EndFor);
+    const auto wrong = act(A::SetVariable, {{"var", "wrong"}, {"value", "1"}});
+    const auto wait = act(A::WaitForFile, {{"path", path}, {"timeoutMs", 1500}, {"stableMs", 60}});
+    const auto gone = act(A::WaitForFile, {{"path", path}, {"disappear", true}, {"timeoutMs", 1500}});
+    const auto size = act(A::GetFileInfo, {{"path", path}, {"property", "size"}, {"var", "bytes"}});
+    auto r = engine.executeSync(script({
+        gone, write, wait, size,
+        act(A::GetFileInfo, {{"path", path}}),
+        act(A::GetFileInfo, {{"path", path}, {"property", "stem"}, {"var", "base"}}),
+        act(A::GetFileInfo, {{"path", path}, {"property", "extension"}, {"var", "ext"}}),
+        act(A::GetFileInfo, {{"path", path}, {"property", "folder"}, {"var", "folder"}}),
+        read, act(A::SetVariable, {{"var", "initialCount"}, {"value", "%files_len%"}}),
+        act(A::SetVariable, {{"var", "out"}, {"value", ""}}),
+        each,
+          act(A::ArraySet, {{"name", "files"}, {"index", "-1"}, {"value", "extra"}}),
+          act(A::ForEach, {{"var", "inner"}, {"varIndex", ""}}), act(A::ExitLoop), wrong, end,
+          act(A::SetVariable, {{"var", "out"}, {"value", "%out%%index%=%item%|"}}),
+          act(A::ContinueLoop), wrong,
+        end
+    }));
+    CHECK(r.success && !QFile::exists(path));
+    CHECK(r.finalVariables.value("fileName") == "report.daily.csv");
+    CHECK(r.finalVariables.value("base") == "report.daily" && r.finalVariables.value("ext") == "csv");
+    CHECK(r.finalVariables.value("folder") == dir);
+    CHECK(r.finalVariables.value("bytes").toLongLong() == csv.toUtf8().size());
+    CHECK(r.finalVariables.value("initialCount") == "2");
+    CHECK(r.finalVariables.value("files_len") == "4" && engine.arrays().value("files").size() == 4);
+    CHECK(r.finalVariables.value("out") == "0=Анна; А.|1=Jo\"e|" && !r.finalVariables.contains("wrong"));
+    CHECK(!engine.executeSync(script({each, end})).success);
+    CHECK(!engine.executeSync(script({write, read, each})).success);
+    CHECK(!engine.executeSync(script({write, read, act(A::ForEach, {{"var", "index"}}), end})).success);
+    r = engine.executeSync(script({act(A::WriteFile, {{"path", path}, {"text", "id;name\n"}}),
+                                   read, each, wrong, end}));
+    CHECK(r.success && r.finalVariables.value("files_len") == "0" && !r.finalVariables.contains("wrong"));
+    r = engine.executeSync(script({write, read,
+        act(A::WriteFile, {{"path", path}, {"text", "id;name\n1;ok\n2"}}), read}));
+    CHECK(!r.success && engine.arrays().value("files").size() == 2);
+    CHECK(!engine.executeSync(script({write, gone})).success);
+    CHECK(!engine.executeSync(script({size})).success);
+    r = engine.executeSync(script({
+        write,
+        act(A::CsvReadColumn, {{"path", path}, {"delimiter", ";"}, {"col", "1"}, {"skipHeader", true}, {"name", "rows"}}),
+        act(A::SetVariable, {{"var", "loopIdx"}, {"value", ""}}),
+        act(A::ForEach, {{"name", "rows"}, {"var", "rowVal"}, {"varIndex", "rowIdx"}}),
+          act(A::GetCurrentLoopIndex, {{"var", "curIdx"}}),
+          act(A::SetVariable, {{"var", "loopIdx"}, {"value", "%loopIdx%%curIdx%(%rowIdx%),"}}),
+        end
+    }));
+    CHECK(r.success && r.finalVariables.value("loopIdx") == "0(0),1(1),2(2),");
+
+    auto platform = createDryRunPlatform();
+    platform.isDryRun = false; // Only the test directory is accessed.
+    ScriptEngine live(platform);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QTimer::singleShot(20, &live, [&] {
+        QFile f(path);
+        CHECK(f.open(QIODevice::WriteOnly));
+        CHECK(f.write(csv.toUtf8()) == csv.toUtf8().size());
+    });
+    r = live.executeSync(script({wait, size, act(A::CsvReadColumn, {{"path", path}, {"delimiter", ";"},
+                                      {"col", 1}, {"skipHeader", true}})}));
+    CHECK(r.success && elapsed.elapsed() >= 60);
+    CHECK(r.finalVariables.value("bytes").toLongLong() == csv.toUtf8().size());
+    CHECK(live.arrays().value("items").size() == 3 && live.arrays().value("items").at(1).isEmpty());
+    CHECK(!live.executeSync(script({act(A::CsvReadColumn, {{"path", dir}, {"col", 0}})})).success);
+    CHECK(live.executeSync(script({act(A::WaitForFile, {{"path", path}, {"timeoutMs", 40}, {"stableMs", 40}})})).success);
+    CHECK(!engine.executeSync(script({wait})).success); // A dry run cannot see the real file.
+    QTimer::singleShot(20, &live, [path] { CHECK(QFile::remove(path)); });
+    CHECK(live.executeSync(script({gone})).success && !QFile::exists(path));
+    CHECK(!live.executeSync(script({act(A::WaitForFile, {{"path", path}, {"timeoutMs", 20}})})).success);
+    QTimer::singleShot(10, &live, &ScriptEngine::stop);
+    live.executeSync(script({wait, wrong}));
+    CHECK(live.state() == EngineState::Stopped && !live.variables().contains("wrong"));
+}
+
 void serialization(const QString& dir) {
     for (int i = 0; i <= int(A::PlayRecord); ++i) {
         const auto type = A(i);
@@ -982,8 +1066,49 @@ void engineReviewRegressions(const QString& dir) {
 }
 } // namespace
 
+#ifdef Q_OS_WIN
+// Exercise the real PID wait, copy and relaunch without downloading a release.
+static bool directoryUpdateRelaunches(const QString& root) {
+    const QString extracted = root + "/update stage/extracted";
+    const QString bin = root + "/test install/bin";
+    const QString exe = bin + "/OpenAMK.exe";
+    const QString marker = bin + "/restarted";
+    if (!QDir().mkpath(extracted + "/package/bin") || !QDir().mkpath(bin) ||
+        !QFile::copy(QCoreApplication::applicationFilePath(), extracted + "/package/bin/OpenAMK.exe"))
+        return false;
+
+    QProcess previous;
+    previous.start(QCoreApplication::applicationFilePath(), {"--update-probe"});
+    if (!previous.waitForStarted()) return false;
+    const qint64 pid = previous.processId();
+    if (!previous.waitForFinished() || previous.exitCode() != 0) return false;
+
+    QString batch, installDir, error;
+    if (!stageDirectoryUpdateScript(extracted, exe, pid, {"--update-probe", marker},
+                                    &batch, &installDir, &error) ||
+        !launchDirectoryUpdateScript(batch, installDir, &error)) {
+        std::cerr << error.toStdString() << '\n';
+        return false;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 15000) {
+        if (QFileInfo::exists(marker) && !QFileInfo::exists(batch)) return true;
+        QThread::msleep(50);
+    }
+    return false;
+}
+#endif
+
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
+#ifdef Q_OS_WIN
+    if (app.arguments().value(1) == "--update-probe") {
+        if (argc == 2) return 0;
+        QFile marker(app.arguments().at(2));
+        return marker.open(QIODevice::WriteOnly | QIODevice::NewOnly) ? 0 : 1;
+    }
+#endif
     {
         ScheduledTask task;
         task.scriptPath="test";
@@ -1012,8 +1137,12 @@ int main(int argc, char** argv) {
     }
     QTemporaryDir tmp;
     if (!tmp.isValid()) return 2;
+#ifdef Q_OS_WIN
+    CHECK(directoryUpdateRelaunches(tmp.path()));
+#endif
     if (argc > 1) commandLine(tmp.path(), app.arguments().at(1));
     serialization(tmp.path());
+    batchActions(tmp.path());
     editing();
     recording(tmp.path());
     controlFlow();
@@ -2242,6 +2371,21 @@ int main(int argc, char** argv) {
                     CHECK(secLoaded.hasPlayOptions && secLoaded.playOptions.repeatMode == 2 &&
                           secLoaded.playOptions.repeatCount == 0 && secLoaded.playOptions.repeatSeconds == 1 &&
                           secLoaded.playOptions.repeatTimeValue == 1 && secLoaded.playOptions.repeatTimeUnit == 0);
+
+                    // Stale UI fields must not turn a one-second run into five minutes.
+                    Script mixed;
+                    CHECK(ScriptIO::deserializeFromJson(
+                        R"({"format":"openamk","version":1,"actions":[],"playOptions":{"repeatSeconds":1,"repeatTimeValue":5,"repeatTimeUnit":1}})",
+                        mixed));
+                    CHECK(mixed.playOptions.repeatSeconds == 1 && mixed.playOptions.repeatTimeValue == 1 &&
+                          mixed.playOptions.repeatTimeUnit == 0);
+
+                    Script longRun, roundTrip;
+                    CHECK(ScriptIO::deserializeFromJson(
+                        R"({"format":"openamk","version":1,"actions":[],"playOptions":{"repeatSeconds":100001}})",
+                        longRun));
+                    CHECK(ScriptIO::deserializeFromJson(ScriptIO::serializeToJson(longRun), roundTrip));
+                    CHECK(roundTrip.playOptions.repeatTimeValue == 100001 && roundTrip.playOptions.repeatTimeUnit == 0);
                 }
 
                 // 14c. Bug #4: File trigger continues firing after file deletion and recreation

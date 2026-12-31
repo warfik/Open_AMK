@@ -26,6 +26,15 @@ Pre-built packages from the latest GitHub Release ([all releases](https://github
 
 ---
 
+## Batch processing in 1.5.1
+
+* **Wait for file** (`WaitForFile`) waits for a file to appear or disappear. The default timeout is 10 seconds. Zero checks once. For downloads, set the time in milliseconds that size and modification time must remain unchanged. This check cannot guarantee that writing is complete.
+* **Get file property** (`GetFileInfo`) stores a file’s name, stem, extension without the dot, folder or byte size in a variable.
+* **Read CSV column** (`CsvReadColumn`) reads a zero-based column from UTF-8 CSV into an array, with its count in `arrayName_len`. You can skip the header and empty values. If a row lacks the column, the action reports the row index and preserves the previous array.
+* **For each item** (`ForEach` … `EndFor`) loops over a snapshot of an array from `FindFiles`, `CsvReadColumn` or `ArraySplit`. The current value defaults to `%item%` and its zero-based index to `%index%`. Use distinct variable names for nested loops. Empty arrays skip the loop body.
+
+The [CSV example](examples/demo_batch_files.oamk) displays names from the second column. Dry runs use only in-memory files and check waits immediately. In live mode without an argument, the demo creates one `OpenAMK-sample-*.csv` in the working directory. Pass `--live --argument "C:\data\people.csv"` to read your own comma-separated file with a header.
+
 ## Capabilities
 
 ### Mouse, Keyboard & Recording

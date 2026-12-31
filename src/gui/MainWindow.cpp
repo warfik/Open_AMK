@@ -34,7 +34,7 @@ QVector<Group> categories() {
             A::ClickUiElement, A::GetUiElementText, A::WaitUiElement}},
         {T("Files & CSV", "Файлы и CSV", "Dateien & CSV"), Icon::Folder, {A::OpenFileOrProgram, A::OpenWebsite,
             A::CopyFile, A::DeleteFile, A::IfFileExists, A::WriteFile, A::ReadFileToVar, A::FindFiles,
-            A::CsvReadCell, A::CsvWriteCell}},
+            A::WaitForFile, A::GetFileInfo, A::CsvReadCell, A::CsvReadColumn, A::CsvWriteCell}},
         {T("Conditions (If / Else)", "Условия (If / Else)", "Bedingungen (If / Else)"), Icon::Condition,
             {A::IfVariableEquals, A::IfVariableNotEquals, A::IfVariableGreater, A::IfVariableLess,
              A::IfStringContains, A::IfFileExists, A::IfWindowExists, A::IfPictureExists, A::IfTextOnScreen, A::IfPixelColor,
@@ -44,7 +44,7 @@ QVector<Group> categories() {
             {A::SetVariable, A::EvalExpression, A::AddVariable, A::SubVariable, A::MulVariable, A::DivVariable,
              A::RandomNumber, A::RemoveVariable, A::ArrayGet, A::ArraySet}},
         {T("Loops (For / While)", "Циклы (For / While)", "Schleifen (For / While)"), Icon::Loop,
-            {A::ForLoop, A::EndFor, A::WhileLoop, A::EndWhile, A::ExitLoop, A::ContinueLoop, A::Label, A::Goto}},
+            {A::ForLoop, A::ForEach, A::EndFor, A::WhileLoop, A::EndWhile, A::ExitLoop, A::ContinueLoop, A::Label, A::Goto}},
         {T("Functions (Text / Array / JSON)", "Функции (Строки / Массивы / JSON)", "Funktionen (Text / Array / JSON)"), Icon::Function,
             {A::StringUppercase, A::StringLowercase, A::StringRandom, A::StringReplace, A::StringSubstring,
              A::StringLength, A::StringRegexMatch, A::ArraySplit, A::ArrayJoin, A::JsonGet, A::JsonSet}},
@@ -1010,17 +1010,21 @@ void MainWindow::buildUi() {
         s->setMaximumWidth(105);
         return s;
     };
-    count = spin(0, 999999, times, T("times", "раз", "Mal"));
+    count = spin(0, PlayOptions::maxRepeatCount, times, T("times", "раз", "Mal"));
     count->setSpecialValueText("∞");
+    count->setMaximumWidth(125);
     minutes = new QSpinBox;
-    minutes->setRange(1, 99999);
+    minutes->setRange(1, PlayOptions::maxTimeValue(unitIdx));
     minutes->setValue(mins);
-    minutes->setMaximumWidth(66);
+    minutes->setMaximumWidth(86);
     timeUnit = new QComboBox;
     timeUnit->addItem(T("sec", "сек", "Sek."), 1);
     timeUnit->addItem(T("min", "мин", "Min."), 60);
     timeUnit->addItem(T("hr", "ч", "Std."), 3600);
     timeUnit->setCurrentIndex(qBound(0, unitIdx, 2));
+    connect(timeUnit, &QComboBox::currentIndexChanged, minutes, [spinBox = minutes](int unit) {
+        spinBox->setMaximum(PlayOptions::maxTimeValue(unit));
+    });
     timeUnit->setMaximumWidth(64);
     auto* durRow = new QHBoxLayout;
     durRow->setContentsMargins(0, 0, 0, 0);

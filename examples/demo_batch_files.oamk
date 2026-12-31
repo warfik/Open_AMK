@@ -1,0 +1,23 @@
+{
+  "format": "openamk",
+  "version": 1,
+  "name": "CSV batch demo",
+  "images": {},
+  "actions": [
+    {"id":"batch-1","type":"Comment","params":{},"delayMs":0,"enabled":true,"comment":"Without an argument, live mode creates one sample CSV in the working directory. Dry run uses memory only."},
+    {"id":"batch-2","type":"GetScriptArgument","params":{"var":"source"},"delayMs":0,"enabled":true},
+    {"id":"batch-3","type":"IfVariableEquals","params":{"var":"source","value":""},"delayMs":0,"enabled":true},
+    {"id":"batch-4","type":"StringRandom","params":{"var":"suffix","length":"12"},"delayMs":0,"enabled":true},
+    {"id":"batch-5","type":"SetVariable","params":{"var":"source","value":"OpenAMK-sample-%suffix%.csv"},"delayMs":0,"enabled":true},
+    {"id":"batch-6","type":"WriteFile","params":{"path":"%source%","text":"id,name\n1,Ada\n2,\"Hopper, Grace\"\n3,\n4,Алексей\n"},"delayMs":0,"enabled":true},
+    {"id":"batch-7","type":"EndIf","params":{},"delayMs":0,"enabled":true},
+    {"id":"batch-8","type":"WaitForFile","params":{"path":"%source%","timeoutMs":"10000","stableMs":"250"},"delayMs":0,"enabled":true},
+    {"id":"batch-9","type":"GetFileInfo","params":{"path":"%source%","property":"name","var":"fileName"},"delayMs":0,"enabled":true},
+    {"id":"batch-10","type":"CsvReadColumn","params":{"path":"%source%","col":"1","delimiter":",","skipHeader":true,"skipEmpty":true,"name":"people"},"delayMs":0,"enabled":true},
+    {"id":"batch-11","type":"SetVariable","params":{"var":"summary","value":"%fileName% (%people_len%)"},"delayMs":0,"enabled":true},
+    {"id":"batch-12","type":"ForEach","params":{"name":"people","var":"person","varIndex":"index"},"delayMs":0,"enabled":true},
+    {"id":"batch-13","type":"SetVariable","params":{"var":"summary","value":"%summary%\n[%index%] %person%"},"delayMs":0,"enabled":true},
+    {"id":"batch-14","type":"EndFor","params":{},"delayMs":0,"enabled":true},
+    {"id":"batch-15","type":"MessageBox","params":{"text":"%summary%","timeoutMs":"5000"},"delayMs":0,"enabled":true}
+  ]
+}

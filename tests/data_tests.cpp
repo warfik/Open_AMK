@@ -150,9 +150,9 @@ int main(int argc,char** argv){
     add(A::DateTimeGetHour,{{"value","%stamp%"},{"var","hh"}});
     add(A::GetScriptArgCount,{{"var","argc"}});
     add(A::GetScriptArg,{{"index",1},{"var","arg1"}});
-    ScriptEngine engine(createDryRunPlatform());
-    engine.setScriptArgument(R"(["one","two words"])");
-    auto res=engine.executeSync(s);
+    ScriptEngine dataEngine(createDryRunPlatform());
+    dataEngine.setScriptArgument(R"(["one","two words"])");
+    auto res=dataEngine.executeSync(s);
     if(!res.success)std::cerr<<res.errorMessage.toStdString()<<std::endl;
     CHECK(res.finalVariables.value("choice")=="save" && res.finalVariables.value("typed")=="поле");
     CHECK(res.finalVariables.value("day")=="29" && res.finalVariables.value("rh")=="77");

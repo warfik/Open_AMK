@@ -876,6 +876,7 @@ bool ScriptEngine::buildJumpMaps(QString* errorOut) {
                 switches.removeLast();
                 break;
             }
+            case ActionType::ForEach:
             case ActionType::ForLoop:
                 forStack.append({i, false});
                 break;
@@ -2399,6 +2400,30 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
         case ActionType::Label:
         case ActionType::Comment:
             return true;
+        case ActionType::ForEach: {
+            const QString name = sp("name", QStringLiteral("files")).trimmed();
+            LoopFrame frame;
+            frame.startIndex = m_pc;
+            frame.endIndex = m_forToEndFor.value(m_pc, m_pc);
+            frame.varName = act.params.value("var", "item").toString().trimmed();
+            frame.indexVar = act.params.value("varIndex", "index").toString().trimmed();
+            if (name.isEmpty() || frame.varName.isEmpty() || frame.indexVar == frame.varName ||
+                !m_arrays.contains(name)) {
+                nextPcOverride = frame.endIndex + 1;
+                outDetail = !m_arrays.contains(name) ? QStringLiteral("Unknown array '%1'").arg(name)
+                                                     : QStringLiteral("Invalid FOR EACH variables");
+                return false;
+            }
+            frame.items = m_arrays.value(name);
+            if (frame.items.isEmpty()) {
+                nextPcOverride = frame.endIndex + 1;
+                return true;
+            }
+            m_loopStack.append(frame);
+            setVariable(frame.varName, frame.items.first());
+            if (!frame.indexVar.isEmpty()) setVariable(frame.indexVar, QStringLiteral("0"));
+            return true;
+        }
         case ActionType::ForLoop: {
             const QString var = act.params.value("var", QStringLiteral("i")).toString();
             const auto mode = act.params.value("loopMode", "range").toString();
@@ -2441,6 +2466,16 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
         case ActionType::EndFor: {
             if (m_loopStack.isEmpty()) return true;
             LoopFrame& f = m_loopStack.last();
+            if (!f.items.isEmpty()) {
+                if (++f.iterationsDone >= f.items.size()) {
+                    m_loopStack.removeLast();
+                } else {
+                    setVariable(f.varName, f.items.at(f.iterationsDone));
+                    if (!f.indexVar.isEmpty()) setVariable(f.indexVar, QString::number(f.iterationsDone));
+                    nextPcOverride = f.startIndex + 1;
+                }
+                return true;
+            }
             // Finish an iteration as a unit (including any key/button release).
             // ContinueLoop reaches this same boundary, ExitLoop pops it directly.
             if (f.durationMs && activeTimeMs() - f.startedMs >= f.durationMs) {
@@ -2669,6 +2704,72 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
             if (f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.commit()) return true;
             outDetail = f.errorString();
             return false;
+        }
+        case ActionType::WaitForFile: {
+            const QString path = sp("path");
+            const bool disappear = act.params.value("disappear").toBool();
+            bool timeoutOk = false, stableOk = false;
+            const int timeout = sp("timeoutMs", QStringLiteral("10000")).toInt(&timeoutOk);
+            const int stable = sp("stableMs", QStringLiteral("0")).toInt(&stableOk);
+            if (path.trimmed().isEmpty() || path.contains(QChar::Null) || !timeoutOk || timeout < 0 ||
+                (!disappear && (!stableOk || stable < 0 || stable > timeout))) {
+                outDetail = QStringLiteral("Invalid file path, timeout or stability interval");
+                return false;
+            }
+            if (m_platform.isDryRun) {
+                if (m_mockFiles.contains(path) != disappear) return true;
+                outDetail = QStringLiteral("Mock file condition not met: %1").arg(path);
+                return false;
+            }
+            qint64 start = -1, unchangedSince = -1, size = -1;
+            QDateTime modified;
+            for (;;) {
+                const QFileInfo file(path);
+                const qint64 now = activeTimeMs();
+                if (start < 0) start = now;
+                if (disappear) {
+                    if (!file.exists()) return true;
+                } else if (file.isFile()) {
+                    if (unchangedSince < 0 || size != file.size() || modified != file.lastModified()) {
+                        unchangedSince = now;
+                        size = file.size();
+                        modified = file.lastModified();
+                    }
+                    if (now - unchangedSince >= stable) return true;
+                } else {
+                    unchangedSince = -1;
+                }
+                const qint64 remaining = timeout - (now - start);
+                if (remaining <= 0) {
+                    outDetail = QStringLiteral("File wait timed out: %1").arg(path);
+                    return false;
+                }
+                if (!waitInterval(int(qMin<qint64>(50, remaining)))) return false;
+            }
+        }
+        case ActionType::GetFileInfo: {
+            const QString path = sp("path");
+            const QString var = act.params.value("var", "fileName").toString().trimmed();
+            const QString property = act.params.value("property", "name").toString();
+            const QFileInfo file(path);
+            if (path.trimmed().isEmpty() || path.contains(QChar::Null) || var.isEmpty() ||
+                !(m_platform.isDryRun ? m_mockFiles.contains(path) : file.isFile())) {
+                outDetail = QStringLiteral("Missing file or invalid output variable: %1").arg(path);
+                return false;
+            }
+            QString value;
+            if (property == "name") value = file.fileName();
+            else if (property == "stem") value = file.completeBaseName();
+            else if (property == "extension") value = file.suffix();
+            else if (property == "folder") value = file.path();
+            else if (property == "size")
+                value = QString::number(m_platform.isDryRun ? m_mockFiles.value(path).toUtf8().size() : file.size());
+            else {
+                outDetail = QStringLiteral("Unknown file property '%1'").arg(property);
+                return false;
+            }
+            setVariable(var, value);
+            return true;
         }
         case ActionType::FindFiles: {
             const auto path = sp("path");
@@ -3122,13 +3223,16 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
             setVariable(var, QString::fromUtf8(encoded));
             return true;
         }
+        case ActionType::CsvReadColumn:
         case ActionType::CsvReadCell: {
+            const bool column = act.type == ActionType::CsvReadColumn;
             const QString path = sp("path");
-            const QString var = act.params.value("var").toString().trimmed();
-            bool rOk = false, cOk = false;
-            const int row = sp("row", QStringLiteral("0")).toInt(&rOk);
+            const QString var = column ? sp("name", QStringLiteral("items")).trimmed()
+                                       : act.params.value("var").toString().trimmed();
+            bool rOk = true, cOk = false;
+            const int row = column ? 0 : sp("row", QStringLiteral("0")).toInt(&rOk);
             const int col = sp("col", QStringLiteral("0")).toInt(&cOk);
-            if (path.isEmpty() || var.isEmpty() || !rOk || !cOk || row < 0 || col < 0) {
+            if (path.isEmpty() || path.contains(QChar::Null) || var.isEmpty() || !rOk || !cOk || row < 0 || col < 0) {
                 outDetail = QStringLiteral("Invalid CSV read parameters");
                 return false;
             }
@@ -3140,12 +3244,31 @@ bool ScriptEngine::executeAction(const Action& act, QString& outDetail, int& nex
                 }
                 raw = m_mockFiles.value(path);
             } else {
+                if (!QFileInfo(path).isFile()) {
+                    outDetail = QStringLiteral("CSV file not found: %1").arg(path);
+                    return false;
+                }
                 QFile f(path);
                 if (!f.open(QIODevice::ReadOnly)) { outDetail = f.errorString(); return false; }
                 raw = QString::fromUtf8(f.readAll());
             }
             const QChar delim = resolveDelimiterChar(sp("delimiter", QStringLiteral(",")));
             const auto table = parseCsvTable(raw, delim);
+            if (column) {
+                const bool skipEmpty = act.params.value("skipEmpty").toBool();
+                QStringList values;
+                for (qsizetype i = act.params.value("skipHeader").toBool() ? 1 : 0; i < table.size(); ++i) {
+                    const auto& cells = table.at(i);
+                    if (col >= cells.size()) {
+                        outDetail = QStringLiteral("CSV row %1 has no column %2").arg(i).arg(col);
+                        return false;
+                    }
+                    if (!skipEmpty || !cells.at(col).isEmpty()) values.append(cells.at(col));
+                }
+                m_arrays.insert(var, values);
+                setVariable(var + "_len", QString::number(values.size()));
+                return true;
+            }
             if (row >= table.size() || col >= table.at(row).size()) {
                 outDetail = QStringLiteral("CSV cell [%1, %2] out of bounds").arg(row).arg(col);
                 return false;

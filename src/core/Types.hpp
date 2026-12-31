@@ -289,6 +289,11 @@ enum class ActionType {
     WaitUiElement,
     HttpRequest,
     SendNotification,
+    // v1.5.1
+    ForEach,
+    WaitForFile,
+    GetFileInfo,
+    CsvReadColumn,
 
 #define AMK_ACTION(id, schema) id,
 #include "core/DataActions.inc"
@@ -304,7 +309,7 @@ inline bool isIfAction(ActionType t) {
 }
 
 inline bool isLoopOpenAction(ActionType t) {
-    return t == ActionType::ForLoop || t == ActionType::WhileLoop;
+    return t == ActionType::ForLoop || t == ActionType::ForEach || t == ActionType::WhileLoop;
 }
 
 inline bool isBlockOpenAction(ActionType t) {
@@ -348,11 +353,17 @@ struct Action {
 // Options, Playback, Hotkeys, Scheduling, Utilities
 // ----------------------------------------------------------------------------
 struct PlayOptions {
+    static constexpr int maxRepeatSeconds = 86400 * 30;
+    static constexpr int maxRepeatCount = 99999999;
+    static constexpr int maxTimeValue(int unit) {
+        return maxRepeatSeconds / (unit == 2 ? 3600 : (unit == 1 ? 60 : 1));
+    }
+
     int repeatMode = 0;               // 0 = once, 1 = count, 2 = time
     int repeatCount = 1;              // 0 = infinite
     int repeatMinutes = 0;            // 0 = no time limit
     int repeatSeconds = 0;            // 0 = use repeatMinutes; >0 = exact duration in seconds
-    int repeatTimeValue = 1;          // UI spinbox value (1..99999)
+    int repeatTimeValue = 1;          // UI spinbox value in repeatTimeUnit
     int repeatTimeUnit = 1;           // 0 = sec, 1 = min, 2 = hr
     int speedPercent = 100;           // 10 .. 1000
     bool backgroundMode = false;

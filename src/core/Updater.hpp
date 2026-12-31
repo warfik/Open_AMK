@@ -48,6 +48,7 @@ bool stageDirectoryUpdateScript(const QString& extractedDir,
                                 QString* scriptPathOut,
                                 QString* installDirOut = nullptr,
                                 QString* errorOut = nullptr);
+bool launchDirectoryUpdateScript(const QString& scriptPath, const QString& installDir, QString* errorOut = nullptr);
 
 class UpdateManager : public QObject {
     Q_OBJECT

@@ -908,6 +908,25 @@ constexpr ExtraEntry kExtraInline[] = {
     {"Compute MD5 checksum of JSON", "Calculer la somme MD5 du JSON", "Calcular suma MD5 del JSON", "Calcola checksum MD5 del JSON", "JSON का MD5 चेकसम निकालें", "JSON の MD5 ハッシュを計算", "计算 JSON 的 MD5 校验值"},
     {"Show summary dialog", "Afficher le récapitulatif", "Mostrar diálogo de resumen", "Mostra riepilogo risultati", "सारांश संवाद दिखाएँ", "結果サマリーを表示", "显示汇总结果对话框"},
 
+    // v1.5.1
+    {"Stable for", "Stable pendant", "Estable durante", "Stabile per", "स्थिर अवधि", "変化なし", "稳定时长"},
+    {"Required: 0 ≤ stable interval ≤ timeout.", "La durée de stabilité doit être comprise entre zéro et le délai maximal.", "El intervalo estable debe estar entre cero y el tiempo límite.", "L’intervallo stabile deve essere tra zero e il tempo limite.", "स्थिरता अंतराल शून्य से समय सीमा के बीच होना चाहिए।", "安定時間は 0 からタイムアウトまでに設定してください。", "稳定时间应介于零和超时时间之间。"},
+    {"For each item", "Pour chaque élément", "Para cada elemento", "Per ogni elemento", "हर आइटम के लिए", "各要素の繰り返し", "遍历数组元素"},
+    {"Wait for file", "Attendre un fichier", "Esperar archivo", "Attendi file", "फ़ाइल की प्रतीक्षा करें", "ファイルを待機", "等待文件"},
+    {"Get file property", "Lire une propriété du fichier", "Obtener propiedad del archivo", "Leggi proprietà del file", "फ़ाइल का गुण प्राप्त करें", "ファイルのプロパティを取得", "获取文件属性"},
+    {"Read CSV column", "Lire une colonne CSV", "Leer columna CSV", "Leggi colonna CSV", "CSV कॉलम पढ़ें", "CSV の列を読み取る", "读取 CSV 列"},
+    {"Item variable", "Variable de l’élément", "Variable del elemento", "Variabile dell’elemento", "आइटम का चर", "要素の変数", "元素变量"},
+    {"Index variable (from 0, optional)", "Variable d’indice (dès 0, facultative)", "Variable de índice (desde 0, opcional)", "Variabile indice (da 0, facoltativa)", "सूचकांक चर (0 से, वैकल्पिक)", "インデックス変数（0 から、任意）", "索引变量（从 0 开始，可选）"},
+    {"Wait for removal", "Attendre la suppression", "Esperar a que se elimine", "Attendi eliminazione", "हटने की प्रतीक्षा करें", "削除を待機", "等待删除"},
+    {"Unchanged size and modification time (ms)", "Taille et date de modification stables (ms)", "Tamaño y fecha de modificación estables (ms)", "Dimensione e data di modifica stabili (ms)", "आकार और बदलाव का समय स्थिर (ms)", "サイズと更新日時が変わらない期間 (ms)", "大小和修改时间保持不变 (ms)"},
+    {"File name", "Nom du fichier", "Nombre del archivo", "Nome file", "फ़ाइल नाम", "ファイル名", "文件名"},
+    {"Name without extension", "Nom sans extension", "Nombre sin extensión", "Nome senza estensione", "एक्सटेंशन के बिना नाम", "拡張子を除く名前", "不含扩展名的文件名"},
+    {"Extension", "Extension", "Extensión", "Estensione", "एक्सटेंशन", "拡張子", "扩展名"},
+    {"Size in bytes", "Taille en octets", "Tamaño en bytes", "Dimensione in byte", "बाइट में आकार", "サイズ（バイト）", "大小（字节）"},
+    {"Property", "Propriété", "Propiedad", "Proprietà", "गुण", "プロパティ", "属性"},
+    {"Skip header row", "Ignorer l’en-tête", "Omitir fila de encabezado", "Salta intestazione", "हेडर पंक्ति छोड़ें", "見出し行をスキップ", "跳过标题行"},
+    {"Use different variables for the item and index.", "Utilisez des variables distinctes pour l’élément et l’indice.", "Use variables distintas para el elemento y el índice.", "Usa variabili diverse per elemento e indice.", "आइटम और सूचकांक के लिए अलग चर चुनें।", "要素とインデックスには別々の変数を指定してください。", "请为元素和索引使用不同的变量。"},
+
     // v1.5.0 features
     {"Try (error block)", "Try (bloc d'erreur)", "Try (bloque de error)", "Try (blocco errori)", "Try (त्रुटि ब्लॉक)", "Try (エラーブロック)", "Try（错误捕获块）"},
     {"Catch error", "Catch (capturer erreur)", "Catch (capturar error)", "Catch (gestisci errore)", "Catch (त्रुटि पकड़ें)", "Catch (エラー処理)", "Catch（异常处理）"},

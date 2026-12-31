@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QRegularExpression>
+#include <algorithm>
 #include <cmath>
 
 namespace openamk {
@@ -139,6 +140,10 @@ constexpr ActionMeta kActionMeta[] = {
     {ActionType::WaitUiElement,       "WaitUiElement",       ActionCategory::Window},
     {ActionType::HttpRequest,         "HttpRequest",         ActionCategory::System},
     {ActionType::SendNotification,    "SendNotification",    ActionCategory::System},
+    {ActionType::ForEach,             "ForEach",             ActionCategory::ControlFlow},
+    {ActionType::WaitForFile,         "WaitForFile",         ActionCategory::File},
+    {ActionType::GetFileInfo,         "GetFileInfo",         ActionCategory::File},
+    {ActionType::CsvReadColumn,       "CsvReadColumn",       ActionCategory::File},
 
 #define AMK_ACTION(id, schema) {ActionType::id, #id, ActionCategory::System},
 #include "core/DataActions.inc"
@@ -306,6 +311,16 @@ QString Action::formatDescription() const {
             return QStringLiteral("DEFAULT");
         case ActionType::EndSwitch:
             return QStringLiteral("END SWITCH");
+        case ActionType::ForEach:
+            return QStringLiteral("FOR EACH %1 IN %2").arg(s("var", "item"), s("name", "files"));
+        case ActionType::WaitForFile:
+            return QStringLiteral("WAIT %1 %2 (%3 ms)").arg(
+                params.value("disappear").toBool() ? QStringLiteral("REMOVED") : QStringLiteral("FILE"),
+                s("path"), s("timeoutMs", "10000"));
+        case ActionType::GetFileInfo:
+            return QStringLiteral("%1 = %2(%3)").arg(s("var", "fileName"), s("property", "name"), s("path"));
+        case ActionType::CsvReadColumn:
+            return QStringLiteral("CSV %1 [%2] → %3").arg(s("path"), s("col", "0"), s("name", "items"));
         case ActionType::ForLoop:
             if (s("loopMode") == "time")
                 return QStringLiteral("FOR %1 ms (%2 = %3 STEP %4)").arg(s("durationMs"), s("var", "i"),
@@ -668,9 +683,9 @@ bool ScriptIO::deserializeFromJson(const QByteArray& jsonBytes, Script& outScrip
             dst = poObj.value(k).toBool();
             return true;
         };
-        if (!checkInt("repeatCount", 0, 99999999, 1, po.repeatCount) ||
+        if (!checkInt("repeatCount", 0, PlayOptions::maxRepeatCount, 1, po.repeatCount) ||
             !checkInt("repeatMinutes", 0, 525600, 0, po.repeatMinutes) ||
-            !checkInt("repeatSeconds", 0, 86400 * 30, 0, po.repeatSeconds) ||
+            !checkInt("repeatSeconds", 0, PlayOptions::maxRepeatSeconds, 0, po.repeatSeconds) ||
             !checkInt("speedPercent", 10, 1000, 100, po.speedPercent) ||
             !checkBool("backgroundMode", false, po.backgroundMode) ||
             !checkBool("stopOnError", true, po.stopOnError) ||
@@ -681,20 +696,19 @@ bool ScriptIO::deserializeFromJson(const QByteArray& jsonBytes, Script& outScrip
             !checkInt("delayJitterPercent", 0, 80, 0, po.delayJitterPercent)) {
             return fail(QStringLiteral("Invalid playOptions in OpenAMK script."));
         }
-        const int inferredMode = (po.repeatSeconds > 0 || po.repeatMinutes > 0) ? 2 : (po.repeatCount != 1 ? 1 : 0);
+        constexpr int maxDuration = PlayOptions::maxRepeatSeconds;
+        const int duration = po.repeatSeconds > 0 ? po.repeatSeconds : std::min(maxDuration, po.repeatMinutes * 60);
+        const int inferredMode = duration > 0 ? 2 : (po.repeatCount != 1 ? 1 : 0);
         int inferredUnit = 1;
         int inferredVal = 1;
-        if (po.repeatSeconds > 0) {
-            if (po.repeatSeconds % 3600 == 0) { inferredUnit = 2; inferredVal = std::max(1, po.repeatSeconds / 3600); }
-            else if (po.repeatSeconds % 60 == 0) { inferredUnit = 1; inferredVal = std::max(1, po.repeatSeconds / 60); }
-            else { inferredUnit = 0; inferredVal = po.repeatSeconds; }
-        } else if (po.repeatMinutes > 0) {
-            inferredUnit = 1;
-            inferredVal = po.repeatMinutes;
+        if (duration > 0) {
+            if (duration % 3600 == 0) { inferredUnit = 2; inferredVal = duration / 3600; }
+            else if (duration % 60 == 0) { inferredUnit = 1; inferredVal = duration / 60; }
+            else { inferredUnit = 0; inferredVal = duration; }
         }
         if (!checkInt("repeatMode", 0, 2, inferredMode, po.repeatMode) ||
-            !checkInt("repeatTimeValue", 1, 99999, inferredVal, po.repeatTimeValue) ||
-            !checkInt("repeatTimeUnit", 0, 2, inferredUnit, po.repeatTimeUnit)) {
+            !checkInt("repeatTimeUnit", 0, 2, inferredUnit, po.repeatTimeUnit) ||
+            !checkInt("repeatTimeValue", 1, po.repeatTimeUnit == 0 ? maxDuration : 99999, inferredVal, po.repeatTimeValue)) {
             return fail(QStringLiteral("Invalid repeat mode or time unit in playOptions."));
         }
         if (po.repeatMode == 0) {
@@ -706,14 +720,16 @@ bool ScriptIO::deserializeFromJson(const QByteArray& jsonBytes, Script& outScrip
             po.repeatMinutes = 0;
         } else if (po.repeatMode == 2) {
             po.repeatCount = 0;
-            if (po.repeatSeconds <= 0 && po.repeatMinutes <= 0) {
-                const int mult = (po.repeatTimeUnit == 2) ? 3600 : (po.repeatTimeUnit == 1 ? 60 : 1);
-                const qint64 secs = std::min<qint64>(qint64(po.repeatTimeValue) * mult, 86400LL * 30LL);
-                po.repeatSeconds = int(secs);
-                po.repeatMinutes = mult >= 60 ? int(secs / 60) : 0;
-            } else if (po.repeatSeconds <= 0 && po.repeatMinutes > 0) {
-                po.repeatSeconds = int(std::min<qint64>(qint64(po.repeatMinutes) * 60LL, 86400LL * 30LL));
+            const int mult = po.repeatTimeUnit == 2 ? 3600 : (po.repeatTimeUnit == 1 ? 60 : 1);
+            po.repeatTimeValue = std::min(po.repeatTimeValue, PlayOptions::maxTimeValue(po.repeatTimeUnit));
+            const int uiSeconds = po.repeatTimeValue * mult;
+            // The stored execution duration takes precedence over stale editor fields.
+            if (duration > 0 && duration != uiSeconds) {
+                po.repeatTimeUnit = inferredUnit;
+                po.repeatTimeValue = inferredVal;
             }
+            po.repeatSeconds = duration > 0 ? duration : uiSeconds;
+            po.repeatMinutes = po.repeatTimeUnit == 0 ? 0 : po.repeatSeconds / 60;
         }
         result.hasPlayOptions = true;
         result.playOptions = po;
@@ -775,7 +791,7 @@ int ScriptIO::renameVariable(Script& script, const QString& oldName, const QStri
             if ((k == QStringLiteral("var") || k == QStringLiteral("varX") ||
                  k == QStringLiteral("varY") || k == QStringLiteral("varCount") ||
                  k == QStringLiteral("varLen") || k == QStringLiteral("varAngle") ||
-                 k == QStringLiteral("statusVar")) &&
+                 k == QStringLiteral("varIndex") || k == QStringLiteral("statusVar")) &&
                 v == oldName) {
                 it.value() = newName;
                 ++count;

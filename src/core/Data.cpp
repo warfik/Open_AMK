@@ -198,6 +198,7 @@ bool ScriptEngine::executeData(const Action& a,QString& detail) {
     if(t==A::GetCurrentLoopIndex){
         if(m_loopStack.isEmpty())return count(0);
         const auto& loop=m_loopStack.last();
+        if(!loop.items.isEmpty())return count(loop.iterationsDone);
         return loop.isWhile?count(loop.iterationsDone+1):output(QString::number(loop.current,'g',15));
     }
     if(t==A::GetTickCount){QElapsedTimer clock;clock.start();return output(QString::number(clock.msecsSinceReference()));}

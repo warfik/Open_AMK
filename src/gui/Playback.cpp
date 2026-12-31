@@ -139,7 +139,7 @@ std::optional<A> matchingBlockEnd(A t) {
     if (isIfAction(t)) return A::EndIf;
     if (t == A::Switch) return A::EndSwitch;
     if (t == A::Try) return A::EndTry;
-    if (t == A::ForLoop) return A::EndFor;
+    if (t == A::ForLoop || t == A::ForEach) return A::EndFor;
     if (t == A::WhileLoop) return A::EndWhile;
     return std::nullopt;
 }
@@ -222,6 +222,28 @@ QString describeStep(const Action& a) {
         details << p.value("similarity", 90).toString() + "%";
         if (p.value("matchIndex", 1).toInt() > 1) details << "#" + p.value("matchIndex").toString();
         text += "   ·   " + details.join("   ·   ");
+    } else if (a.type == A::ForEach) {
+        const auto& p = a.params;
+        const auto index = p.value("varIndex", "index").toString();
+        text += "   ·   " + p.value("name", "files").toString() + "[" + index + "] → " + p.value("var", "item").toString();
+    } else if (a.type == A::GetFileInfo) {
+        const auto& p = a.params;
+        text += "   ·   " + filePropertyLabel(p.value("property", "name").toString())
+                + " (" + p.value("path").toString() + ") → " + p.value("var", "fileName").toString();
+    } else if (a.type == A::CsvReadColumn) {
+        const auto& p = a.params;
+        text += "   ·   " + p.value("path").toString() + "[" + p.value("col", "0").toString()
+                + "] → " + p.value("name", "items").toString();
+        if (p.value("skipHeader").toBool()) text += "   ·   " + T("Skip header row", "Пропустить строку заголовков", "Kopfzeile überspringen");
+        if (p.value("skipEmpty").toBool()) text += "   ·   " + T("Skip empty items", "Пропускать пустые", "Leere überspringen");
+    } else if (a.type == A::WaitForFile) {
+        const auto& p = a.params;
+        const auto ms = T(" ms", " мс", " ms");
+        if (p.value("disappear").toBool()) text = T("Wait for removal", "Ждать удаления файла", "Auf Löschung warten");
+        text += "   ·   " + p.value("path").toString() + "   ·   " + p.value("timeoutMs", 10000).toString() + ms;
+        const auto stable = p.value("stableMs", 0).toString();
+        if (!p.value("disappear").toBool() && !stable.isEmpty() && stable != "0")
+            text += "   ·   " + T("Stable for", "Без изменений", "Unverändert für") + " " + stable + ms;
     } else if (a.type == A::ForLoop && a.params.value("loopMode") == "time") {
         text += T("   ·   %1 ms   ·   %2 from %3, step %4", "   ·   %1 мс   ·   %2 от %3, шаг %4",
                   "   ·   %1 ms   ·   %2 ab %3, Schritt %4")
@@ -1904,7 +1926,7 @@ PlayOptions MainWindow::playOptions() const {
     o.repeatTimeUnit = timeUnit ? timeUnit->currentIndex() : 1;
     if (o.repeatMode == 2) {
         const int mult = timeUnit ? timeUnit->currentData().toInt() : 60;
-        const qint64 secs = std::min<qint64>(qint64(minutes->value()) * mult, 86400LL * 30LL);
+        const qint64 secs = std::min<qint64>(qint64(minutes->value()) * mult, PlayOptions::maxRepeatSeconds);
         o.repeatSeconds = int(secs);
         o.repeatMinutes = mult >= 60 ? int(secs / 60) : 0;
     } else {
@@ -1931,8 +1953,8 @@ void MainWindow::applyPlayOptionsToUi(const PlayOptions& o) {
     const int mode = qBound(0, o.repeatMode, 2);
     (mode == 2 ? timeMode : mode == 1 ? countMode : once)->setChecked(true);
     count->setValue(mode == 1 ? std::max(0, o.repeatCount) : (o.repeatCount > 1 ? o.repeatCount : 10));
-    minutes->setValue(std::clamp(o.repeatTimeValue, 1, 99999));
     timeUnit->setCurrentIndex(qBound(0, o.repeatTimeUnit, 2));
+    minutes->setValue(o.repeatTimeValue);
     count->setEnabled(mode == 1);
     minutes->setEnabled(mode == 2);
     timeUnit->setEnabled(mode == 2);
@@ -2184,7 +2206,7 @@ void MainWindow::runStep(bool manual, bool stepInto) {
         tick.setInterval(40);
         hideFloatingStopPill();
         bindShortcuts();
-        if (returnFocus->isChecked() && (isMinimized() || isHidden())) {
+        if (engine.playOptions().returnFocus && (isMinimized() || isHidden())) {
             showNormal();
             raise();
             activateWindow();
@@ -2247,7 +2269,7 @@ void MainWindow::stop() {
     hideFloatingStopPill();
     bindShortcuts();
     status->setText(L("msg.stopped"));
-    if (returnFocus->isChecked() && (isMinimized() || isHidden())) {
+    if (engine.playOptions().returnFocus && (isMinimized() || isHidden())) {
         showNormal();
         raise();
         activateWindow();

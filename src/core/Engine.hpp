@@ -30,11 +30,13 @@ enum class EngineState {
 };
 
 struct LoopFrame {
-    int startIndex = 0;   // Index of ForLoop or WhileLoop action
+    int startIndex = 0;   // Index of the loop header
     int endIndex = 0;     // Index of matching EndFor or EndWhile action
     bool isWhile = false;
     int maxIterations = 100000;
     int iterationsDone = 0;
+    QStringList items;    // ForEach snapshots its input before entering the body.
+    QString indexVar;
     QString varName;
     double current = 0.0;
     double target = 0.0;

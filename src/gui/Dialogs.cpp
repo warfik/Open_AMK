@@ -37,6 +37,15 @@
 
 namespace openamk {
 
+QString filePropertyLabel(const QString& property) {
+    if (property == "name") return T("File name", "Имя файла", "Dateiname");
+    if (property == "stem") return T("Name without extension", "Имя без расширения", "Name ohne Erweiterung");
+    if (property == "extension") return T("Extension", "Расширение", "Erweiterung");
+    if (property == "folder") return T("Folder", "Папка", "Ordner");
+    if (property == "size") return T("Size in bytes", "Размер в байтах", "Größe in Bytes");
+    return property;
+}
+
 QString actionLabel(ActionType type) {
     using A = ActionType;
     switch (type) {
@@ -78,6 +87,10 @@ QString actionLabel(ActionType type) {
     case A::Case: return T("Case value", "Вариант (Case)", "Fall (Case)");
     case A::Default: return T("Default branch", "По умолчанию (Default)", "Standardfall (Default)");
     case A::EndSwitch: return T("End switch", "Конец выбора (EndSwitch)", "Ende der Auswahl (EndSwitch)");
+    case A::ForEach: return T("For each item", "Цикл по элементам массива", "Für jedes Element");
+    case A::WaitForFile: return T("Wait for file", "Ожидать файл", "Auf Datei warten");
+    case A::GetFileInfo: return T("Get file property", "Получить свойство файла", "Dateieigenschaft abrufen");
+    case A::CsvReadColumn: return T("Read CSV column", "Прочитать столбец CSV", "CSV-Spalte lesen");
     case A::ForLoop: return T("For loop (range or time)", "Цикл по счётчику или времени", "For-Schleife (Bereich oder Zeit)");
     case A::EndFor: return T("End loop", "Конец цикла", "Schleifenende");
     case A::ExitLoop: return T("Exit loop", "Выйти из цикла", "Schleife verlassen");
@@ -784,6 +797,15 @@ void ActionEditor::parameters() {
             form->addRow(note);
         }
         break;
+    case A::ForEach: {
+        form->addRow(T("Array name", "Имя массива", "Array-Name"), field("name", "files", Input::Variable));
+        form->addRow(T("Item variable", "Переменная элемента", "Elementvariable"), field("var", "item", Input::Variable));
+        auto* index = field("varIndex", "index");
+        index->setValidator(new QRegularExpressionValidator(QRegularExpression("[A-Za-z0-9_]*"), index));
+        form->addRow(T("Index variable (from 0, optional)", "Переменная индекса (от 0, необязательно)",
+                       "Indexvariable (ab 0, optional)"), index);
+        break;
+    }
     case A::ForLoop: {
         auto* mode = new QComboBox;
         mode->setObjectName("loopMode");
@@ -849,6 +871,37 @@ void ActionEditor::parameters() {
         form->addRow(T("Minimum", "Минимум", "Minimum"), field("min", "0", Input::Integer));
         form->addRow(T("Maximum", "Максимум", "Maximum"), field("max", "100", Input::Integer));
         break;
+    case A::WaitForFile: {
+        file("path", path, true);
+        form->addRow(L("dlg.search_pic.timeout"), field("timeoutMs", "10000", Input::Integer));
+        auto* gone = new QCheckBox(T("Wait for removal", "Ждать удаления файла", "Auf Löschung warten"));
+        gone->setChecked(draft.params.value("disappear").toBool());
+        form->addRow(gone);
+        auto* stable = field("stableMs", "0", Input::Integer);
+        form->addRow(T("Unchanged size and modification time (ms)", "Размер и время изменения постоянны (мс)",
+                       "Größe und Änderungszeit unverändert (ms)"), stable);
+        stable->setEnabled(!gone->isChecked());
+        connect(gone, &QCheckBox::toggled, this, [this, stable](bool on) {
+            draft.params["disappear"] = on;
+            stable->setDisabled(on);
+        });
+        break;
+    }
+    case A::GetFileInfo: {
+        file("path", path);
+        auto* property = new QComboBox;
+        property->setObjectName("property");
+        for (const QString& key : QStringList{"name", "stem", "extension", "folder", "size"})
+            property->addItem(filePropertyLabel(key), key);
+        property->setCurrentIndex(qMax(0, property->findData(draft.params.value("property"))));
+        draft.params["property"] = property->currentData();
+        connect(property, &QComboBox::currentIndexChanged, this, [this, property] {
+            draft.params["property"] = property->currentData();
+        });
+        form->addRow(T("Property", "Свойство", "Eigenschaft"), property);
+        variable("fileName");
+        break;
+    }
     case A::FindFiles: {
         auto* folder = field("path", {}, Input::Required);
         auto* browse = push(L("dlg.compile.browse"));
@@ -1115,12 +1168,18 @@ void ActionEditor::parameters() {
                      field("path", {}, Input::Required));
         form->addRow(value, field("value", "1"));
         break;
+    case A::CsvReadColumn:
     case A::CsvReadCell:
         file("path", path);
-        form->addRow(T("Row (from 0)", "Строка (от 0)", "Zeile (ab 0)"), field("row", "0", Input::Integer));
+        if (type == A::CsvReadCell)
+            form->addRow(T("Row (from 0)", "Строка (от 0)", "Zeile (ab 0)"), field("row", "0", Input::Integer));
         form->addRow(T("Column (from 0)", "Столбец (от 0)", "Spalte (ab 0)"), field("col", "0", Input::Integer));
         form->addRow(T("Delimiter", "Разделитель", "Trennzeichen"), field("delimiter", ",", Input::Required));
-        variable();
+        if (type == A::CsvReadColumn) {
+            check("skipHeader", T("Skip header row", "Пропустить строку заголовков", "Kopfzeile überspringen"));
+            check("skipEmpty", T("Skip empty items", "Пропускать пустые", "Leere überspringen"));
+            form->addRow(T("Array name", "Имя массива", "Array-Name"), field("name", "items", Input::Variable));
+        } else variable();
         break;
     case A::CsvWriteCell:
         file("path", path, true);
@@ -1509,6 +1568,23 @@ void ActionEditor::accept() {
     }
     if (draft.type == ActionType::PlayRecord && draft.recordedEvents.isEmpty()) {
         QMessageBox::warning(this, windowTitle(), T("The recording is empty.", "Запись пуста.", "Die Aufnahme ist leer."));
+        return;
+    }
+    if (draft.type == ActionType::WaitForFile) {
+        bool timeoutKnown = false, stableKnown = false;
+        const int timeout = draft.params.value("timeoutMs").toInt(&timeoutKnown);
+        const int stable = draft.params.value("stableMs").toInt(&stableKnown);
+        if ((timeoutKnown && timeout < 0) || (!draft.params.value("disappear").toBool() &&
+            stableKnown && (stable < 0 || (timeoutKnown && stable > timeout)))) {
+            QMessageBox::warning(this, windowTitle(), T("Required: 0 ≤ stable interval ≤ timeout.",
+                "Укажите интервал стабильности от нуля до таймаута включительно.",
+                "Das Stabilitätsintervall muss zwischen null und dem Zeitlimit liegen."));
+            return;
+        }
+    }
+    if (draft.type == ActionType::ForEach && draft.params.value("var") == draft.params.value("varIndex")) {
+        QMessageBox::warning(this, windowTitle(), T("Use different variables for the item and index.",
+            "Укажите разные переменные для элемента и индекса.", "Element und Index brauchen verschiedene Variablen."));
         return;
     }
     if (draft.type == ActionType::ForLoop) {
